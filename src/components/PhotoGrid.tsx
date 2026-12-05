@@ -1,29 +1,100 @@
-import { useMemo } from "react";
-import type { PhotoSummary } from "@/types";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type {
+  ConflictPolicy,
+  PhotoSummary,
+  TransferPreflight,
+} from "@/types";
+import * as api from "@/services/api";
 import { thumbUrl } from "@/services/api";
 import { useLibrary } from "@/stores/library";
 import { groupPhotosByMonth } from "@/utils/timeline";
+import { extractErrorMessage } from "@/utils/importFeedback";
+import {
+  createEmptySelection,
+  invertSelection,
+  pruneSelection,
+  resolveContextMenuSelection,
+  selectAllPhotos,
+  selectRangeToPhoto,
+  toggleSelectPhoto,
+  type SelectionState,
+} from "@/utils/photoSelection";
+import {
+  formatClipboardCopyFeedback,
+  formatFavoriteFeedback,
+  formatTransferFeedback,
+  formatTrashFeedback,
+} from "@/utils/photoOpsFeedback";
+import {
+  PhotoContextMenu,
+  type ContextMenuItem,
+  type ContextMenuSection,
+} from "@/components/PhotoContextMenu";
+import { BatchActionBar } from "@/components/BatchActionBar";
+import {
+  TransferConflictModal,
+  TrashConfirmModal,
+} from "@/components/PhotoOpsModals";
 import clsx from "clsx";
 
 interface Props {
   photos: PhotoSummary[];
   onOpen: (photo: PhotoSummary) => void;
   onLocate?: (photo: PhotoSummary) => void;
+  /** 空库状态下可触发导入文件夹 */
+  onImport?: () => void;
   /** 是否按拍摄年-月分组展示时间轴（默认平铺） */
   grouped?: boolean;
 }
 
 const GRID_CLASS = "grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-3";
 
+async function copyTextToClipboard(text: string): Promise<void> {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  const ok = document.execCommand("copy");
+  document.body.removeChild(textarea);
+  if (!ok) {
+    throw new Error("无法写入剪贴板");
+  }
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return (
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    target.isContentEditable
+  );
+}
+
 function PhotoCard({
   photo,
-  onOpen,
-  onLocate,
+  selected,
+  selectionMode,
+  onClick,
+  onDoubleClick,
+  onToggleSelect,
+  onContextMenu,
   onToggleFavorite,
 }: {
   photo: PhotoSummary;
-  onOpen: (photo: PhotoSummary) => void;
-  onLocate?: (photo: PhotoSummary) => void;
+  selected: boolean;
+  selectionMode: boolean;
+  onClick: (e: React.MouseEvent, photo: PhotoSummary) => void;
+  onDoubleClick: (photo: PhotoSummary) => void;
+  onToggleSelect: (photo: PhotoSummary) => void;
+  onContextMenu: (e: React.MouseEvent, photo: PhotoSummary) => void;
   onToggleFavorite: (id: number) => Promise<void>;
 }) {
   const src = thumbUrl(photo.thumb_path);
@@ -34,31 +105,66 @@ function PhotoCard({
 
   return (
     <figure
-      className="group relative cursor-pointer overflow-hidden rounded-md bg-black"
+      data-photo-card="true"
+      aria-selected={selected}
+      className={clsx(
+        "group relative cursor-pointer select-none overflow-hidden rounded-md bg-black transition-shadow",
+        selected && "ring-2 ring-gold ring-offset-2 ring-offset-ink",
+      )}
       style={{ aspectRatio: String(aspect) }}
-      onClick={() => onOpen(photo)}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        onLocate?.(photo);
-      }}
-      title={`${photo.file_name}${onLocate ? "\n右键：在胶片中定位" : ""}`}
+      onClick={(e) => onClick(e, photo)}
+      onDoubleClick={() => onDoubleClick(photo)}
+      onContextMenu={(e) => onContextMenu(e, photo)}
+      title={`${photo.file_name}\n右键：操作菜单 · Ctrl/Shift 点击：多选`}
     >
       {src ? (
         <img
           src={src}
           alt={photo.file_name}
           loading="lazy"
-          className="h-full w-full object-cover transition-transform duration-300 ease-cinema group-hover:scale-[1.03]"
+          draggable={false}
+          className={clsx(
+            "h-full w-full object-cover transition-transform duration-300 ease-cinema",
+            selected ? "scale-[0.97] brightness-95" : "group-hover:scale-[1.03]",
+          )}
         />
       ) : (
         <div className="flex h-full w-full flex-col items-center justify-center gap-1 text-moon-muted/60">
           <span className="text-xl">🎞</span>
           <span className="px-2 text-center text-[10px]">
-            {photo.decode_status === "unsupported" ? "暂不支持该格式" : "解码失败"}
+            {photo.decode_status === "unsupported" ? "暂不支持该格式" : "解码失败 / 文件可能缺失"}
           </span>
         </div>
       )}
+
+      {selected && (
+        <div className="pointer-events-none absolute inset-0 bg-gold/10" aria-hidden="true" />
+      )}
+
+      {/* 左上角多选勾选角标 */}
       <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggleSelect(photo);
+        }}
+        aria-label={selected ? `取消选择 ${photo.file_name}` : `选择 ${photo.file_name}`}
+        aria-pressed={selected}
+        className={clsx(
+          "absolute left-2 top-2 flex h-5 w-5 items-center justify-center rounded-full border text-[11px] font-bold backdrop-blur transition-opacity",
+          selected
+            ? "border-gold bg-gold text-ink opacity-100"
+            : selectionMode
+              ? "border-white/50 bg-black/55 text-transparent opacity-85 hover:border-gold"
+              : "border-white/50 bg-black/55 text-transparent opacity-0 group-hover:opacity-100 hover:border-gold",
+        )}
+      >
+        ✓
+      </button>
+
+      {/* 右上角收藏星标 */}
+      <button
+        type="button"
         className={clsx(
           "absolute right-2 top-2 rounded-full bg-black/50 px-1.5 py-0.5 text-xs backdrop-blur transition-opacity",
           photo.is_favorite
@@ -77,92 +183,708 @@ function PhotoCard({
   );
 }
 
-/** 照片网格：支持平铺或按拍摄年-月分组的时间轴视图，原生懒加载 */
-export function PhotoGrid({ photos, onOpen, onLocate, grouped = false }: Props) {
+/** 照片网格：支持平铺或按拍摄年-月分组的时间轴视图，内置多选、右键菜单与批量操作 */
+export function PhotoGrid({
+  photos,
+  onOpen,
+  onLocate,
+  onImport,
+  grouped = false,
+}: Props) {
   const toggleFavorite = useLibrary((s) => s.toggleFavorite);
+  const setFavoritesBatch = useLibrary((s) => s.setFavoritesBatch);
+  const trashPhotos = useLibrary((s) => s.trashPhotos);
+  const copyPhotosToDir = useLibrary((s) => s.copyPhotosToDir);
+  const movePhotosToDir = useLibrary((s) => s.movePhotosToDir);
+  const setOpFeedback = useLibrary((s) => s.setOpFeedback);
+
+  const [selection, setSelection] = useState<SelectionState>(() => createEmptySelection());
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    targetIds: number[];
+  } | null>(null);
+  const [trashConfirmPhotos, setTrashConfirmPhotos] = useState<PhotoSummary[] | null>(null);
+  const [conflictModal, setConflictModal] = useState<{
+    mode: "copy" | "move";
+    targetDir: string;
+    targetIds: number[];
+    preflight: TransferPreflight;
+  } | null>(null);
+  const [busy, setBusy] = useState(false);
 
   const groups = useMemo(
     () => (grouped ? groupPhotosByMonth(photos) : []),
     [grouped, photos],
   );
 
+  // 视觉展示顺序（确保 Shift 范围选与界面所见严格一致）
+  const orderedPhotos = useMemo(
+    () => (grouped ? groups.flatMap((g) => g.photos) : photos),
+    [grouped, groups, photos],
+  );
+  const orderedIds = useMemo(
+    () => orderedPhotos.map((p) => p.id),
+    [orderedPhotos],
+  );
+  const photoMap = useMemo(
+    () => new Map(orderedPhotos.map((p) => [p.id, p])),
+    [orderedPhotos],
+  );
+
+  // 列表变动（删除、切换月份等）时清理已不在当前视图内的选中 ID
+  useEffect(() => {
+    const valid = new Set(orderedIds);
+    setSelection((prev) => pruneSelection(prev, valid));
+  }, [orderedIds]);
+
+  const selectedPhotos = useMemo(
+    () => orderedPhotos.filter((p) => selection.selectedIds.has(p.id)),
+    [orderedPhotos, selection.selectedIds],
+  );
+  const selectedIdsList = useMemo(
+    () => selectedPhotos.map((p) => p.id),
+    [selectedPhotos],
+  );
+  const selectionMode = selection.selectedIds.size > 0;
+
+  const resolvePhotosByIds = useCallback(
+    (ids: number[]) =>
+      ids
+        .map((id) => photoMap.get(id))
+        .filter((p): p is PhotoSummary => Boolean(p)),
+    [photoMap],
+  );
+
+  const clearSelection = useCallback(() => {
+    setSelection(createEmptySelection());
+  }, []);
+
+  const handleSelectAll = useCallback(() => {
+    setSelection(selectAllPhotos(orderedIds));
+  }, [orderedIds]);
+
+  const handleInvertSelection = useCallback(() => {
+    setSelection((prev) => invertSelection(prev, orderedIds));
+  }, [orderedIds]);
+
+  const handleCardClick = useCallback(
+    (e: React.MouseEvent, photo: PhotoSummary) => {
+      e.stopPropagation();
+      setContextMenu(null);
+      if (e.shiftKey) {
+        setSelection((prev) =>
+          selectRangeToPhoto(prev, orderedIds, photo.id, e.ctrlKey || e.metaKey),
+        );
+        return;
+      }
+      if (e.ctrlKey || e.metaKey) {
+        setSelection((prev) => toggleSelectPhoto(prev, photo.id));
+        return;
+      }
+      if (selectionMode) {
+        setSelection((prev) => toggleSelectPhoto(prev, photo.id));
+        return;
+      }
+      onOpen(photo);
+    },
+    [onOpen, orderedIds, selectionMode],
+  );
+
+  const handleToggleSelectCard = useCallback((photo: PhotoSummary) => {
+    setContextMenu(null);
+    setSelection((prev) => toggleSelectPhoto(prev, photo.id));
+  }, []);
+
+  const handleCardContextMenu = useCallback(
+    (e: React.MouseEvent, photo: PhotoSummary) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const { nextSelection, targetIds } = resolveContextMenuSelection(
+        selection,
+        orderedIds,
+        photo.id,
+      );
+      setSelection(nextSelection);
+      setContextMenu({ x: e.clientX, y: e.clientY, targetIds });
+    },
+    [orderedIds, selection],
+  );
+
+  const handleOpenExternal = useCallback(
+    async (photo: PhotoSummary) => {
+      try {
+        await api.openPhotoFile(photo.id);
+      } catch (err) {
+        setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
+      }
+    },
+    [setOpFeedback],
+  );
+
+  const handleRevealInFolder = useCallback(
+    async (photo: PhotoSummary) => {
+      try {
+        await api.revealPhotoInFolder(photo.id);
+      } catch (err) {
+        setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
+      }
+    },
+    [setOpFeedback],
+  );
+
+  const handleCopyFiles = useCallback(
+    async (ids: number[]) => {
+      if (ids.length === 0) return;
+      setBusy(true);
+      try {
+        const res = await api.copyPhotosToClipboard(ids);
+        setOpFeedback(formatClipboardCopyFeedback(res));
+      } catch (err) {
+        setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
+      } finally {
+        setBusy(false);
+      }
+    },
+    [setOpFeedback],
+  );
+
+  const handleCopyPaths = useCallback(
+    async (ids: number[]) => {
+      const items = resolvePhotosByIds(ids);
+      if (items.length === 0) return;
+      try {
+        await copyTextToClipboard(items.map((p) => p.file_path).join("\n"));
+        setOpFeedback({
+          kind: "success",
+          text:
+            items.length === 1
+              ? `已复制路径：${items[0].file_path}`
+              : `已复制 ${items.length} 条照片文件路径到剪贴板`,
+        });
+      } catch (err) {
+        setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
+      }
+    },
+    [resolvePhotosByIds, setOpFeedback],
+  );
+
+  const handleBatchFavorite = useCallback(
+    async (ids: number[], favorite: boolean) => {
+      if (ids.length === 0) return;
+      setBusy(true);
+      try {
+        const res = await setFavoritesBatch(ids, favorite);
+        setOpFeedback(formatFavoriteFeedback(res.updated_ids.length, res.favorite));
+      } catch (err) {
+        setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
+      } finally {
+        setBusy(false);
+      }
+    },
+    [setFavoritesBatch, setOpFeedback],
+  );
+
+  const executeTransfer = useCallback(
+    async (
+      mode: "copy" | "move",
+      ids: number[],
+      targetDir: string,
+      policy: ConflictPolicy,
+    ) => {
+      setBusy(true);
+      try {
+        const res =
+          mode === "copy"
+            ? await copyPhotosToDir(ids, targetDir, policy)
+            : await movePhotosToDir(ids, targetDir, policy);
+        setOpFeedback(formatTransferFeedback(mode, res));
+      } catch (err) {
+        setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
+      } finally {
+        setBusy(false);
+        setConflictModal(null);
+      }
+    },
+    [copyPhotosToDir, movePhotosToDir, setOpFeedback],
+  );
+
+  const handleTransferStart = useCallback(
+    async (mode: "copy" | "move", ids: number[]) => {
+      if (ids.length === 0 || busy) return;
+      let targetDir: string | null = null;
+      try {
+        targetDir = await api.pickFolder(
+          mode === "copy" ? "选择要复制到的目标文件夹" : "选择要移动（剪切）到的目标文件夹",
+        );
+      } catch (err) {
+        setOpFeedback({
+          kind: "error",
+          text: `无法打开系统文件夹选择器：${extractErrorMessage(err)}`,
+        });
+        return;
+      }
+      if (!targetDir) return;
+
+      setBusy(true);
+      try {
+        const preflight = await api.inspectTransferConflicts(ids, targetDir);
+        if (preflight.valid_count === 0) {
+          const parts: string[] = [];
+          if (preflight.missing.length > 0) {
+            parts.push(`${preflight.missing.length} 张原文件已丢失`);
+          }
+          if (preflight.same_dir.length > 0) {
+            parts.push(`${preflight.same_dir.length} 张已在目标文件夹中`);
+          }
+          setOpFeedback({
+            kind: preflight.missing.length > 0 ? "error" : "notice",
+            text:
+              parts.length > 0
+                ? `未执行${mode === "copy" ? "复制" : "移动"}：${parts.join(" · ")}`
+                : "没有可操作的文件",
+            details: [
+              ...preflight.missing.slice(0, 3).map((m) => `${m.file_name}：${m.reason}`),
+              ...preflight.same_dir.slice(0, 2).map((s) => `${s.file_name}：${s.reason}`),
+            ],
+          });
+          setBusy(false);
+          return;
+        }
+
+        if (preflight.conflicts.length > 0) {
+          setBusy(false);
+          setConflictModal({ mode, targetDir, targetIds: ids, preflight });
+          return;
+        }
+      } catch (err) {
+        setBusy(false);
+        setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
+        return;
+      }
+
+      await executeTransfer(mode, ids, targetDir, "skip");
+    },
+    [busy, executeTransfer, setOpFeedback],
+  );
+
+  const requestTrashConfirm = useCallback(
+    (ids: number[]) => {
+      const items = resolvePhotosByIds(ids);
+      if (items.length === 0) return;
+      setTrashConfirmPhotos(items);
+    },
+    [resolvePhotosByIds],
+  );
+
+  const handleConfirmTrash = useCallback(async () => {
+    if (!trashConfirmPhotos || trashConfirmPhotos.length === 0) return;
+    const ids = trashConfirmPhotos.map((p) => p.id);
+    setBusy(true);
+    try {
+      const res = await trashPhotos(ids);
+      setOpFeedback(formatTrashFeedback(res));
+      setTrashConfirmPhotos(null);
+      if (res.removed_ids.length > 0) {
+        const removedSet = new Set(res.removed_ids);
+        setSelection((prev) => {
+          const next = new Set(prev.selectedIds);
+          for (const id of removedSet) next.delete(id);
+          return {
+            selectedIds: next,
+            anchorId: prev.anchorId && removedSet.has(prev.anchorId) ? null : prev.anchorId,
+          };
+        });
+      }
+    } catch (err) {
+      setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
+    } finally {
+      setBusy(false);
+    }
+  }, [setOpFeedback, trashConfirmPhotos, trashPhotos]);
+
+  // 键盘快捷键：Ctrl+A 全选 / Esc 取消选择 / Delete 移到回收站 / Ctrl+C 复制文件
+  useEffect(() => {
+    if (orderedIds.length === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (trashConfirmPhotos || conflictModal) return;
+      if (isEditableElement(e.target)) return;
+
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        setContextMenu(null);
+        setSelection(selectAllPhotos(orderedIds));
+        return;
+      }
+      if (e.key === "Escape") {
+        if (contextMenu) {
+          setContextMenu(null);
+        } else if (selection.selectedIds.size > 0) {
+          setSelection(createEmptySelection());
+        }
+        return;
+      }
+      if (e.key === "Delete" && selection.selectedIds.size > 0 && !busy) {
+        e.preventDefault();
+        setContextMenu(null);
+        requestTrashConfirm(selectedIdsList);
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "c" && selection.selectedIds.size > 0 && !busy) {
+        const textSelection = window.getSelection()?.toString();
+        if (!textSelection) {
+          e.preventDefault();
+          void handleCopyFiles(selectedIdsList);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    busy,
+    conflictModal,
+    contextMenu,
+    handleCopyFiles,
+    orderedIds,
+    requestTrashConfirm,
+    selectedIdsList,
+    selection.selectedIds.size,
+    trashConfirmPhotos,
+  ]);
+
+  // 构造右键菜单分区（参考 digiKam ItemIconView 上下文菜单结构）
+  const menuData = useMemo(() => {
+    if (!contextMenu) return null;
+    const targets = resolvePhotosByIds(contextMenu.targetIds);
+    if (targets.length === 0) return null;
+    const isMulti = targets.length > 1;
+    const single = targets[0];
+    const targetIds = targets.map((p) => p.id);
+    const hasUnfav = targets.some((p) => !p.is_favorite);
+    const hasFav = targets.some((p) => p.is_favorite);
+
+    const sections: ContextMenuSection[] = [];
+
+    // 1. 查看与定位区（单张）
+    if (!isMulti) {
+      const viewItems: ContextMenuItem[] = [
+        {
+          id: "open-internal",
+          label: "打开查看",
+          shortcut: "Enter",
+          onSelect: () => onOpen(single),
+        },
+        {
+          id: "open-external",
+          label: "用默认程序打开",
+          onSelect: () => void handleOpenExternal(single),
+        },
+        {
+          id: "reveal-in-folder",
+          label: "在资源管理器中显示",
+          onSelect: () => void handleRevealInFolder(single),
+        },
+      ];
+      if (onLocate) {
+        viewItems.push({
+          id: "locate-filmstrip",
+          label: "在底部胶片中定位",
+          onSelect: () => onLocate(single),
+        });
+      }
+      sections.push({ id: "view", items: viewItems });
+    }
+
+    // 2. 剪贴板与文件转移区（复制/剪切移动）
+    sections.push({
+      id: "file-ops",
+      items: [
+        {
+          id: "copy-files",
+          label: isMulti ? `复制文件 (${targets.length} 张)` : "复制文件",
+          shortcut: "Ctrl+C",
+          disabled: busy,
+          onSelect: () => void handleCopyFiles(targetIds),
+        },
+        {
+          id: "copy-paths",
+          label: isMulti ? `复制文件路径 (${targets.length} 条)` : "复制文件路径",
+          onSelect: () => void handleCopyPaths(targetIds),
+        },
+        {
+          id: "copy-to-dir",
+          label: isMulti ? `复制到文件夹… (${targets.length} 张)` : "复制到文件夹…",
+          disabled: busy,
+          onSelect: () => void handleTransferStart("copy", targetIds),
+        },
+        {
+          id: "move-to-dir",
+          label: isMulti
+            ? `移动到文件夹（剪切）… (${targets.length} 张)`
+            : "移动到文件夹（剪切）…",
+          disabled: busy,
+          onSelect: () => void handleTransferStart("move", targetIds),
+        },
+      ],
+    });
+
+    // 3. 收藏区
+    const favItems = isMulti
+      ? [
+          ...(hasUnfav
+            ? [
+                {
+                  id: "fav-all",
+                  label: `全部加入收藏 (${targets.length} 张)`,
+                  disabled: busy,
+                  onSelect: () => void handleBatchFavorite(targetIds, true),
+                },
+              ]
+            : []),
+          ...(hasFav
+            ? [
+                {
+                  id: "unfav-all",
+                  label: `全部取消收藏 (${targets.length} 张)`,
+                  disabled: busy,
+                  onSelect: () => void handleBatchFavorite(targetIds, false),
+                },
+              ]
+            : []),
+        ]
+      : [
+          {
+            id: "toggle-fav",
+            label: single.is_favorite ? "★ 取消收藏" : "☆ 加入收藏",
+            disabled: busy,
+            onSelect: () => void toggleFavorite(single.id),
+          },
+        ];
+    sections.push({ id: "favorites", items: favItems });
+
+    // 4. 选择辅助区
+    sections.push({
+      id: "selection",
+      items: [
+        {
+          id: "select-all",
+          label: `全选 (${orderedIds.length} 张)`,
+          shortcut: "Ctrl+A",
+          onSelect: handleSelectAll,
+        },
+        ...(selection.selectedIds.size > 0
+          ? [
+              {
+                id: "clear-selection",
+                label: "取消选择",
+                shortcut: "Esc",
+                onSelect: clearSelection,
+              },
+            ]
+          : []),
+      ],
+    });
+
+    // 5. 危险区（置底，仅移到系统回收站）
+    sections.push({
+      id: "danger",
+      items: [
+        {
+          id: "trash",
+          label: isMulti ? `移到回收站 (${targets.length} 张)…` : "移到回收站…",
+          shortcut: "Delete",
+          danger: true,
+          disabled: busy,
+          onSelect: () => requestTrashConfirm(targetIds),
+        },
+      ],
+    });
+
+    const headerText = isMulti
+      ? `已选中 ${targets.length} 张照片`
+      : single.decode_status === "failed"
+        ? `${single.file_name}（异常/可能缺失）`
+        : single.file_name;
+
+    return { headerText, sections };
+  }, [
+    busy,
+    clearSelection,
+    contextMenu,
+    handleBatchFavorite,
+    handleCopyFiles,
+    handleCopyPaths,
+    handleOpenExternal,
+    handleRevealInFolder,
+    handleSelectAll,
+    handleTransferStart,
+    onLocate,
+    onOpen,
+    orderedIds.length,
+    requestTrashConfirm,
+    resolvePhotosByIds,
+    selection.selectedIds.size,
+    toggleFavorite,
+  ]);
+
   if (photos.length === 0) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 text-moon-muted">
         <span className="text-4xl opacity-40">🎞</span>
-        <p className="font-serif text-lg">将你的第一卷记忆放入映卷</p>
-        <p className="text-xs">点击下方「开始扫描」导入照片</p>
+        <p className="font-serif text-lg text-moon">将你的第一卷记忆放入映卷</p>
+        <p className="text-xs">导入文件夹后，照片会自动按拍摄年月整理</p>
+        {onImport && (
+          <button
+            type="button"
+            onClick={onImport}
+            className="mt-2 rounded-full bg-gold px-4 py-1.5 text-xs font-medium text-ink transition-colors duration-200 ease-cinema hover:bg-[#e3c08e]"
+          >
+            + 导入文件夹
+          </button>
+        )}
       </div>
     );
   }
 
-  if (!grouped) {
-    return (
-      <div className={clsx(GRID_CLASS, "p-6")}>
-        {photos.map((p) => (
-          <PhotoCard
-            key={p.id}
-            photo={p}
-            onOpen={onOpen}
-            onLocate={onLocate}
-            onToggleFavorite={toggleFavorite}
-          />
-        ))}
-      </div>
-    );
-  }
+  const failedSelectedCount = selectedPhotos.filter(
+    (p) => p.decode_status === "failed",
+  ).length;
+  const hasUnfavorited = selectedPhotos.some((p) => !p.is_favorite);
+  const hasFavorited = selectedPhotos.some((p) => p.is_favorite);
+
+  const renderCard = (p: PhotoSummary) => (
+    <PhotoCard
+      key={p.id}
+      photo={p}
+      selected={selection.selectedIds.has(p.id)}
+      selectionMode={selectionMode}
+      onClick={handleCardClick}
+      onDoubleClick={onOpen}
+      onToggleSelect={handleToggleSelectCard}
+      onContextMenu={handleCardContextMenu}
+      onToggleFavorite={toggleFavorite}
+    />
+  );
 
   return (
-    <div className="pb-6">
-      {groups.map((group, idx) => {
-        const showYearDivider = idx > 0 && group.isYearStart && group.year !== null;
-        return (
-          <section
-            key={group.key}
-            aria-label={group.label}
-            className={clsx(idx > 0 && !showYearDivider && "pt-2")}
-          >
-            {showYearDivider && (
-              <div
-                className="flex items-center gap-3 px-6 pb-1 pt-5"
-                aria-hidden="true"
+    <div
+      className="min-h-full"
+      onClick={() => {
+        if (contextMenu) setContextMenu(null);
+        else if (selectionMode) clearSelection();
+      }}
+    >
+      <BatchActionBar
+        selectedCount={selectedPhotos.length}
+        totalCount={orderedPhotos.length}
+        failedSelectedCount={failedSelectedCount}
+        hasUnfavorited={hasUnfavorited}
+        hasFavorited={hasFavorited}
+        busy={busy}
+        onSelectAll={handleSelectAll}
+        onInvertSelection={handleInvertSelection}
+        onClearSelection={clearSelection}
+        onFavoriteAll={() => void handleBatchFavorite(selectedIdsList, true)}
+        onUnfavoriteAll={() => void handleBatchFavorite(selectedIdsList, false)}
+        onCopyFiles={() => void handleCopyFiles(selectedIdsList)}
+        onCopyPaths={() => void handleCopyPaths(selectedIdsList)}
+        onCopyToFolder={() => void handleTransferStart("copy", selectedIdsList)}
+        onMoveToFolder={() => void handleTransferStart("move", selectedIdsList)}
+        onTrash={() => requestTrashConfirm(selectedIdsList)}
+      />
+
+      {!grouped ? (
+        <div className={clsx(GRID_CLASS, "p-6")}>
+          {photos.map(renderCard)}
+        </div>
+      ) : (
+        <div className="pb-6">
+          {groups.map((group, idx) => {
+            const showYearDivider = idx > 0 && group.isYearStart && group.year !== null;
+            return (
+              <section
+                key={group.key}
+                aria-label={group.label}
+                className={clsx(idx > 0 && !showYearDivider && "pt-2")}
               >
-                <span className="font-mono text-[11px] tracking-[0.25em] text-gold/75">
-                  {group.year}
-                </span>
-                <div className="h-px flex-1 bg-gradient-to-r from-gold/25 via-white/10 to-transparent" />
-              </div>
-            )}
-            <header className="sticky top-0 z-10 flex items-baseline justify-between border-b border-[var(--border)] bg-ink/85 px-6 py-3 backdrop-blur-md">
-              <div className="flex items-center gap-2.5">
-                <span
+                {showYearDivider && (
+                  <div
+                    className="flex items-center gap-3 px-6 pb-1 pt-5"
+                    aria-hidden="true"
+                  >
+                    <span className="font-mono text-[11px] tracking-[0.25em] text-gold/75">
+                      {group.year}
+                    </span>
+                    <div className="h-px flex-1 bg-gradient-to-r from-gold/25 via-white/10 to-transparent" />
+                  </div>
+                )}
+                <header
                   className={clsx(
-                    "h-3.5 w-0.5 rounded-full",
-                    group.year !== null ? "bg-gold/80" : "bg-moon-muted/50",
+                    "sticky z-10 flex items-baseline justify-between border-b border-[var(--border)] bg-ink/85 px-6 py-3 backdrop-blur-md",
+                    selectionMode ? "top-[49px]" : "top-0",
                   )}
-                />
-                <h2 className="font-serif text-lg tracking-wide text-moon">
-                  {group.label}
-                </h2>
-              </div>
-              <span className="font-mono text-xs text-moon-muted">
-                {group.photos.length} 张
-              </span>
-            </header>
-            <div className={clsx(GRID_CLASS, "px-6 pb-4 pt-4")}>
-              {group.photos.map((p) => (
-                <PhotoCard
-                  key={p.id}
-                  photo={p}
-                  onOpen={onOpen}
-                  onLocate={onLocate}
-                  onToggleFavorite={toggleFavorite}
-                />
-              ))}
-            </div>
-          </section>
-        );
-      })}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <span
+                      className={clsx(
+                        "h-3.5 w-0.5 rounded-full",
+                        group.year !== null ? "bg-gold/80" : "bg-moon-muted/50",
+                      )}
+                    />
+                    <h2 className="font-serif text-lg tracking-wide text-moon">
+                      {group.label}
+                    </h2>
+                  </div>
+                  <span className="font-mono text-xs text-moon-muted">
+                    {group.photos.length} 张
+                  </span>
+                </header>
+                <div className={clsx(GRID_CLASS, "px-6 pb-4 pt-4")}>
+                  {group.photos.map(renderCard)}
+                </div>
+              </section>
+            );
+          })}
+        </div>
+      )}
+
+      {contextMenu && menuData && (
+        <PhotoContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          headerText={menuData.headerText}
+          sections={menuData.sections}
+          onClose={() => setContextMenu(null)}
+        />
+      )}
+
+      {trashConfirmPhotos && (
+        <TrashConfirmModal
+          photos={trashConfirmPhotos}
+          busy={busy}
+          onCancel={() => setTrashConfirmPhotos(null)}
+          onConfirm={() => void handleConfirmTrash()}
+        />
+      )}
+
+      {conflictModal && (
+        <TransferConflictModal
+          mode={conflictModal.mode}
+          targetDir={conflictModal.targetDir}
+          preflight={conflictModal.preflight}
+          busy={busy}
+          onCancel={() => setConflictModal(null)}
+          onResolve={(policy) =>
+            void executeTransfer(
+              conflictModal.mode,
+              conflictModal.targetIds,
+              conflictModal.targetDir,
+              policy,
+            )
+          }
+        />
+      )}
     </div>
   );
 }

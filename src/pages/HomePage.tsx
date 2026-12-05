@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useLibrary } from "@/stores/library";
 import { PhotoGrid } from "@/components/PhotoGrid";
@@ -8,9 +8,16 @@ import type { PhotoSummary } from "@/types";
 
 export function HomePage() {
   const photos = useLibrary((s) => s.photos);
+  const pickAndImportFolder = useLibrary((s) => s.pickAndImportFolder);
   const navigate = useNavigate();
   const [centerPhoto, setCenterPhoto] = useState<PhotoSummary | null>(null);
   const [focusId, setFocusId] = useState<number | null>(null);
+
+  // 确保删除或移动后，右侧信息面板立即同步最新记录（已删除则清空）
+  const activeCenterPhoto = useMemo(
+    () => (centerPhoto ? photos.find((p) => p.id === centerPhoto.id) ?? null : null),
+    [centerPhoto, photos],
+  );
 
   const openPlayer = useCallback(
     (p: PhotoSummary) => navigate(`/player/${p.id}`),
@@ -28,6 +35,7 @@ export function HomePage() {
             grouped
             onOpen={openPlayer}
             onLocate={locate}
+            onImport={() => void pickAndImportFolder()}
           />
         </div>
         {photos.length > 0 && (
@@ -42,7 +50,10 @@ export function HomePage() {
           </div>
         )}
       </div>
-      <InfoPanel photoId={centerPhoto?.id ?? null} />
+      <InfoPanel
+        photoId={activeCenterPhoto?.id ?? null}
+        refreshKey={activeCenterPhoto?.file_path}
+      />
     </div>
   );
 }

@@ -48,6 +48,25 @@ pub struct ScanResult {
     pub unsupported: usize,
     pub failed: usize,
     pub elapsed_ms: u128,
+    #[serde(default)]
+    pub video_skipped: usize,
+    #[serde(default)]
+    pub total_files: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LibraryFolder {
+    pub id: i64,
+    pub path: String,
+    pub added_at: i64,
+    pub last_scanned_at: Option<i64>,
+    pub video_skipped: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,4 +75,73 @@ pub struct LibraryStats {
     pub video_skipped: i64,
     pub earliest_taken_at: Option<i64>,
     pub latest_taken_at: Option<i64>,
+}
+
+/// 移动/复制遇到同名文件时的冲突策略（禁止静默覆盖）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPolicy {
+    Skip,
+    Rename,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PhotoOpFailure {
+    pub photo_id: i64,
+    pub file_name: String,
+    pub file_path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransferConflict {
+    pub photo_id: i64,
+    pub file_name: String,
+    pub target_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferPreflight {
+    pub total: usize,
+    pub valid_count: usize,
+    pub conflicts: Vec<TransferConflict>,
+    pub missing: Vec<PhotoOpFailure>,
+    pub same_dir: Vec<PhotoOpFailure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransferredPhoto {
+    pub photo_id: i64,
+    pub new_path: String,
+    pub new_file_name: String,
+    pub renamed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchTransferResult {
+    pub succeeded: Vec<TransferredPhoto>,
+    pub skipped: Vec<PhotoOpFailure>,
+    pub missing: Vec<PhotoOpFailure>,
+    pub failed: Vec<PhotoOpFailure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchTrashResult {
+    pub trashed_count: usize,
+    pub missing_cleaned_count: usize,
+    pub removed_ids: Vec<i64>,
+    pub failed: Vec<PhotoOpFailure>,
+    pub thumb_cleanup_warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardCopyResult {
+    pub copied_count: usize,
+    pub missing: Vec<PhotoOpFailure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchFavoriteResult {
+    pub updated_ids: Vec<i64>,
+    pub favorite: bool,
 }

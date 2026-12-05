@@ -1,48 +1,168 @@
 import { create } from "zustand";
-import type { LibraryStats, PhotoSummary, ScanProgress, ScanResult } from "@/types";
+import type {
+  BatchFavoriteResult,
+  BatchTransferResult,
+  BatchTrashResult,
+  ConflictPolicy,
+  LibraryFolder,
+  LibraryStats,
+  PhotoSummary,
+  ScanProgress,
+  ScanResult,
+  ThumbComplete,
+} from "@/types";
 import * as api from "@/services/api";
+import { extractErrorMessage } from "@/utils/importFeedback";
+import type { OpFeedback } from "@/utils/photoOpsFeedback";
 
 interface LibraryState {
   libraryPath: string | null;
+  folders: LibraryFolder[];
   photos: PhotoSummary[];
   stats: LibraryStats | null;
   scanning: boolean;
   progress: ScanProgress | null;
+  /** 后台缩略图重建 / 历史 HEIC 自动恢复进度 */
+  thumbMaintenance: ScanProgress | null;
   lastScan: ScanResult | null;
+  scanError: string | null;
+  /** 照片右键/批量文件操作后的反馈（成功/警告/错误） */
+  opFeedback: OpFeedback | null;
+  importModalOpen: boolean;
   initialized: boolean;
 
   init: () => Promise<void>;
-  startScan: (path: string) => Promise<void>;
+  /** 兼容旧调用：扫描/导入单个文件夹（增量追加，不覆盖已有库） */
+  startScan: (path: string) => Promise<boolean>;
+  /** 增量导入单个文件夹（追加到已有库） */
+  importFolder: (path: string) => Promise<boolean>;
+  /** 调用系统文件夹选择器并导入；若对话框不可用则回退打开手动路径弹窗 */
+  pickAndImportFolder: () => Promise<boolean>;
+  /** 重新扫描所有已导入的文件夹 */
+  rescanAll: () => Promise<boolean>;
   refresh: () => Promise<void>;
   toggleFavorite: (id: number) => Promise<void>;
+  setFavoritesBatch: (ids: number[], favorite: boolean) => Promise<BatchFavoriteResult>;
+  trashPhotos: (ids: number[]) => Promise<BatchTrashResult>;
+  copyPhotosToDir: (
+    ids: number[],
+    targetDir: string,
+    policy: ConflictPolicy,
+  ) => Promise<BatchTransferResult>;
+  movePhotosToDir: (
+    ids: number[],
+    targetDir: string,
+    policy: ConflictPolicy,
+  ) => Promise<BatchTransferResult>;
+  setOpFeedback: (feedback: OpFeedback | null) => void;
+  clearFeedback: () => void;
+  openImportModal: () => void;
+  closeImportModal: () => void;
   _onProgress: (p: ScanProgress) => void;
   _onComplete: (r: ScanResult) => void;
+  _onThumbProgress: (p: ScanProgress) => void;
+  _onThumbComplete: (r: ThumbComplete) => void;
 }
+
+const THUMB_REFRESH_INTERVAL_MS = 1500;
+let lastThumbRefreshAt = 0;
+let thumbRefreshInFlight = false;
 
 export const useLibrary = create<LibraryState>((set, get) => ({
   libraryPath: null,
+  folders: [],
   photos: [],
   stats: null,
   scanning: false,
   progress: null,
+  thumbMaintenance: null,
   lastScan: null,
+  scanError: null,
+  opFeedback: null,
+  importModalOpen: false,
   initialized: false,
 
   init: async () => {
     if (get().initialized) return;
-    const libraryPath = await api.getLibraryPath();
-    set({ libraryPath, initialized: true });
+    const [libraryPath, folders] = await Promise.all([
+      api.getLibraryPath(),
+      api.listLibraryFolders().catch(() => [] as LibraryFolder[]),
+    ]);
+    set({
+      libraryPath: libraryPath ?? folders[0]?.path ?? null,
+      folders,
+      initialized: true,
+    });
     await get().refresh();
   },
 
-  startScan: async (path) => {
-    set({ scanning: true, progress: null, lastScan: null, libraryPath: path });
-    await api.scanLibrary(path);
+  startScan: async (path) => get().importFolder(path),
+
+  importFolder: async (path) => {
+    const trimmed = path.trim();
+    if (!trimmed) {
+      set({ scanError: "请选择或输入有效的文件夹路径", lastScan: null });
+      return false;
+    }
+    set({ scanning: true, progress: null, lastScan: null, scanError: null });
+    try {
+      await api.importFolder(trimmed);
+      return true;
+    } catch (err) {
+      set({
+        scanning: false,
+        progress: null,
+        scanError: extractErrorMessage(err),
+      });
+      return false;
+    }
+  },
+
+  pickAndImportFolder: async () => {
+    if (get().scanning) return false;
+    let selected: string | null = null;
+    try {
+      selected = await api.pickFolder("选择要导入的照片文件夹");
+    } catch {
+      // 非 Tauri 环境或对话框插件不可用时，回退到手动路径弹窗
+      set({ importModalOpen: true });
+      return false;
+    }
+    if (!selected) {
+      return false;
+    }
+    return get().importFolder(selected);
+  },
+
+  rescanAll: async () => {
+    if (get().scanning) return false;
+    set({ scanning: true, progress: null, lastScan: null, scanError: null });
+    try {
+      await api.rescanAllFolders();
+      return true;
+    } catch (err) {
+      set({
+        scanning: false,
+        progress: null,
+        scanError: extractErrorMessage(err),
+      });
+      return false;
+    }
   },
 
   refresh: async () => {
-    const [photos, stats] = await Promise.all([api.listFilmstrip(), api.getStats()]);
-    set({ photos, stats });
+    const [photos, stats, folders, libraryPath] = await Promise.all([
+      api.listFilmstrip(),
+      api.getStats(),
+      api.listLibraryFolders().catch(() => get().folders),
+      api.getLibraryPath().catch(() => get().libraryPath),
+    ]);
+    set({
+      photos,
+      stats,
+      folders,
+      libraryPath: libraryPath ?? folders[0]?.path ?? null,
+    });
   },
 
   toggleFavorite: async (id) => {
@@ -52,22 +172,104 @@ export const useLibrary = create<LibraryState>((set, get) => ({
     }));
   },
 
+  setFavoritesBatch: async (ids, favorite) => {
+    const res = await api.setFavorites(ids, favorite);
+    const updatedSet = new Set(res.updated_ids);
+    set((s) => ({
+      photos: s.photos.map((p) =>
+        updatedSet.has(p.id) ? { ...p, is_favorite: res.favorite } : p,
+      ),
+    }));
+    return res;
+  },
+
+  trashPhotos: async (ids) => {
+    const res = await api.trashPhotos(ids);
+    if (res.removed_ids.length > 0) {
+      const removedSet = new Set(res.removed_ids);
+      set((s) => ({
+        photos: s.photos.filter((p) => !removedSet.has(p.id)),
+        stats: s.stats
+          ? {
+              ...s.stats,
+              photo_count: Math.max(0, s.stats.photo_count - res.removed_ids.length),
+            }
+          : s.stats,
+      }));
+      await get().refresh();
+    }
+    return res;
+  },
+
+  copyPhotosToDir: async (ids, targetDir, policy) => {
+    return api.copyPhotosToDir(ids, targetDir, policy);
+  },
+
+  movePhotosToDir: async (ids, targetDir, policy) => {
+    const res = await api.movePhotosToDir(ids, targetDir, policy);
+    if (res.succeeded.length > 0) {
+      const movedMap = new Map(res.succeeded.map((m) => [m.photo_id, m]));
+      set((s) => ({
+        photos: s.photos.map((p) => {
+          const moved = movedMap.get(p.id);
+          return moved
+            ? { ...p, file_path: moved.new_path, file_name: moved.new_file_name }
+            : p;
+        }),
+      }));
+      await get().refresh();
+    }
+    return res;
+  },
+
+  setOpFeedback: (opFeedback) => set({ opFeedback }),
+
+  clearFeedback: () => set({ lastScan: null, scanError: null, opFeedback: null }),
+  openImportModal: () => set({ importModalOpen: true }),
+  closeImportModal: () => set({ importModalOpen: false }),
+
   _onProgress: (progress) => set({ progress }),
   _onComplete: (lastScan) => {
-    set({ lastScan, scanning: false, progress: null });
+    set({
+      lastScan,
+      scanning: false,
+      progress: null,
+      scanError: lastScan.error ?? null,
+    });
+    void get().refresh();
+  },
+  _onThumbProgress: (thumbMaintenance) => {
+    set({ thumbMaintenance });
+    const now = Date.now();
+    if (!thumbRefreshInFlight && now - lastThumbRefreshAt >= THUMB_REFRESH_INTERVAL_MS) {
+      lastThumbRefreshAt = now;
+      thumbRefreshInFlight = true;
+      void get()
+        .refresh()
+        .finally(() => {
+          thumbRefreshInFlight = false;
+        });
+    }
+  },
+  _onThumbComplete: () => {
+    set({ thumbMaintenance: null });
     void get().refresh();
   },
 }));
 
-/** 在 App 挂载时调用一次：初始化 + 订阅扫描事件 */
+/** 在 App 挂载时调用一次：初始化 + 订阅扫描与后台缩略图恢复事件 */
 export async function bootstrapLibrary(): Promise<() => void> {
-  const [unProg, unDone] = await Promise.all([
+  const [unProg, unDone, unThumbProg, unThumbDone] = await Promise.all([
     api.onScanProgress((p) => useLibrary.getState()._onProgress(p)),
     api.onScanComplete((r) => useLibrary.getState()._onComplete(r)),
+    api.onThumbsProgress((p) => useLibrary.getState()._onThumbProgress(p)),
+    api.onThumbsComplete((r) => useLibrary.getState()._onThumbComplete(r)),
   ]);
   await useLibrary.getState().init();
   return () => {
     unProg();
     unDone();
+    unThumbProg();
+    unThumbDone();
   };
 }

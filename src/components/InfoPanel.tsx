@@ -20,7 +20,13 @@ function Row({ label, value }: { label: string; value: string | null | undefined
   );
 }
 
-export function InfoPanel({ photoId }: { photoId: number | null }) {
+export function InfoPanel({
+  photoId,
+  refreshKey,
+}: {
+  photoId: number | null;
+  refreshKey?: string;
+}) {
   const [detail, setDetail] = useState<PhotoDetail | null>(null);
 
   useEffect(() => {
@@ -34,7 +40,7 @@ export function InfoPanel({ photoId }: { photoId: number | null }) {
     return () => {
       alive = false;
     };
-  }, [photoId]);
+  }, [photoId, refreshKey]);
 
   if (photoId == null) {
     return (

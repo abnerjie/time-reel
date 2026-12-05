@@ -8,9 +8,16 @@ use std::sync::Arc;
 use serde::Serialize;
 use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
 
 use crate::db;
-use crate::models::{LibraryStats, PhotoDetail, PhotoSummary, ScanProgress, ScanResult};
+use crate::heic;
+use crate::models::{
+    BatchFavoriteResult, BatchTransferResult, BatchTrashResult, ClipboardCopyResult,
+    ConflictPolicy, LibraryFolder, LibraryStats, PhotoDetail, PhotoOpFailure, PhotoSummary,
+    ScanProgress, ScanResult, TransferPreflight, TransferredPhoto,
+};
+use crate::ops;
 use crate::scanner;
 use crate::AppState;
 
@@ -56,63 +63,163 @@ pub async fn scan_library(
     state: State<'_, AppState>,
     lock: State<'_, ScanLock>,
 ) -> Result<(), String> {
-    let root = PathBuf::from(&path);
-    if !root.is_dir() {
-        return Err(format!("目录不存在或不可读: {path}"));
-    }
-    if lock.0.swap(true, Ordering::SeqCst) {
-        return Err("已有扫描任务进行中".into());
-    }
+    start_single_folder_scan(path, app, state, lock).await
+}
 
-    db::set_setting(&state.pool, "library_path", &path)
-        .await
-        .map_err(|e| e.to_string())?;
+/// 增量导入单个文件夹（追加到已有库，不覆盖历史照片）
+#[tauri::command]
+pub async fn import_folder(
+    path: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    lock: State<'_, ScanLock>,
+) -> Result<(), String> {
+    start_single_folder_scan(path, app, state, lock).await
+}
+
+async fn start_single_folder_scan(
+    path: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    lock: State<'_, ScanLock>,
+) -> Result<(), String> {
+    let normalized = scanner::normalize_folder_path(&path);
+    if normalized.is_empty() {
+        return Err("请选择或输入有效的文件夹路径".into());
+    }
+    let root = PathBuf::from(&normalized);
+    scanner::validate_folder_readable(&root)?;
+
+    if lock.0.swap(true, Ordering::SeqCst) {
+        return Err("已有导入或扫描任务进行中，请稍候".into());
+    }
 
     let pool = state.pool.clone();
-    let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let app_data = match app.path().app_data_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            lock.0.store(false, Ordering::SeqCst);
+            return Err(e.to_string());
+        }
+    };
     let lock2 = lock.0.clone();
 
     tauri::async_runtime::spawn(async move {
         let _guard = ScanGuard(lock2);
 
-        let existing: HashSet<String> =
-            match sqlx::query_scalar::<_, String>("SELECT content_hash FROM photos")
-                .fetch_all(&pool)
-                .await
-            {
-                Ok(v) => v.into_iter().collect(),
+        let (existing_hashes, existing_paths) =
+            match db::list_existing_hashes_and_paths(&pool).await {
+                Ok(v) => v,
                 Err(e) => {
-                    let _ = app.emit("scan://complete", err_result(e.to_string()));
+                    let _ = app.emit(
+                        "scan://complete",
+                        err_result(Some(normalized), format!("读取照片库索引失败：{e}")),
+                    );
                     return;
                 }
             };
+        let was_registered = db::has_library_folder(&pool, &normalized)
+            .await
+            .unwrap_or(false);
 
         let app2 = app.clone();
+        let root_clone = root.clone();
         let outcome = tauri::async_runtime::spawn_blocking(move || {
             let thumbs_dir = app_data.join("thumbs");
-            scanner::scan_dir(&root, &thumbs_dir, &existing, move |p: ScanProgress| {
-                let _ = app2.emit("scan://progress", p);
-            })
+            scanner::scan_dir_with_paths(
+                &root_clone,
+                &thumbs_dir,
+                &existing_hashes,
+                &existing_paths,
+                move |p: ScanProgress| {
+                    let _ = app2.emit("scan://progress", p);
+                },
+            )
         })
         .await;
 
-        let outcome = match outcome {
+        let mut outcome = match outcome {
             Ok(Ok(o)) => o,
             Ok(Err(e)) => {
-                let _ = app.emit("scan://complete", err_result(e.to_string()));
+                let _ = app.emit("scan://complete", err_result(Some(normalized), e.to_string()));
                 return;
             }
             Err(e) => {
-                let _ = app.emit("scan://complete", err_result(e.to_string()));
+                let _ = app.emit(
+                    "scan://complete",
+                    err_result(Some(normalized), format!("扫描任务异常中断：{e}")),
+                );
                 return;
             }
         };
 
-        if let Err(e) = insert_photos(&pool, &outcome.photos).await {
-            let _ = app.emit("scan://complete", err_result(e.to_string()));
-            return;
+        if !outcome.photos.is_empty() {
+            match db::insert_photos(&pool, &outcome.photos).await {
+                Ok(inserted) => {
+                    let attempted = outcome.photos.len();
+                    if inserted < attempted {
+                        let ignored = attempted - inserted;
+                        outcome.result.skipped_duplicate += ignored;
+                        outcome.result.imported = outcome.result.imported.saturating_sub(ignored);
+                    }
+                }
+                Err(e) => {
+                    let _ = app.emit(
+                        "scan://complete",
+                        err_result(Some(normalized), format!("写入照片库失败：{e}")),
+                    );
+                    return;
+                }
+            }
         }
-        let _ = db::set_setting(&pool, "video_skipped", &outcome.video_skipped.to_string()).await;
+
+        let r = &mut outcome.result;
+        r.folder_path = Some(normalized.clone());
+        let total_recognized = r.imported + r.skipped_duplicate + r.unsupported + r.failed;
+
+        if total_recognized > 0 || was_registered {
+            if let Err(e) =
+                db::upsert_library_folder(&pool, &normalized, outcome.video_skipped as i64).await
+            {
+                tracing::warn!("记录库目录失败 {normalized}: {e:#}");
+            }
+        }
+
+        if total_recognized == 0 && outcome.unreadable_entries > 0 {
+            r.error = Some(format!(
+                "无法读取该文件夹中的内容（共 {} 处无权限或读取失败）",
+                outcome.unreadable_entries
+            ));
+        } else if total_recognized == 0 && outcome.video_skipped > 0 {
+            r.notice = Some(format!(
+                "该文件夹中未找到可导入的照片（已跳过 {} 个视频，当前暂不支持视频）",
+                outcome.video_skipped
+            ));
+        } else if total_recognized == 0 {
+            r.notice = Some(
+                "该文件夹为空或未找到支持的图片文件（支持 JPG、PNG、WebP、TIFF、HEIC）".into(),
+            );
+        } else if outcome.unreadable_entries > 0 {
+            r.notice = Some(format!(
+                "部分内容无权限读取，已跳过 {} 个条目",
+                outcome.unreadable_entries
+            ));
+        } else if outcome.heic_codec_unavailable && r.unsupported > 0 {
+            r.notice = Some(format!(
+                "有 {} 张 HEIC 照片因系统缺少 HEIF/HEVC 图像扩展暂无法解码（安装扩展后重启可自动恢复）",
+                r.unsupported
+            ));
+        } else if r.imported == 0
+            && r.skipped_duplicate > 0
+            && r.unsupported == 0
+            && r.failed == 0
+        {
+            r.notice = Some(format!(
+                "未发现新照片，已跳过 {} 张重复照片",
+                r.skipped_duplicate
+            ));
+        }
+
         for f in &outcome.failed_files {
             tracing::warn!("解码失败，已跳过: {f}");
         }
@@ -122,18 +229,236 @@ pub async fn scan_library(
     Ok(())
 }
 
-fn err_result(_msg: String) -> ScanResult {
+/// 重新扫描所有已导入的库文件夹（不覆盖已有照片，仅增量发现新照片）
+#[tauri::command]
+pub async fn rescan_all_folders(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    lock: State<'_, ScanLock>,
+) -> Result<(), String> {
+    let mut folders: Vec<String> = db::list_library_folders(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|f| f.path)
+        .collect();
+
+    if folders.is_empty() {
+        if let Some(legacy) = db::get_setting(&state.pool, "library_path")
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            let norm = scanner::normalize_folder_path(&legacy);
+            if !norm.is_empty() {
+                folders.push(norm);
+            }
+        }
+    }
+
+    if folders.is_empty() {
+        return Err("尚未导入任何文件夹，请先点击「导入文件夹」".into());
+    }
+
+    if lock.0.swap(true, Ordering::SeqCst) {
+        return Err("已有导入或扫描任务进行中，请稍候".into());
+    }
+
+    let pool = state.pool.clone();
+    let app_data = match app.path().app_data_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            lock.0.store(false, Ordering::SeqCst);
+            return Err(e.to_string());
+        }
+    };
+    let lock2 = lock.0.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let _guard = ScanGuard(lock2);
+        let started = std::time::Instant::now();
+
+        let (mut existing_hashes, mut existing_paths) =
+            match db::list_existing_hashes_and_paths(&pool).await {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = app.emit(
+                        "scan://complete",
+                        err_result(None, format!("读取照片库索引失败：{e}")),
+                    );
+                    return;
+                }
+            };
+
+        let mut agg = ScanResult {
+            imported: 0,
+            skipped_duplicate: 0,
+            unsupported: 0,
+            failed: 0,
+            elapsed_ms: 0,
+            video_skipped: 0,
+            total_files: 0,
+            folder_path: None,
+            error: None,
+            notice: None,
+        };
+        let mut inaccessible: Vec<String> = Vec::new();
+        let mut total_unreadable_entries = 0usize;
+        let mut any_heic_codec_unavailable = false;
+        let folder_total = folders.len();
+
+        for (idx, folder) in folders.into_iter().enumerate() {
+            let root = PathBuf::from(&folder);
+            if let Err(err_msg) = scanner::validate_folder_readable(&root) {
+                tracing::warn!("重扫跳过不可读目录 {folder}: {err_msg}");
+                inaccessible.push(err_msg);
+                continue;
+            }
+
+            let app2 = app.clone();
+            let thumbs_dir = app_data.join("thumbs");
+            let hashes_snapshot = existing_hashes.clone();
+            let paths_snapshot = existing_paths.clone();
+            let prefix = if folder_total > 1 {
+                format!("[{}/{}] ", idx + 1, folder_total)
+            } else {
+                String::new()
+            };
+
+            let outcome = tauri::async_runtime::spawn_blocking(move || {
+                scanner::scan_dir_with_paths(
+                    &root,
+                    &thumbs_dir,
+                    &hashes_snapshot,
+                    &paths_snapshot,
+                    move |mut p: ScanProgress| {
+                        if !prefix.is_empty() {
+                            p.current = format!("{prefix}{}", p.current);
+                        }
+                        let _ = app2.emit("scan://progress", p);
+                    },
+                )
+            })
+            .await;
+
+            let mut outcome = match outcome {
+                Ok(Ok(o)) => o,
+                Ok(Err(e)) => {
+                    inaccessible.push(e.to_string());
+                    continue;
+                }
+                Err(e) => {
+                    inaccessible.push(format!("扫描 {folder} 异常：{e}"));
+                    continue;
+                }
+            };
+
+            if !outcome.photos.is_empty() {
+                match db::insert_photos(&pool, &outcome.photos).await {
+                    Ok(inserted) => {
+                        let attempted = outcome.photos.len();
+                        if inserted < attempted {
+                            let ignored = attempted - inserted;
+                            outcome.result.skipped_duplicate += ignored;
+                            outcome.result.imported =
+                                outcome.result.imported.saturating_sub(ignored);
+                        }
+                        for p in &outcome.photos {
+                            existing_hashes.insert(p.content_hash.clone());
+                            existing_paths.insert(p.file_path.clone());
+                        }
+                    }
+                    Err(e) => {
+                        let _ = app.emit(
+                            "scan://complete",
+                            err_result(Some(folder), format!("写入照片库失败：{e}")),
+                        );
+                        return;
+                    }
+                }
+            }
+
+            if let Err(e) =
+                db::upsert_library_folder(&pool, &folder, outcome.video_skipped as i64).await
+            {
+                tracing::warn!("更新库目录时间戳失败 {folder}: {e:#}");
+            }
+
+            agg.imported += outcome.result.imported;
+            agg.skipped_duplicate += outcome.result.skipped_duplicate;
+            agg.unsupported += outcome.result.unsupported;
+            agg.failed += outcome.result.failed;
+            agg.video_skipped += outcome.video_skipped;
+            agg.total_files += outcome.result.total_files;
+            total_unreadable_entries += outcome.unreadable_entries;
+            any_heic_codec_unavailable |= outcome.heic_codec_unavailable;
+            for f in &outcome.failed_files {
+                tracing::warn!("解码失败，已跳过: {f}");
+            }
+        }
+
+        agg.elapsed_ms = started.elapsed().as_millis();
+        if inaccessible.len() == folder_total {
+            agg.error = Some(inaccessible.join("；"));
+        } else if !inaccessible.is_empty() {
+            agg.notice = Some(format!(
+                "有 {} 个历史文件夹不可访问：{}",
+                inaccessible.len(),
+                inaccessible[0]
+            ));
+        } else if total_unreadable_entries > 0 {
+            agg.notice = Some(format!(
+                "部分子目录无权限读取，已跳过 {total_unreadable_entries} 个条目"
+            ));
+        } else if any_heic_codec_unavailable && agg.unsupported > 0 {
+            agg.notice = Some(format!(
+                "有 {} 张 HEIC 照片因系统缺少 HEIF/HEVC 图像扩展暂无法解码（安装扩展后重启可自动恢复）",
+                agg.unsupported
+            ));
+        } else if agg.imported == 0
+            && agg.skipped_duplicate > 0
+            && agg.unsupported == 0
+            && agg.failed == 0
+        {
+            agg.notice = Some(format!(
+                "已是最新，未发现新照片（共跳过 {} 张已有照片）",
+                agg.skipped_duplicate
+            ));
+        } else if agg.imported == 0
+            && agg.skipped_duplicate == 0
+            && agg.unsupported == 0
+            && agg.failed == 0
+        {
+            agg.notice = Some("已扫描全部目录，未发现可导入的照片".into());
+        }
+
+        let _ = app.emit("scan://complete", agg);
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_library_folders(
+    state: State<'_, AppState>,
+) -> Result<Vec<LibraryFolder>, String> {
+    db::list_library_folders(&state.pool)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn err_result(folder_path: Option<String>, msg: String) -> ScanResult {
     ScanResult {
         imported: 0,
         skipped_duplicate: 0,
         unsupported: 0,
         failed: 1,
         elapsed_ms: 0,
+        video_skipped: 0,
+        total_files: 0,
+        folder_path,
+        error: Some(msg),
+        notice: None,
     }
-}
-
-async fn insert_photos(pool: &SqlitePool, photos: &[scanner::NewPhoto]) -> anyhow::Result<()> {
-    db::insert_photos(pool, photos).await
 }
 
 /// 批量重建库中所有可解码照片的缩略图/预览图，返回 (重建成功数, 失败数)
@@ -206,6 +531,103 @@ pub async fn run_thumb_rebuild(app: AppHandle, pool: SqlitePool) -> Result<(usiz
     Ok((rebuilt, failed))
 }
 
+/// 批量自动恢复库中历史标记为 `unsupported` 的 HEIC/HEIF 照片：
+/// 补全宽高、EXIF 拍摄时间/参数及缩略图/预览图，并将 `decode_status` 更新为 `ok`。
+/// 若当前系统缺少 HEIF/HEVC 扩展则优雅跳过，不修改原 `unsupported` 状态，不崩溃。
+pub async fn run_heic_recovery(app: AppHandle, pool: SqlitePool) -> Result<(usize, usize), String> {
+    let jobs = db::list_recoverable_heic_jobs(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    if jobs.is_empty() {
+        return Ok((0, 0));
+    }
+
+    if !heic::is_codec_available() {
+        tracing::warn!(
+            "检测到 {} 条历史 HEIC/HEIF 记录，但当前系统未安装 HEIF 图像扩展，跳过自动恢复",
+            jobs.len()
+        );
+        return Ok((0, 0));
+    }
+
+    let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let thumbs_dir = app_data.join("thumbs");
+    let total = jobs.len();
+    let mut recovered_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut aborted_due_to_codec = false;
+
+    tracing::info!("开始后台自动恢复 {total} 条历史 HEIC/HEIF 照片");
+
+    for (i, job) in jobs.into_iter().enumerate() {
+        let current = Path::new(&job.file_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| job.file_path.clone());
+
+        let file_path = PathBuf::from(&job.file_path);
+        let thumbs_dir_clone = thumbs_dir.clone();
+        let content_hash = job.content_hash.clone();
+
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            scanner::recover_photo(&file_path, &thumbs_dir_clone, &content_hash)
+        })
+        .await;
+
+        match res {
+            Ok(Ok(recovered)) => {
+                match db::update_recovered_photo(&pool, job.id, &recovered).await {
+                    Ok(()) => recovered_count += 1,
+                    Err(e) => {
+                        tracing::warn!("回填 HEIC 记录失败 id={}: {e:#}", job.id);
+                        failed_count += 1;
+                    }
+                }
+            }
+            Ok(Err(scanner::DecodeError::CodecUnavailable(reason))) => {
+                tracing::warn!(
+                    "系统缺少 HEVC/HEIF 解码组件，中止自动恢复并保留剩余记录为 unsupported: {reason}"
+                );
+                aborted_due_to_codec = true;
+                break;
+            }
+            Ok(Err(scanner::DecodeError::Failed(e))) => {
+                tracing::warn!("自动恢复 HEIC 失败（将标记为 failed） {}: {e:#}", job.file_path);
+                if let Err(db_err) = db::mark_photo_decode_failed(&pool, job.id).await {
+                    tracing::warn!("更新失败状态出错 id={}: {db_err:#}", job.id);
+                }
+                failed_count += 1;
+            }
+            Err(e) => {
+                tracing::warn!("自动恢复 HEIC 任务异常 {}: {e}", job.file_path);
+                failed_count += 1;
+            }
+        }
+
+        let _ = app.emit(
+            "thumbs://progress",
+            ThumbProgress {
+                total,
+                done: i + 1,
+                current,
+            },
+        );
+    }
+
+    let _ = app.emit(
+        "thumbs://complete",
+        ThumbComplete {
+            rebuilt: recovered_count,
+            failed: failed_count,
+        },
+    );
+    tracing::info!(
+        "历史 HEIC 自动恢复结束: recovered={recovered_count}, failed={failed_count}, aborted_codec={aborted_due_to_codec}"
+    );
+
+    Ok((recovered_count, failed_count))
+}
+
 #[tauri::command]
 pub async fn rebuild_thumbnails(
     app: AppHandle,
@@ -220,15 +642,27 @@ pub async fn rebuild_thumbnails(
     let ver = db::get_setting(&state.pool, "thumb_version")
         .await
         .map_err(|e| e.to_string())?;
-    if is_thumb_version_current(ver.as_deref()) {
+    let need_version_rebuild = !is_thumb_version_current(ver.as_deref());
+    let pending_heic = db::list_recoverable_heic_jobs(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let need_heic_recovery = !pending_heic.is_empty() && heic::is_codec_available();
+    if !need_version_rebuild && !need_heic_recovery {
         return Ok(());
     }
 
     let pool = state.pool.clone();
     tauri::async_runtime::spawn(async move {
         let _guard = guard;
-        if let Err(e) = run_thumb_rebuild(app, pool).await {
-            tracing::warn!("缩略图重建失败: {e}");
+        if need_version_rebuild {
+            if let Err(e) = run_thumb_rebuild(app.clone(), pool.clone()).await {
+                tracing::warn!("缩略图重建失败: {e}");
+            }
+        }
+        if need_heic_recovery {
+            if let Err(e) = run_heic_recovery(app, pool).await {
+                tracing::warn!("历史 HEIC 自动恢复失败: {e}");
+            }
         }
     });
 
@@ -270,7 +704,327 @@ pub async fn toggle_favorite(id: i64, state: State<'_, AppState>) -> Result<bool
 
 #[tauri::command]
 pub async fn get_library_path(state: State<'_, AppState>) -> Result<Option<String>, String> {
-    db::get_setting(&state.pool, "library_path")
+    if let Some(p) = db::get_setting(&state.pool, "library_path")
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?
+    {
+        if !p.trim().is_empty() {
+            return Ok(Some(p));
+        }
+    }
+    let folders = db::list_library_folders(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(folders.into_iter().next().map(|f| f.path))
+}
+
+/// 使用系统默认程序打开单张照片
+#[tauri::command]
+pub async fn open_photo_file(
+    id: i64,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let records = db::get_photo_file_records(&state.pool, &[id])
+        .await
+        .map_err(|e| format!("查询照片记录失败：{e}"))?;
+    let rec = records
+        .into_iter()
+        .next()
+        .ok_or_else(|| "照片记录不存在或已被移除".to_string())?;
+
+    let path = PathBuf::from(&rec.file_path);
+    match ops::check_file_presence(&path) {
+        ops::FilePresence::Exists => {}
+        ops::FilePresence::Missing => {
+            return Err(format!("原文件不存在（可能已被移动或删除）：{}", rec.file_path));
+        }
+        ops::FilePresence::Error(reason) => {
+            return Err(format!("无法访问原文件 {}：{reason}", rec.file_path));
+        }
+    }
+
+    app.opener()
+        .open_path(rec.file_path.as_str(), None::<&str>)
+        .map_err(|e| format!("调用系统程序打开失败：{e}"))
+}
+
+/// 在系统资源管理器/文件管理器中定位并高亮显示单张照片
+#[tauri::command]
+pub async fn reveal_photo_in_folder(
+    id: i64,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let records = db::get_photo_file_records(&state.pool, &[id])
+        .await
+        .map_err(|e| format!("查询照片记录失败：{e}"))?;
+    let rec = records
+        .into_iter()
+        .next()
+        .ok_or_else(|| "照片记录不存在或已被移除".to_string())?;
+
+    let path = PathBuf::from(&rec.file_path);
+    match ops::check_file_presence(&path) {
+        ops::FilePresence::Exists => {}
+        ops::FilePresence::Missing => {
+            return Err(format!("原文件不存在（可能已被移动或删除）：{}", rec.file_path));
+        }
+        ops::FilePresence::Error(reason) => {
+            return Err(format!("无法访问原文件 {}：{reason}", rec.file_path));
+        }
+    }
+
+    app.opener()
+        .reveal_item_in_dir(&path)
+        .map_err(|e| format!("在资源管理器中显示失败：{e}"))
+}
+
+/// 将选中的照片文件复制到系统剪贴板（Windows 下为 CF_HDROP，可直接 Ctrl+V 粘贴）
+#[tauri::command]
+pub async fn copy_photos_to_clipboard(
+    ids: Vec<i64>,
+    state: State<'_, AppState>,
+) -> Result<ClipboardCopyResult, String> {
+    if ids.is_empty() {
+        return Err("未选择任何照片".into());
+    }
+    let records = db::get_photo_file_records(&state.pool, &ids)
+        .await
+        .map_err(|e| format!("查询照片记录失败：{e}"))?;
+    if records.is_empty() {
+        return Err("所选照片记录不存在或已被移除".into());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || ops::copy_files_to_system_clipboard(&records))
+        .await
+        .map_err(|e| format!("剪贴板任务异常中断：{e}"))?
+}
+
+/// 批量设置收藏或取消收藏
+#[tauri::command]
+pub async fn set_favorites(
+    ids: Vec<i64>,
+    favorite: bool,
+    state: State<'_, AppState>,
+) -> Result<BatchFavoriteResult, String> {
+    if ids.is_empty() {
+        return Ok(BatchFavoriteResult {
+            updated_ids: Vec::new(),
+            favorite,
+        });
+    }
+    let updated_ids = db::set_favorites(&state.pool, &ids, favorite)
+        .await
+        .map_err(|e| format!("更新收藏状态失败：{e}"))?;
+    Ok(BatchFavoriteResult {
+        updated_ids,
+        favorite,
+    })
+}
+
+/// 移动或复制前只读预检：检查同名冲突与丢失文件
+#[tauri::command]
+pub async fn inspect_transfer_conflicts(
+    ids: Vec<i64>,
+    target_dir: String,
+    state: State<'_, AppState>,
+) -> Result<TransferPreflight, String> {
+    if ids.is_empty() {
+        return Err("未选择任何照片".into());
+    }
+    let records = db::get_photo_file_records(&state.pool, &ids)
+        .await
+        .map_err(|e| format!("查询照片记录失败：{e}"))?;
+    if records.is_empty() {
+        return Err("所选照片记录不存在或已被移除".into());
+    }
+    let target = PathBuf::from(target_dir);
+    tauri::async_runtime::spawn_blocking(move || ops::inspect_transfer_conflicts(&records, &target))
+        .await
+        .map_err(|e| format!("预检任务异常中断：{e}"))?
+}
+
+/// 批量复制照片到目标文件夹（按 conflict_policy 处理同名冲突，绝不静默覆盖）
+#[tauri::command]
+pub async fn copy_photos_to_dir(
+    ids: Vec<i64>,
+    target_dir: String,
+    conflict_policy: ConflictPolicy,
+    state: State<'_, AppState>,
+) -> Result<BatchTransferResult, String> {
+    if ids.is_empty() {
+        return Err("未选择任何照片".into());
+    }
+    let records = db::get_photo_file_records(&state.pool, &ids)
+        .await
+        .map_err(|e| format!("查询照片记录失败：{e}"))?;
+    if records.is_empty() {
+        return Err("所选照片记录不存在或已被移除".into());
+    }
+    let target = PathBuf::from(target_dir);
+    tauri::async_runtime::spawn_blocking(move || {
+        ops::copy_photos_to_dir(&records, &target, conflict_policy)
+    })
+    .await
+    .map_err(|e| format!("复制任务异常中断：{e}"))?
+}
+
+/// 批量移动（剪切）照片到目标文件夹，同步更新数据库路径与文件名（绝不静默覆盖）
+#[tauri::command]
+pub async fn move_photos_to_dir(
+    ids: Vec<i64>,
+    target_dir: String,
+    conflict_policy: ConflictPolicy,
+    state: State<'_, AppState>,
+) -> Result<BatchTransferResult, String> {
+    if ids.is_empty() {
+        return Err("未选择任何照片".into());
+    }
+    let target = ops::validate_target_dir(Path::new(&target_dir))?;
+    let records = db::get_photo_file_records(&state.pool, &ids)
+        .await
+        .map_err(|e| format!("查询照片记录失败：{e}"))?;
+    if records.is_empty() {
+        return Err("所选照片记录不存在或已被移除".into());
+    }
+
+    let mut result = BatchTransferResult {
+        succeeded: Vec::new(),
+        skipped: Vec::new(),
+        missing: Vec::new(),
+        failed: Vec::new(),
+    };
+    let mut reserved: HashSet<String> = HashSet::new();
+
+    for rec in records {
+        let rec_clone = rec.clone();
+        let target_clone = target.clone();
+        let mut reserved_snapshot = reserved.clone();
+        let move_res = tauri::async_runtime::spawn_blocking(move || {
+            let outcome = ops::move_single_photo(
+                &rec_clone,
+                &target_clone,
+                conflict_policy,
+                &mut reserved_snapshot,
+            );
+            (outcome, reserved_snapshot)
+        })
+        .await
+        .map_err(|e| format!("移动任务异常中断：{e}"))?;
+
+        reserved = move_res.1;
+        match move_res.0 {
+            ops::SingleMoveOutcome::Moved {
+                new_path,
+                new_file_name,
+                renamed,
+            } => {
+                let new_path_str = new_path.to_string_lossy().into_owned();
+                match db::update_photo_location(&state.pool, rec.id, &new_path_str, &new_file_name)
+                    .await
+                {
+                    Ok(()) => {
+                        result.succeeded.push(TransferredPhoto {
+                            photo_id: rec.id,
+                            new_path: new_path_str,
+                            new_file_name,
+                            renamed,
+                        });
+                    }
+                    Err(db_err) => {
+                        // DB 更新失败：尝试将文件移回原路径，确保磁盘与库记录一致
+                        let orig_path = PathBuf::from(&rec.file_path);
+                        let rollback_res = tauri::async_runtime::spawn_blocking(move || {
+                            ops::move_file_no_overwrite(&new_path, &orig_path)
+                        })
+                        .await;
+                        let rollback_note = match rollback_res {
+                            Ok(Ok(())) => "（已自动恢复原文件位置）".to_string(),
+                            Ok(Err(re)) => format!("（回滚原文件位置失败：{re}）"),
+                            Err(je) => format!("（回滚任务异常：{je}）"),
+                        };
+                        result.failed.push(PhotoOpFailure {
+                            photo_id: rec.id,
+                            file_name: rec.file_name,
+                            file_path: rec.file_path,
+                            reason: format!("更新数据库路径失败：{db_err}{rollback_note}"),
+                        });
+                    }
+                }
+            }
+            ops::SingleMoveOutcome::Missing(f) => result.missing.push(f),
+            ops::SingleMoveOutcome::Skipped(f) => result.skipped.push(f),
+            ops::SingleMoveOutcome::Failed(f) => result.failed.push(f),
+        }
+    }
+
+    Ok(result)
+}
+
+/// 将选中照片安全移入系统回收站（可恢复），并同步删除数据库行与缩略图缓存
+#[tauri::command]
+pub async fn trash_photos(
+    ids: Vec<i64>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BatchTrashResult, String> {
+    if ids.is_empty() {
+        return Err("未选择任何照片".into());
+    }
+    let records = db::get_photo_file_records(&state.pool, &ids)
+        .await
+        .map_err(|e| format!("查询照片记录失败：{e}"))?;
+    if records.is_empty() {
+        return Err("所选照片记录不存在或已被移除".into());
+    }
+
+    let thumbs_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取应用缓存目录：{e}"))?
+        .join("thumbs");
+
+    // 1. 先执行系统回收站操作（绝不物理删除）；单条失败保留记录
+    let plan = tauri::async_runtime::spawn_blocking(move || {
+        ops::execute_trash_stage(&records, ops::move_path_to_system_trash)
+    })
+    .await
+    .map_err(|e| format!("移入回收站任务异常中断：{e}"))?;
+
+    let mut removed_ids =
+        Vec::with_capacity(plan.trashed_ids.len() + plan.missing_cleaned_ids.len());
+    removed_ids.extend_from_slice(&plan.trashed_ids);
+    removed_ids.extend_from_slice(&plan.missing_cleaned_ids);
+
+    // 2. 仅对已成功入回收站或原文件本已丢失的条目，在事务中删除 DB 行与收藏记录
+    if !removed_ids.is_empty() {
+        db::delete_photos_by_ids(&state.pool, &removed_ids)
+            .await
+            .map_err(|e| format!("清理数据库照片索引失败：{e}"))?;
+    }
+
+    // 3. 仅在 DB 删除成功后，清理 thumbs 目录内的对应缩略图与预览图文件
+    let cache_paths = plan.cache_paths_to_clean;
+    let thumb_cleanup_warnings = if !removed_ids.is_empty() && !cache_paths.is_empty() {
+        tauri::async_runtime::spawn_blocking(move || {
+            ops::cleanup_cached_thumb_files(&thumbs_dir, &cache_paths)
+        })
+        .await
+        .unwrap_or_else(|e| vec![format!("清理缩略图缓存任务异常：{e}")])
+    } else {
+        Vec::new()
+    };
+
+    for w in &thumb_cleanup_warnings {
+        tracing::warn!("{w}");
+    }
+
+    Ok(BatchTrashResult {
+        trashed_count: plan.trashed_ids.len(),
+        missing_cleaned_count: plan.missing_cleaned_ids.len(),
+        removed_ids,
+        failed: plan.failed,
+        thumb_cleanup_warnings,
+    })
 }

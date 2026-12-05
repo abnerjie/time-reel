@@ -13,6 +13,8 @@ import type { PhotoSummary } from "@/types";
 /** 时间轴页面：左侧按「年-月」排列的时间子栏 + 右侧所选月份的照片主网格 */
 export function TimelinePage() {
   const photos = useLibrary((s) => s.photos);
+  const pickAndImportFolder = useLibrary((s) => s.pickAndImportFolder);
+  const scanning = useLibrary((s) => s.scanning);
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const contentScrollRef = useRef<HTMLDivElement>(null);
@@ -70,6 +72,14 @@ export function TimelinePage() {
         <p className="text-xs text-moon-muted">
           导入照片后，这里会按拍摄年月为你整理每一段记忆
         </p>
+        <button
+          type="button"
+          disabled={scanning}
+          onClick={() => void pickAndImportFolder()}
+          className="mt-2 rounded-full bg-gold px-4 py-1.5 text-xs font-medium text-ink transition-colors duration-200 ease-cinema hover:bg-[#e3c08e] disabled:opacity-40"
+        >
+          + 导入文件夹
+        </button>
       </div>
     );
   }

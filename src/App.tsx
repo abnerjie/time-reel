@@ -3,25 +3,31 @@ import { HashRouter, Route, Routes, Navigate, Outlet } from "react-router-dom";
 import { bootstrapLibrary, useLibrary } from "@/stores/library";
 import { Sidebar } from "@/components/Sidebar";
 import { TopBar } from "@/components/TopBar";
+import { ImportFolderModal } from "@/components/ImportFolderModal";
 import { HomePage } from "@/pages/HomePage";
 import { PlayerPage } from "@/pages/PlayerPage";
 import { Onboarding } from "@/pages/Onboarding";
 import { FavoritesPage } from "@/pages/FavoritesPage";
 import { TimelinePage } from "@/pages/TimelinePage";
+import { SettingsPage } from "@/pages/SettingsPage";
 
 /** 带侧栏/顶栏的应用壳（布局路由，内容经 Outlet 渲染） */
 function ShellLayout() {
-  const libraryPath = useLibrary((s) => s.libraryPath);
-  const startScan = useLibrary((s) => s.startScan);
+  const pickAndImportFolder = useLibrary((s) => s.pickAndImportFolder);
+  const rescanAll = useLibrary((s) => s.rescanAll);
   return (
     <div className="relative flex h-full">
       <Sidebar />
       <div className="flex min-w-0 flex-1 flex-col">
-        <TopBar onRescan={() => libraryPath && void startScan(libraryPath)} />
+        <TopBar
+          onImport={() => void pickAndImportFolder()}
+          onRescan={() => void rescanAll()}
+        />
         <main className="min-h-0 flex-1">
           <Outlet />
         </main>
       </div>
+      <ImportFolderModal />
       <div className="cinema-grain" />
       <div className="cinema-vignette" />
     </div>
@@ -31,6 +37,8 @@ function ShellLayout() {
 export default function App() {
   const initialized = useLibrary((s) => s.initialized);
   const libraryPath = useLibrary((s) => s.libraryPath);
+  const folders = useLibrary((s) => s.folders);
+  const photoCount = useLibrary((s) => s.stats?.photo_count ?? 0);
 
   useEffect(() => {
     let dispose: (() => void) | undefined;
@@ -46,7 +54,8 @@ export default function App() {
     );
   }
 
-  if (!libraryPath) {
+  const hasLibrary = folders.length > 0 || Boolean(libraryPath) || photoCount > 0;
+  if (!hasLibrary) {
     return (
       <>
         <Onboarding />
@@ -65,6 +74,7 @@ export default function App() {
           <Route path="/" element={<HomePage />} />
           <Route path="/timeline" element={<TimelinePage />} />
           <Route path="/favorites" element={<FavoritesPage />} />
+          <Route path="/settings" element={<SettingsPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

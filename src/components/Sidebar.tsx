@@ -9,7 +9,7 @@ const NAV = [
   { to: "/collections", label: "智能分类", icon: "✦", ready: false },
   { to: "/favorites", label: "我的收藏", icon: "★", ready: true },
   { to: "/memories", label: "时光胶囊", icon: "❖", ready: false },
-  { to: "/settings", label: "设置", icon: "⚙", ready: false },
+  { to: "/settings", label: "设置", icon: "⚙", ready: true },
 ];
 
 export function Sidebar() {

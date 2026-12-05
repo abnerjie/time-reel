@@ -21,6 +21,9 @@ export function PlayerPage() {
     [photos, photoId],
   );
 
+  const currentSummary = index >= 0 ? photos[index] : undefined;
+  const currentThumbPath = currentSummary?.thumb_path ?? null;
+
   useEffect(() => {
     let alive = true;
     getPhoto(photoId)
@@ -30,7 +33,7 @@ export function PlayerPage() {
     return () => {
       alive = false;
     };
-  }, [photoId]);
+  }, [photoId, currentThumbPath]);
 
   const go = useCallback(
     (delta: number) => {

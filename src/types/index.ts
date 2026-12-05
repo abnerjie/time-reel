@@ -34,12 +34,30 @@ export interface ScanProgress {
   current: string;
 }
 
+export interface ThumbComplete {
+  rebuilt: number;
+  failed: number;
+}
+
 export interface ScanResult {
   imported: number;
   skipped_duplicate: number;
   unsupported: number;
   failed: number;
   elapsed_ms: number;
+  video_skipped?: number;
+  total_files?: number;
+  folder_path?: string;
+  error?: string;
+  notice?: string;
+}
+
+export interface LibraryFolder {
+  id: number;
+  path: string;
+  added_at: number;
+  last_scanned_at: number | null;
+  video_skipped: number;
 }
 
 export interface LibraryStats {
@@ -47,4 +65,59 @@ export interface LibraryStats {
   video_skipped: number;
   earliest_taken_at: number | null;
   latest_taken_at: number | null;
+}
+
+export type ConflictPolicy = "skip" | "rename";
+
+export interface PhotoOpFailure {
+  photo_id: number;
+  file_name: string;
+  file_path: string;
+  reason: string;
+}
+
+export interface TransferConflict {
+  photo_id: number;
+  file_name: string;
+  target_path: string;
+}
+
+export interface TransferPreflight {
+  total: number;
+  valid_count: number;
+  conflicts: TransferConflict[];
+  missing: PhotoOpFailure[];
+  same_dir: PhotoOpFailure[];
+}
+
+export interface TransferredPhoto {
+  photo_id: number;
+  new_path: string;
+  new_file_name: string;
+  renamed: boolean;
+}
+
+export interface BatchTransferResult {
+  succeeded: TransferredPhoto[];
+  skipped: PhotoOpFailure[];
+  missing: PhotoOpFailure[];
+  failed: PhotoOpFailure[];
+}
+
+export interface BatchTrashResult {
+  trashed_count: number;
+  missing_cleaned_count: number;
+  removed_ids: number[];
+  failed: PhotoOpFailure[];
+  thumb_cleanup_warnings: string[];
+}
+
+export interface ClipboardCopyResult {
+  copied_count: number;
+  missing: PhotoOpFailure[];
+}
+
+export interface BatchFavoriteResult {
+  updated_ids: number[];
+  favorite: boolean;
 }

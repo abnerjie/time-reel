@@ -2,7 +2,9 @@
 
 mod commands;
 mod db;
+mod heic;
 mod models;
+mod ops;
 mod scanner;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +25,8 @@ fn main() {
         .init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let app_data = app.path().app_data_dir()?;
             std::fs::create_dir_all(&app_data)?;
@@ -39,12 +43,9 @@ fn main() {
                     Ok(v) => v,
                     Err(e) => {
                         tracing::warn!("读取 thumb_version 失败: {e:#}");
-                        return;
+                        None
                     }
                 };
-                if commands::is_thumb_version_current(ver.as_deref()) {
-                    return;
-                }
                 let photo_count = match db::get_stats(&pool).await {
                     Ok(s) => s.photo_count,
                     Err(e) => {
@@ -52,19 +53,54 @@ fn main() {
                         return;
                     }
                 };
-                if photo_count <= 0 {
+                let need_thumb_upgrade =
+                    photo_count > 0 && !commands::is_thumb_version_current(ver.as_deref());
+
+                let pending_heic_count = match db::list_recoverable_heic_jobs(&pool).await {
+                    Ok(jobs) => jobs.len(),
+                    Err(e) => {
+                        tracing::warn!("查询待恢复 HEIC 记录失败: {e:#}");
+                        0
+                    }
+                };
+                let need_heic_recovery = if pending_heic_count > 0 {
+                    if heic::is_codec_available() {
+                        true
+                    } else {
+                        tracing::warn!(
+                            "库中有 {pending_heic_count} 条历史 HEIC 记录，但当前系统未安装 HEIF 图像扩展，跳过启动自动恢复"
+                        );
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if !need_thumb_upgrade && !need_heic_recovery {
                     return;
                 }
                 if scan_lock.swap(true, Ordering::SeqCst) {
-                    tracing::info!("已有任务进行中，跳过启动自动重建缩略图");
+                    tracing::info!("已有任务进行中，跳过启动后台缩略图维护");
                     return;
                 }
                 let _guard = commands::ScanGuard::new(scan_lock);
-                tracing::info!(
-                    "检测到老库缩略图版本需升级（共 {photo_count} 条记录），开始后台重建"
-                );
-                if let Err(e) = commands::run_thumb_rebuild(handle, pool).await {
-                    tracing::warn!("后台自动重建缩略图失败: {e}");
+
+                if need_thumb_upgrade {
+                    tracing::info!(
+                        "检测到老库缩略图版本需升级（共 {photo_count} 条记录），开始后台重建"
+                    );
+                    if let Err(e) = commands::run_thumb_rebuild(handle.clone(), pool.clone()).await
+                    {
+                        tracing::warn!("后台自动重建缩略图失败: {e}");
+                    }
+                }
+                if need_heic_recovery {
+                    tracing::info!(
+                        "检测到 {pending_heic_count} 条历史 HEIC 记录待恢复，开始后台自动生成缩略图与补全 EXIF"
+                    );
+                    if let Err(e) = commands::run_heic_recovery(handle, pool).await {
+                        tracing::warn!("后台自动恢复 HEIC 失败: {e}");
+                    }
                 }
             });
 
@@ -72,6 +108,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::scan_library,
+            commands::import_folder,
+            commands::rescan_all_folders,
+            commands::list_library_folders,
             commands::rebuild_thumbnails,
             commands::list_photos,
             commands::list_filmstrip,
@@ -79,6 +118,14 @@ fn main() {
             commands::get_stats,
             commands::toggle_favorite,
             commands::get_library_path,
+            commands::open_photo_file,
+            commands::reveal_photo_in_folder,
+            commands::copy_photos_to_clipboard,
+            commands::set_favorites,
+            commands::inspect_transfer_conflicts,
+            commands::copy_photos_to_dir,
+            commands::move_photos_to_dir,
+            commands::trash_photos,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Time Reel");

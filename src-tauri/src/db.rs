@@ -1,11 +1,12 @@
 //! SQLite 连接与查询（sqlx，WAL 模式）
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 
-use crate::models::{LibraryStats, PhotoDetail, PhotoSummary};
+use crate::models::{LibraryFolder, LibraryStats, PhotoDetail, PhotoSummary};
 
 pub async fn init(db_path: &Path) -> anyhow::Result<SqlitePool> {
     if let Some(parent) = db_path.parent() {
@@ -90,10 +91,19 @@ pub async fn get_stats(pool: &SqlitePool) -> anyhow::Result<LibraryStats> {
     )
     .fetch_one(pool)
     .await?;
-    let video_skipped: i64 = get_setting(pool, "video_skipped")
-        .await?
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    let folder_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM library_folders")
+        .fetch_one(pool)
+        .await?;
+    let video_skipped: i64 = if folder_count > 0 {
+        sqlx::query_scalar("SELECT COALESCE(SUM(video_skipped), 0) FROM library_folders")
+            .fetch_one(pool)
+            .await?
+    } else {
+        get_setting(pool, "video_skipped")
+            .await?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    };
     Ok(LibraryStats {
         photo_count: row.get("c"),
         video_skipped,
@@ -134,12 +144,136 @@ pub async fn get_setting(pool: &SqlitePool, key: &str) -> anyhow::Result<Option<
     Ok(v)
 }
 
-/// 批量写入扫描结果（事务，忽略哈希/路径冲突）
-pub async fn insert_photos(pool: &SqlitePool, photos: &[crate::scanner::NewPhoto]) -> anyhow::Result<()> {
+/// 查询库中已有的所有 content_hash 与 file_path，用于增量扫描查重
+pub async fn list_existing_hashes_and_paths(
+    pool: &SqlitePool,
+) -> anyhow::Result<(HashSet<String>, HashSet<String>)> {
+    let rows = sqlx::query("SELECT content_hash, file_path FROM photos")
+        .fetch_all(pool)
+        .await?;
+    let mut hashes = HashSet::with_capacity(rows.len());
+    let mut paths = HashSet::with_capacity(rows.len());
+    for r in rows {
+        hashes.insert(r.get::<String, _>("content_hash"));
+        paths.insert(r.get::<String, _>("file_path"));
+    }
+    Ok((hashes, paths))
+}
+
+/// 列出所有已导入的照片库目录（按首次添加时间正序）
+pub async fn list_library_folders(pool: &SqlitePool) -> anyhow::Result<Vec<LibraryFolder>> {
+    let rows = sqlx::query(
+        r#"SELECT id, path, added_at, last_scanned_at, video_skipped
+           FROM library_folders
+           ORDER BY added_at ASC, id ASC"#,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| LibraryFolder {
+            id: r.get("id"),
+            path: r.get("path"),
+            added_at: r.get("added_at"),
+            last_scanned_at: r.get("last_scanned_at"),
+            video_skipped: r.get("video_skipped"),
+        })
+        .collect())
+}
+
+/// 检查指定目录是否已在库目录列表中
+pub async fn has_library_folder(pool: &SqlitePool, path: &str) -> anyhow::Result<bool> {
+    let exists: bool = if cfg!(windows) {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM library_folders WHERE LOWER(path) = LOWER(?))",
+        )
+        .bind(path)
+        .fetch_one(pool)
+        .await?
+    } else {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM library_folders WHERE path = ?)")
+            .bind(path)
+            .fetch_one(pool)
+            .await?
+    };
+    Ok(exists)
+}
+
+/// 记录或更新已导入的目录，并同步兼容旧版 user_settings（library_path / video_skipped）
+pub async fn upsert_library_folder(
+    pool: &SqlitePool,
+    path: &str,
+    video_skipped: i64,
+) -> anyhow::Result<LibraryFolder> {
+    let now = chrono::Utc::now().timestamp();
+    let existing_id: Option<i64> = if cfg!(windows) {
+        sqlx::query_scalar("SELECT id FROM library_folders WHERE LOWER(path) = LOWER(?) LIMIT 1")
+            .bind(path)
+            .fetch_optional(pool)
+            .await?
+    } else {
+        sqlx::query_scalar("SELECT id FROM library_folders WHERE path = ? LIMIT 1")
+            .bind(path)
+            .fetch_optional(pool)
+            .await?
+    };
+
+    let folder_id = if let Some(id) = existing_id {
+        sqlx::query("UPDATE library_folders SET last_scanned_at = ?, video_skipped = ? WHERE id = ?")
+            .bind(now)
+            .bind(video_skipped)
+            .bind(id)
+            .execute(pool)
+            .await?;
+        id
+    } else {
+        let res = sqlx::query(
+            r#"INSERT INTO library_folders (path, added_at, last_scanned_at, video_skipped)
+               VALUES (?, ?, ?, ?)"#,
+        )
+        .bind(path)
+        .bind(now)
+        .bind(now)
+        .bind(video_skipped)
+        .execute(pool)
+        .await?;
+        res.last_insert_rowid()
+    };
+
+    // 同步维护旧版单目录与汇总视频跳过计数，保持向后兼容
+    set_setting(pool, "library_path", path).await?;
+    let total_video_skipped: i64 =
+        sqlx::query_scalar("SELECT COALESCE(SUM(video_skipped), 0) FROM library_folders")
+            .fetch_one(pool)
+            .await?;
+    set_setting(pool, "video_skipped", &total_video_skipped.to_string()).await?;
+
+    let row = sqlx::query(
+        "SELECT id, path, added_at, last_scanned_at, video_skipped FROM library_folders WHERE id = ?",
+    )
+    .bind(folder_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(LibraryFolder {
+        id: row.get("id"),
+        path: row.get("path"),
+        added_at: row.get("added_at"),
+        last_scanned_at: row.get("last_scanned_at"),
+        video_skipped: row.get("video_skipped"),
+    })
+}
+
+/// 批量写入扫描结果（事务，忽略哈希/路径冲突），返回实际新增条数
+pub async fn insert_photos(
+    pool: &SqlitePool,
+    photos: &[crate::scanner::NewPhoto],
+) -> anyhow::Result<usize> {
     let now = chrono::Utc::now().timestamp();
     let mut tx = pool.begin().await?;
+    let mut inserted = 0usize;
     for p in photos {
-        sqlx::query(
+        let res = sqlx::query(
             r#"INSERT OR IGNORE INTO photos
                (file_path, file_name, file_size, content_hash, format, width, height,
                 orientation, taken_at, taken_at_source, camera_make, camera_model, lens_model,
@@ -173,9 +307,10 @@ pub async fn insert_photos(pool: &SqlitePool, photos: &[crate::scanner::NewPhoto
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        inserted += res.rows_affected() as usize;
     }
     tx.commit().await?;
-    Ok(())
+    Ok(inserted)
 }
 
 pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> anyhow::Result<()> {
@@ -218,6 +353,88 @@ pub async fn list_thumb_jobs(pool: &SqlitePool) -> anyhow::Result<Vec<ThumbJob>>
         .collect())
 }
 
+/// 列出所有历史上标记为 `unsupported` 且现已支持解码的 HEIC/HEIF 照片，用于启动自动恢复
+pub async fn list_recoverable_heic_jobs(pool: &SqlitePool) -> anyhow::Result<Vec<ThumbJob>> {
+    let rows = sqlx::query(
+        r#"SELECT id, file_path, content_hash
+           FROM photos
+           WHERE decode_status = 'unsupported'
+             AND LOWER(format) IN ('heic', 'heif')
+           ORDER BY id ASC"#,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| ThumbJob {
+            id: r.get("id"),
+            file_path: r.get("file_path"),
+            content_hash: r.get("content_hash"),
+        })
+        .collect())
+}
+
+/// 恢复单张历史 `unsupported` 照片：补全尺寸、EXIF 元数据与缩略图路径，并将状态置为 `ok`
+pub async fn update_recovered_photo(
+    pool: &SqlitePool,
+    id: i64,
+    recovered: &crate::scanner::RecoveredPhoto,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"UPDATE photos
+           SET width = ?,
+               height = ?,
+               orientation = ?,
+               taken_at = ?,
+               taken_at_source = ?,
+               camera_make = ?,
+               camera_model = ?,
+               lens_model = ?,
+               iso = ?,
+               aperture = ?,
+               shutter_speed = ?,
+               focal_length = ?,
+               gps_latitude = ?,
+               gps_longitude = ?,
+               decode_status = 'ok',
+               thumb_path = ?,
+               preview_path = ?,
+               updated_at = ?
+           WHERE id = ?"#,
+    )
+    .bind(recovered.width)
+    .bind(recovered.height)
+    .bind(recovered.orientation)
+    .bind(recovered.taken_at)
+    .bind(&recovered.taken_at_source)
+    .bind(&recovered.camera_make)
+    .bind(&recovered.camera_model)
+    .bind(&recovered.lens_model)
+    .bind(recovered.iso)
+    .bind(recovered.aperture)
+    .bind(&recovered.shutter_speed)
+    .bind(recovered.focal_length)
+    .bind(recovered.gps_latitude)
+    .bind(recovered.gps_longitude)
+    .bind(&recovered.thumb_path)
+    .bind(&recovered.preview_path)
+    .bind(chrono::Utc::now().timestamp())
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// 将确认损坏或丢失的历史照片标记为 `failed`，避免每次启动重复失败
+pub async fn mark_photo_decode_failed(pool: &SqlitePool, id: i64) -> anyhow::Result<()> {
+    sqlx::query("UPDATE photos SET decode_status = 'failed', updated_at = ? WHERE id = ?")
+        .bind(chrono::Utc::now().timestamp())
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// 更新单张照片的缩略图与预览图路径
 pub async fn update_thumb_paths(
     pool: &SqlitePool,
@@ -237,6 +454,130 @@ pub async fn update_thumb_paths(
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub struct PhotoFileRecord {
+    pub id: i64,
+    pub file_path: String,
+    pub file_name: String,
+    pub thumb_path: Option<String>,
+    pub preview_path: Option<String>,
+}
+
+/// 按 ID 列表查询照片文件路径与缓存路径（保留调用方去重后的顺序）
+pub async fn get_photo_file_records(
+    pool: &SqlitePool,
+    ids: &[i64],
+) -> anyhow::Result<Vec<PhotoFileRecord>> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut records = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let row = sqlx::query(
+            r#"SELECT id, file_path, file_name, thumb_path, preview_path
+               FROM photos WHERE id = ?"#,
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(r) = row {
+            records.push(PhotoFileRecord {
+                id: r.get("id"),
+                file_path: r.get("file_path"),
+                file_name: r.get("file_name"),
+                thumb_path: r.get("thumb_path"),
+                preview_path: r.get("preview_path"),
+            });
+        }
+    }
+    Ok(records)
+}
+
+/// 在事务中批量删除照片记录及其收藏关系，返回实际删除的照片行数
+pub async fn delete_photos_by_ids(pool: &SqlitePool, ids: &[i64]) -> anyhow::Result<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = pool.begin().await?;
+    let mut deleted = 0usize;
+    for &id in ids {
+        sqlx::query("DELETE FROM favorites WHERE photo_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let res = sqlx::query("DELETE FROM photos WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        deleted += res.rows_affected() as usize;
+    }
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+/// 移动原文件后同步更新照片路径与文件名
+pub async fn update_photo_location(
+    pool: &SqlitePool,
+    id: i64,
+    new_file_path: &str,
+    new_file_name: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE photos SET file_path = ?, file_name = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(new_file_path)
+    .bind(new_file_name)
+    .bind(chrono::Utc::now().timestamp())
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// 批量设置收藏/取消收藏状态（仅作用于库中存在的照片），返回已处理的照片 ID 列表
+pub async fn set_favorites(
+    pool: &SqlitePool,
+    ids: &[i64],
+    favorite: bool,
+) -> anyhow::Result<Vec<i64>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = chrono::Utc::now().timestamp();
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut updated = Vec::with_capacity(ids.len());
+    let mut tx = pool.begin().await?;
+    for &id in ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM photos WHERE id = ?)")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !exists {
+            continue;
+        }
+        if favorite {
+            sqlx::query("INSERT OR IGNORE INTO favorites (photo_id, created_at) VALUES (?, ?)")
+                .bind(id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            sqlx::query("DELETE FROM favorites WHERE photo_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        updated.push(id);
+    }
+    tx.commit().await?;
+    Ok(updated)
+}
+
 fn row_to_summary(r: &sqlx::sqlite::SqliteRow) -> PhotoSummary {
     PhotoSummary {
         id: r.get("id"),
@@ -254,6 +595,301 @@ fn row_to_summary(r: &sqlx::sqlite::SqliteRow) -> PhotoSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make_new_photo(path: &str, name: &str, hash: &str, taken_at: Option<i64>) -> crate::scanner::NewPhoto {
+        crate::scanner::NewPhoto {
+            file_path: path.into(),
+            file_name: name.into(),
+            file_size: 1024,
+            content_hash: hash.into(),
+            format: "jpg".into(),
+            width: Some(800),
+            height: Some(600),
+            orientation: Some(1),
+            taken_at,
+            taken_at_source: Some("exif".into()),
+            camera_make: None,
+            camera_model: None,
+            lens_model: None,
+            iso: None,
+            aperture: None,
+            shutter_speed: None,
+            focal_length: None,
+            gps_latitude: None,
+            gps_longitude: None,
+            decode_status: "ok".into(),
+            thumb_path: None,
+            preview_path: None,
+        }
+    }
+
+    #[test]
+    fn migration_preserves_legacy_library_path_and_photos() {
+        let base = std::env::temp_dir().join(format!(
+            "time-reel-db-mig-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("legacy.db");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 1. 模拟旧版库（仅执行 0001_init.sql）
+            let opts = SqliteConnectOptions::new()
+                .filename(&db_path)
+                .create_if_missing(true);
+            let legacy_pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .unwrap();
+            let init_sql = include_str!("../migrations/0001_init.sql");
+            sqlx::raw_sql(init_sql).execute(&legacy_pool).await.unwrap();
+            set_setting(&legacy_pool, "library_path", "D:\\旧照片").await.unwrap();
+            set_setting(&legacy_pool, "video_skipped", "5").await.unwrap();
+            insert_photos(
+                &legacy_pool,
+                &[make_new_photo("D:\\旧照片\\a.jpg", "a.jpg", "hash_a", Some(1700000000))],
+            )
+            .await
+            .unwrap();
+            legacy_pool.close().await;
+
+            // 2. 通过新版 init 跑完整 sqlx migrate
+            let pool = init(&db_path).await.unwrap();
+            let folders = list_library_folders(&pool).await.unwrap();
+            assert_eq!(folders.len(), 1);
+            assert_eq!(folders[0].path, "D:\\旧照片");
+            assert_eq!(folders[0].video_skipped, 5);
+
+            let stats = get_stats(&pool).await.unwrap();
+            assert_eq!(stats.photo_count, 1);
+            assert_eq!(stats.video_skipped, 5);
+            pool.close().await;
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multi_folder_append_and_dedup() {
+        let base = std::env::temp_dir().join(format!(
+            "time-reel-db-multi-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("multi.db");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let pool = init(&db_path).await.unwrap();
+
+            let n1 = insert_photos(
+                &pool,
+                &[
+                    make_new_photo("/lib/a/1.jpg", "1.jpg", "h1", Some(1704067200)),
+                    make_new_photo("/lib/a/2.jpg", "2.jpg", "h2", Some(1706745600)),
+                ],
+            )
+            .await
+            .unwrap();
+            assert_eq!(n1, 2);
+            upsert_library_folder(&pool, "/lib/a", 2).await.unwrap();
+
+            // 追加第二个文件夹，包含 1 张重复哈希 + 1 张新照片
+            let n2 = insert_photos(
+                &pool,
+                &[
+                    make_new_photo("/lib/b/dup.jpg", "dup.jpg", "h1", Some(1704067200)),
+                    make_new_photo("/lib/b/3.jpg", "3.jpg", "h3", Some(1709251200)),
+                ],
+            )
+            .await
+            .unwrap();
+            assert_eq!(n2, 1);
+            upsert_library_folder(&pool, "/lib/b", 3).await.unwrap();
+
+            // 重复登记目录 a 不应新增重复目录行
+            upsert_library_folder(&pool, "/lib/a", 4).await.unwrap();
+
+            let folders = list_library_folders(&pool).await.unwrap();
+            assert_eq!(folders.len(), 2);
+            assert_eq!(folders[0].path, "/lib/a");
+            assert_eq!(folders[0].video_skipped, 4);
+            assert_eq!(folders[1].path, "/lib/b");
+            assert_eq!(folders[1].video_skipped, 3);
+
+            let stats = get_stats(&pool).await.unwrap();
+            assert_eq!(stats.photo_count, 3);
+            assert_eq!(stats.video_skipped, 7);
+
+            let (hashes, paths) = list_existing_hashes_and_paths(&pool).await.unwrap();
+            assert_eq!(hashes.len(), 3);
+            assert_eq!(paths.len(), 3);
+            pool.close().await;
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recoverable_heic_query_and_update_preserves_favorites() {
+        let base = std::env::temp_dir().join(format!(
+            "time-reel-db-heic-recover-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("heic.db");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let pool = init(&db_path).await.unwrap();
+
+            let mut heic_photo = make_new_photo("/lib/IMG_0449.HEIC", "IMG_0449.HEIC", "h_heic", Some(1795101746));
+            heic_photo.format = "heic".into();
+            heic_photo.width = None;
+            heic_photo.height = None;
+            heic_photo.orientation = None;
+            heic_photo.taken_at_source = Some("mtime".into());
+            heic_photo.decode_status = "unsupported".into();
+
+            let mut bad_heic = make_new_photo("/lib/broken.heif", "broken.heif", "h_bad", Some(1795101746));
+            bad_heic.format = "heif".into();
+            bad_heic.decode_status = "unsupported".into();
+
+            let ok_jpg = make_new_photo("/lib/ok.jpg", "ok.jpg", "h_jpg", Some(1700000000));
+
+            insert_photos(&pool, &[heic_photo, bad_heic, ok_jpg]).await.unwrap();
+
+            let jobs = list_recoverable_heic_jobs(&pool).await.unwrap();
+            assert_eq!(jobs.len(), 2);
+
+            // 模拟用户已收藏其中一张 HEIC，恢复后收藏关系应保留
+            let heic_id = jobs[0].id;
+            let bad_id = jobs[1].id;
+            assert!(toggle_favorite(&pool, heic_id).await.unwrap());
+
+            let recovered = crate::scanner::RecoveredPhoto {
+                width: 5712,
+                height: 4284,
+                orientation: Some(1),
+                taken_at: Some(1768126123),
+                taken_at_source: Some("exif".into()),
+                camera_make: Some("Apple".into()),
+                camera_model: Some("iPhone 17 Pro Max".into()),
+                lens_model: Some("iPhone 17 Pro Max back triple camera".into()),
+                iso: Some(64),
+                aperture: Some(1.78),
+                shutter_speed: Some("1/120".into()),
+                focal_length: Some(6.765),
+                gps_latitude: Some(31.23),
+                gps_longitude: Some(121.47),
+                thumb_path: "/thumbs/h_heic_t2.jpg".into(),
+                preview_path: "/thumbs/h_heic_p2.jpg".into(),
+            };
+            update_recovered_photo(&pool, heic_id, &recovered).await.unwrap();
+            mark_photo_decode_failed(&pool, bad_id).await.unwrap();
+
+            // 恢复完成后，不再出现在待恢复列表里
+            let remaining = list_recoverable_heic_jobs(&pool).await.unwrap();
+            assert!(remaining.is_empty());
+
+            let detail = get_photo(&pool, heic_id).await.unwrap().unwrap();
+            assert_eq!(detail.summary.decode_status, "ok");
+            assert_eq!(detail.summary.width, Some(5712));
+            assert_eq!(detail.summary.height, Some(4284));
+            assert_eq!(detail.summary.taken_at, Some(1768126123));
+            assert_eq!(detail.summary.thumb_path.as_deref(), Some("/thumbs/h_heic_t2.jpg"));
+            assert_eq!(detail.preview_path.as_deref(), Some("/thumbs/h_heic_p2.jpg"));
+            assert_eq!(detail.camera_model.as_deref(), Some("iPhone 17 Pro Max"));
+            assert!(detail.summary.is_favorite, "恢复 HEIC 后不应丢失收藏状态");
+
+            let bad_detail = get_photo(&pool, bad_id).await.unwrap().unwrap();
+            assert_eq!(bad_detail.summary.decode_status, "failed");
+
+            pool.close().await;
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn batch_favorites_location_update_and_delete() {
+        let base = std::env::temp_dir().join(format!(
+            "time-reel-db-ops-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("ops.db");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let pool = init(&db_path).await.unwrap();
+            insert_photos(
+                &pool,
+                &[
+                    make_new_photo("/lib/a.jpg", "a.jpg", "h1", Some(1700000001)),
+                    make_new_photo("/lib/b.jpg", "b.jpg", "h2", Some(1700000002)),
+                    make_new_photo("/lib/c.jpg", "c.jpg", "h3", Some(1700000003)),
+                ],
+            )
+            .await
+            .unwrap();
+
+            let all = list_filmstrip(&pool).await.unwrap();
+            assert_eq!(all.len(), 3);
+            let ids: Vec<i64> = all.iter().map(|p| p.id).collect();
+
+            // 批量收藏（包含重复 ID 与不存在 ID，不应报错）
+            let fav_ids = set_favorites(&pool, &[ids[0], ids[1], ids[0], 99999], true)
+                .await
+                .unwrap();
+            assert_eq!(fav_ids, vec![ids[0], ids[1]]);
+
+            let p0 = get_photo(&pool, ids[0]).await.unwrap().unwrap();
+            let p1 = get_photo(&pool, ids[1]).await.unwrap().unwrap();
+            let p2 = get_photo(&pool, ids[2]).await.unwrap().unwrap();
+            assert!(p0.summary.is_favorite);
+            assert!(p1.summary.is_favorite);
+            assert!(!p2.summary.is_favorite);
+
+            // 批量取消收藏
+            let unfav_ids = set_favorites(&pool, &[ids[0]], false).await.unwrap();
+            assert_eq!(unfav_ids, vec![ids[0]]);
+            assert!(!get_photo(&pool, ids[0]).await.unwrap().unwrap().summary.is_favorite);
+
+            // 移动后更新路径与文件名
+            update_photo_location(&pool, ids[1], "/moved/b (1).jpg", "b (1).jpg")
+                .await
+                .unwrap();
+            let moved = get_photo(&pool, ids[1]).await.unwrap().unwrap();
+            assert_eq!(moved.summary.file_path, "/moved/b (1).jpg");
+            assert_eq!(moved.summary.file_name, "b (1).jpg");
+
+            // 批量查询记录与删除（同时清理收藏关联）
+            let recs = get_photo_file_records(&pool, &[ids[1], ids[2], ids[1]]).await.unwrap();
+            assert_eq!(recs.len(), 2);
+
+            let deleted = delete_photos_by_ids(&pool, &[ids[1], ids[2]]).await.unwrap();
+            assert_eq!(deleted, 2);
+
+            let stats = get_stats(&pool).await.unwrap();
+            assert_eq!(stats.photo_count, 1);
+            let fav_remain: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM favorites")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(fav_remain, 0);
+
+            pool.close().await;
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// 开发辅助：把 D:\照片 扫描并写入真实应用库（%APPDATA%\com.timereel.app\time-reel.db）
     /// 显式执行：cargo test -- --ignored seed_dev_library --nocapture
@@ -280,8 +916,9 @@ mod tests {
             let outcome =
                 crate::scanner::scan_dir(root, &thumbs, &existing, |_| {}).unwrap();
             insert_photos(&pool, &outcome.photos).await.unwrap();
-            set_setting(&pool, "library_path", &root.to_string_lossy()).await.unwrap();
-            set_setting(&pool, "video_skipped", &outcome.video_skipped.to_string()).await.unwrap();
+            upsert_library_folder(&pool, &root.to_string_lossy(), outcome.video_skipped as i64)
+                .await
+                .unwrap();
             let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM photos")
                 .fetch_one(&pool)
                 .await

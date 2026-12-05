@@ -1,17 +1,53 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  BatchFavoriteResult,
+  BatchTransferResult,
+  BatchTrashResult,
+  ClipboardCopyResult,
+  ConflictPolicy,
+  LibraryFolder,
   LibraryStats,
   PhotoDetail,
   PhotoSummary,
   ScanProgress,
   ScanResult,
+  ThumbComplete,
+  TransferPreflight,
 } from "@/types";
 
-/** 扫描照片库（后台任务，进度经事件推送） */
+/** 扫描照片库（后台任务，进度经事件推送；保留向后兼容） */
 export function scanLibrary(path: string): Promise<void> {
   return invoke("scan_library", { path });
+}
+
+/** 增量导入单个照片文件夹（不覆盖已有库） */
+export function importFolder(path: string): Promise<void> {
+  return invoke("import_folder", { path });
+}
+
+/** 重新扫描所有已导入的照片文件夹 */
+export function rescanAllFolders(): Promise<void> {
+  return invoke("rescan_all_folders");
+}
+
+/** 获取所有已导入的照片文件夹列表 */
+export function listLibraryFolders(): Promise<LibraryFolder[]> {
+  return invoke("list_library_folders");
+}
+
+/** 打开系统原生文件夹选择框；取消选择返回 null */
+export async function pickFolder(title = "选择要导入的照片文件夹"): Promise<string | null> {
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title,
+  });
+  if (typeof selected === "string" && selected.trim()) {
+    return selected;
+  }
+  return null;
 }
 
 export function listPhotos(offset: number, limit: number): Promise<PhotoSummary[]> {
@@ -35,6 +71,49 @@ export function toggleFavorite(id: number): Promise<boolean> {
   return invoke("toggle_favorite", { id });
 }
 
+export function setFavorites(ids: number[], favorite: boolean): Promise<BatchFavoriteResult> {
+  return invoke("set_favorites", { ids, favorite });
+}
+
+export function openPhotoFile(id: number): Promise<void> {
+  return invoke("open_photo_file", { id });
+}
+
+export function revealPhotoInFolder(id: number): Promise<void> {
+  return invoke("reveal_photo_in_folder", { id });
+}
+
+export function copyPhotosToClipboard(ids: number[]): Promise<ClipboardCopyResult> {
+  return invoke("copy_photos_to_clipboard", { ids });
+}
+
+export function inspectTransferConflicts(
+  ids: number[],
+  targetDir: string,
+): Promise<TransferPreflight> {
+  return invoke("inspect_transfer_conflicts", { ids, targetDir });
+}
+
+export function copyPhotosToDir(
+  ids: number[],
+  targetDir: string,
+  conflictPolicy: ConflictPolicy,
+): Promise<BatchTransferResult> {
+  return invoke("copy_photos_to_dir", { ids, targetDir, conflictPolicy });
+}
+
+export function movePhotosToDir(
+  ids: number[],
+  targetDir: string,
+  conflictPolicy: ConflictPolicy,
+): Promise<BatchTransferResult> {
+  return invoke("move_photos_to_dir", { ids, targetDir, conflictPolicy });
+}
+
+export function trashPhotos(ids: number[]): Promise<BatchTrashResult> {
+  return invoke("trash_photos", { ids });
+}
+
 export function getLibraryPath(): Promise<string | null> {
   return invoke("get_library_path");
 }
@@ -45,6 +124,14 @@ export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenF
 
 export function onScanComplete(cb: (r: ScanResult) => void): Promise<UnlistenFn> {
   return listen<ScanResult>("scan://complete", (e) => cb(e.payload));
+}
+
+export function onThumbsProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {
+  return listen<ScanProgress>("thumbs://progress", (e) => cb(e.payload));
+}
+
+export function onThumbsComplete(cb: (r: ThumbComplete) => void): Promise<UnlistenFn> {
+  return listen<ThumbComplete>("thumbs://complete", (e) => cb(e.payload));
 }
 
 /** 本地缩略图路径 → WebView 可加载的 asset:// URL */

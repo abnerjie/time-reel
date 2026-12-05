@@ -1,0 +1,97 @@
+import { describe, expect, it } from "vitest";
+import {
+  extractErrorMessage,
+  formatProgressPercent,
+  formatScanFeedback,
+} from "./importFeedback";
+import type { ScanResult } from "@/types";
+
+function makeResult(partial: Partial<ScanResult> = {}): ScanResult {
+  return {
+    imported: 0,
+    skipped_duplicate: 0,
+    unsupported: 0,
+    failed: 0,
+    elapsed_ms: 100,
+    ...partial,
+  };
+}
+
+describe("extractErrorMessage", () => {
+  it("提取字符串错误与 Error 实例", () => {
+    expect(extractErrorMessage("  没有权限读取该文件夹  ")).toBe("没有权限读取该文件夹");
+    expect(extractErrorMessage(new Error("目录不存在"))).toBe("目录不存在");
+    expect(extractErrorMessage({ message: "磁盘不可用" })).toBe("磁盘不可用");
+    expect(extractErrorMessage(null)).toContain("未知错误");
+  });
+});
+
+describe("formatProgressPercent", () => {
+  it("正确计算百分比并处理总数为空的遍历阶段", () => {
+    expect(formatProgressPercent(null)).toBeNull();
+    expect(formatProgressPercent({ total: 0, done: 0, current: "正在扫描目录…" })).toBeNull();
+    expect(formatProgressPercent({ total: 10, done: 5, current: "a.jpg" })).toBe(50);
+    expect(formatProgressPercent({ total: 4, done: 6, current: "b.jpg" })).toBe(100);
+  });
+});
+
+describe("formatScanFeedback", () => {
+  it("无结果无错误时返回 null", () => {
+    expect(formatScanFeedback(null, null)).toBeNull();
+  });
+
+  it("优先展示错误信息", () => {
+    expect(formatScanFeedback(makeResult({ imported: 3 }), "无权限读取")).toEqual({
+      kind: "error",
+      text: "无权限读取",
+    });
+    expect(formatScanFeedback(makeResult({ error: "目录不存在" }), null)).toEqual({
+      kind: "error",
+      text: "目录不存在",
+    });
+  });
+
+  it("成功导入时拼接重复、不支持与失败明细", () => {
+    const fb = formatScanFeedback(
+      makeResult({
+        imported: 12,
+        skipped_duplicate: 3,
+        unsupported: 2,
+        failed: 1,
+      }),
+      null,
+    );
+    expect(fb).toEqual({
+      kind: "success",
+      text: "已导入 12 张新照片 · 跳过 3 张重复 · 2 个暂不支持 · 1 个失败",
+    });
+  });
+
+  it("空目录或全部重复时展示可读提示", () => {
+    expect(
+      formatScanFeedback(
+        makeResult({
+          notice: "该文件夹为空或未找到支持的图片文件（支持 JPG、PNG、WebP、TIFF、HEIC）",
+        }),
+        null,
+      ),
+    ).toEqual({
+      kind: "notice",
+      text: "该文件夹为空或未找到支持的图片文件（支持 JPG、PNG、WebP、TIFF、HEIC）",
+    });
+
+    expect(
+      formatScanFeedback(makeResult({ skipped_duplicate: 8 }), null),
+    ).toEqual({
+      kind: "notice",
+      text: "未发现新照片，已跳过 8 张重复照片",
+    });
+  });
+
+  it("全部解码失败时返回 error", () => {
+    expect(formatScanFeedback(makeResult({ failed: 4 }), null)).toEqual({
+      kind: "error",
+      text: "导入失败：4 个图片文件无法解码",
+    });
+  });
+});

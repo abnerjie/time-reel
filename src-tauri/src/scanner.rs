@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
+use crate::heic::{self, HeicDecodeError};
 use crate::models::{ScanProgress, ScanResult};
 
-/// 可解码的位图扩展名
-const DECODE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "tif", "tiff"];
-/// 登记但暂不解码
-const UNSUPPORTED_EXTS: &[&str] = &["heic", "heif"];
+/// 可解码的位图扩展名（HEIC/HEIF 在 Windows 上经 WIC 解码，缺失扩展时自动降级为 unsupported）
+const DECODE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "tif", "tiff", "heic", "heif"];
+/// 登记但暂不解码的静态保留扩展名（运行时解码器不可用时也会动态降级为 unsupported）
+const UNSUPPORTED_EXTS: &[&str] = &[];
 /// 视频（MVP 跳过，仅计数）
 const VIDEO_EXTS: &[&str] = &["mov", "mp4", "m4v", "avi"];
 
@@ -94,9 +95,95 @@ pub struct ScanOutcome {
     pub video_skipped: usize,
     /// 解码失败的文件路径（供 UI 展示与排查）
     pub failed_files: Vec<String>,
+    /// 遍历过程中因权限不足或其他 I/O 错误无法读取的条目数
+    pub unreadable_entries: usize,
+    /// 首条遍历错误信息（用于向用户解释权限/读取失败）
+    pub first_walk_error: Option<String>,
+    /// 本次扫描是否遇到因缺少系统 HEIF/HEVC 扩展而降级的 HEIC 文件
+    pub heic_codec_unavailable: bool,
 }
 
-/// 扫描目录，产出待入库照片列表。
+/// 单张照片解码错误（区分「缺少系统编解码器扩展」与「文件损坏/解码失败」）
+#[derive(Debug, thiserror::Error)]
+pub enum DecodeError {
+    #[error("{0}")]
+    CodecUnavailable(String),
+    #[error(transparent)]
+    Failed(#[from] anyhow::Error),
+}
+
+/// 已有照片恢复后的完整元数据与缩略图路径（用于自动恢复历史 unsupported HEIC 记录）
+#[derive(Debug, Clone)]
+pub struct RecoveredPhoto {
+    pub width: i64,
+    pub height: i64,
+    pub orientation: Option<i64>,
+    pub taken_at: Option<i64>,
+    pub taken_at_source: Option<String>,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub lens_model: Option<String>,
+    pub iso: Option<i64>,
+    pub aperture: Option<f64>,
+    pub shutter_speed: Option<String>,
+    pub focal_length: Option<f64>,
+    pub gps_latitude: Option<f64>,
+    pub gps_longitude: Option<f64>,
+    pub thumb_path: String,
+    pub preview_path: String,
+}
+
+/// 规范化文件夹路径：去除首尾空白及非根目录尾部路径分隔符
+pub fn normalize_folder_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed == "/" || trimmed == "\\" {
+        return trimmed.to_string();
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return format!("{}:\\", bytes[0] as char);
+    }
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    let sb = stripped.as_bytes();
+    if sb.len() == 2 && sb[0].is_ascii_alphabetic() && sb[1] == b':' {
+        return format!("{stripped}\\");
+    }
+    if stripped.is_empty() {
+        trimmed.chars().take(1).collect()
+    } else {
+        stripped.to_string()
+    }
+}
+
+/// 校验目标文件夹存在、为目录且具备读取权限，返回可读的中文错误提示
+pub fn validate_folder_readable(root: &Path) -> Result<(), String> {
+    let display = root.display();
+    if !root.exists() {
+        return Err(format!("文件夹不存在：{display}"));
+    }
+    if !root.is_dir() {
+        return Err(format!("所选路径不是文件夹：{display}"));
+    }
+    match std::fs::read_dir(root) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Err(format!(
+            "没有权限读取该文件夹：{display}，请检查文件夹访问权限"
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("文件夹不存在：{display}"))
+        }
+        Err(err) => Err(format!("无法读取该文件夹：{display}（{err}）")),
+    }
+}
+
+/// 扫描目录，产出待入库照片列表（向后兼容入口）。
 /// `existing_hashes`：库中已有哈希（查重）。
 /// `on_progress`：每个文件处理后回调。
 pub fn scan_dir(
@@ -105,16 +192,43 @@ pub fn scan_dir(
     existing_hashes: &HashSet<String>,
     on_progress: impl Fn(ScanProgress),
 ) -> anyhow::Result<ScanOutcome> {
+    let empty_paths = HashSet::new();
+    scan_dir_with_paths(root, thumbs_dir, existing_hashes, &empty_paths, on_progress)
+}
+
+/// 扫描目录（同时支持按 content_hash 与 file_path 查重，并在解码前跳过重复文件）
+pub fn scan_dir_with_paths(
+    root: &Path,
+    thumbs_dir: &Path,
+    existing_hashes: &HashSet<String>,
+    existing_paths: &HashSet<String>,
+    on_progress: impl Fn(ScanProgress),
+) -> anyhow::Result<ScanOutcome> {
+    validate_folder_readable(root).map_err(|msg| anyhow::anyhow!(msg))?;
+
     let started = std::time::Instant::now();
+    on_progress(ScanProgress {
+        total: 0,
+        done: 0,
+        current: "正在扫描目录…".into(),
+    });
+
     let mut entries: Vec<PathBuf> = Vec::new();
+    let mut unreadable_entries = 0usize;
+    let mut first_walk_error: Option<String> = None;
+
     for entry in WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !is_skipped(e.path()))
+        .filter_entry(|e| e.depth() == 0 || !is_skipped(e.path()))
     {
         let entry = match entry {
             Ok(e) => e,
             Err(err) => {
+                unreadable_entries += 1;
+                if first_walk_error.is_none() {
+                    first_walk_error = Some(err.to_string());
+                }
                 tracing::warn!("walk error: {err}");
                 continue;
             }
@@ -129,12 +243,18 @@ pub fn scan_dir(
     let mut photos = Vec::new();
     let mut video_skipped = 0usize;
     let mut failed_files: Vec<String> = Vec::new();
+    let mut heic_codec_unavailable = false;
     let mut result = ScanResult {
         imported: 0,
         skipped_duplicate: 0,
         unsupported: 0,
         failed: 0,
         elapsed_ms: 0,
+        video_skipped: 0,
+        total_files: total,
+        folder_path: Some(root.to_string_lossy().into_owned()),
+        error: None,
+        notice: None,
     };
     let mut seen_this_run: HashSet<String> = HashSet::new();
 
@@ -143,6 +263,7 @@ pub fn scan_dir(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let path_str = path.to_string_lossy().into_owned();
         on_progress(ScanProgress {
             total,
             done: i + 1,
@@ -158,18 +279,31 @@ pub fn scan_dir(
             FileKind::Unsupported => {
                 let hash = match hash_file(path) {
                     Ok(h) => h,
-                    Err(_) => {
+                    Err(err) => {
+                        tracing::warn!("hash failed {}: {err:#}", path.display());
+                        failed_files.push(path_str);
                         result.failed += 1;
                         continue;
                     }
                 };
-                if existing_hashes.contains(&hash) || !seen_this_run.insert(hash.clone()) {
+                if existing_hashes.contains(&hash)
+                    || existing_paths.contains(&path_str)
+                    || !seen_this_run.insert(hash.clone())
+                {
                     result.skipped_duplicate += 1;
                     continue;
                 }
-                let meta = std::fs::metadata(path)?;
+                let meta = match std::fs::metadata(path) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        tracing::warn!("metadata failed {}: {err:#}", path.display());
+                        failed_files.push(path_str);
+                        result.failed += 1;
+                        continue;
+                    }
+                };
                 photos.push(NewPhoto {
-                    file_path: path.to_string_lossy().into_owned(),
+                    file_path: path_str,
                     file_name,
                     file_size: meta.len() as i64,
                     content_hash: hash,
@@ -194,59 +328,182 @@ pub fn scan_dir(
                 });
                 result.unsupported += 1;
             }
-            FileKind::Image => match process_image(path, thumbs_dir) {
-                Ok(mut p) => {
-                    if existing_hashes.contains(&p.content_hash)
-                        || !seen_this_run.insert(p.content_hash.clone())
-                    {
-                        result.skipped_duplicate += 1;
+            FileKind::Image => {
+                // 先计算内容哈希查重，命中重复时跳过耗时的图像解码与缩略图生成
+                let hash = match hash_file(path) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        tracing::warn!("hash failed {}: {err:#}", path.display());
+                        failed_files.push(path_str);
+                        result.failed += 1;
                         continue;
                     }
-                    p.file_name = file_name;
-                    photos.push(p);
-                    result.imported += 1;
+                };
+                if existing_hashes.contains(&hash)
+                    || existing_paths.contains(&path_str)
+                    || !seen_this_run.insert(hash.clone())
+                {
+                    result.skipped_duplicate += 1;
+                    continue;
                 }
-                Err(err) => {
-                    tracing::warn!("process failed {}: {err:#}", path.display());
-                    failed_files.push(path.to_string_lossy().into_owned());
-                    result.failed += 1;
+                match process_image_with_hash(path, thumbs_dir, hash.clone()) {
+                    Ok(mut p) => {
+                        p.file_name = file_name;
+                        photos.push(p);
+                        result.imported += 1;
+                    }
+                    Err(DecodeError::CodecUnavailable(reason)) => {
+                        if !heic_codec_unavailable {
+                            tracing::warn!("系统缺少 HEIF/HEVC 解码器扩展，降级登记: {reason}");
+                        }
+                        heic_codec_unavailable = true;
+                        match build_unsupported_photo(path, file_name, hash) {
+                            Ok(p) => {
+                                photos.push(p);
+                                result.unsupported += 1;
+                            }
+                            Err(err) => {
+                                tracing::warn!("fallback metadata failed {}: {err:#}", path.display());
+                                failed_files.push(path_str);
+                                result.failed += 1;
+                            }
+                        }
+                    }
+                    Err(DecodeError::Failed(err)) => {
+                        tracing::warn!("process failed {}: {err:#}", path.display());
+                        failed_files.push(path_str);
+                        result.failed += 1;
+                    }
                 }
-            },
+            }
         }
     }
 
+    result.video_skipped = video_skipped;
     result.elapsed_ms = started.elapsed().as_millis();
     Ok(ScanOutcome {
         photos,
         result,
         video_skipped,
         failed_files,
+        unreadable_entries,
+        first_walk_error,
+        heic_codec_unavailable,
     })
 }
 
-fn process_image(path: &Path, thumbs_dir: &Path) -> anyhow::Result<NewPhoto> {
-    let content_hash = hash_file(path)?;
+/// 统一解码位图并完成方向转正：
+/// - HEIC/HEIF 走 Windows WIC 解码（WIC 已按容器 irot 转正，仅在 WIC 报告剩余方向 2..=8 时额外旋转）
+/// - 其他格式走 `image::open` + EXIF `Orientation` 转正（保持原有行为不变）
+fn decode_image_with_orientation(
+    path: &Path,
+    exif_orientation: Option<u32>,
+) -> Result<image::DynamicImage, DecodeError> {
+    if heic::is_heic_path(path) {
+        let decoded = heic::decode_heic(path).map_err(|e| match e {
+            HeicDecodeError::CodecUnavailable(msg) => DecodeError::CodecUnavailable(msg),
+            HeicDecodeError::DecodeFailed(msg) => DecodeError::Failed(anyhow::anyhow!(msg)),
+        })?;
+        let img = match decoded.remaining_orientation {
+            Some(o @ 2..=8) => apply_orientation(decoded.image, Some(o)),
+            _ => decoded.image,
+        };
+        Ok(img)
+    } else {
+        let img = image::open(path).map_err(|e| DecodeError::Failed(e.into()))?;
+        Ok(apply_orientation(img, exif_orientation))
+    }
+}
+
+/// 无法获取系统解码器时降级构造 `unsupported` 照片记录，仍尽量提取 EXIF 拍摄时间与参数
+fn build_unsupported_photo(
+    path: &Path,
+    file_name: String,
+    content_hash: String,
+) -> anyhow::Result<NewPhoto> {
     let meta = std::fs::metadata(path)?;
     let exif = read_exif(path);
-
-    // 解码 + 按 EXIF 方向转正
-    let img = image::open(path)?;
     let orientation = exif.as_ref().and_then(|e| e.orientation);
-    let img = apply_orientation(img, orientation);
+    let (taken_at, taken_at_source) = match exif.as_ref().and_then(|e| e.taken_at) {
+        Some(t) => (Some(t), Some("exif".to_string())),
+        None => (mtime_unix(&meta), Some("mtime".to_string())),
+    };
+    let e = exif.unwrap_or_default();
+    Ok(NewPhoto {
+        file_path: path.to_string_lossy().into_owned(),
+        file_name,
+        file_size: meta.len() as i64,
+        content_hash,
+        format: ext_of(path),
+        width: None,
+        height: None,
+        orientation: orientation.map(|o| o as i64),
+        taken_at,
+        taken_at_source,
+        camera_make: e.camera_make,
+        camera_model: e.camera_model,
+        lens_model: e.lens_model,
+        iso: e.iso,
+        aperture: e.aperture,
+        shutter_speed: e.shutter_speed,
+        focal_length: e.focal_length,
+        gps_latitude: e.gps_latitude,
+        gps_longitude: e.gps_longitude,
+        decode_status: "unsupported".into(),
+        thumb_path: None,
+        preview_path: None,
+    })
+}
+
+/// 生成两档缩略图（若 `overwrite` 为 false 且已存在则跳过）
+fn write_thumb_pair(
+    img: &image::DynamicImage,
+    thumbs_dir: &Path,
+    content_hash: &str,
+    overwrite: bool,
+) -> anyhow::Result<(String, String)> {
+    std::fs::create_dir_all(thumbs_dir)?;
+    let thumb_path = thumbs_dir.join(thumb_file_name(content_hash, false));
+    let preview_path = thumbs_dir.join(thumb_file_name(content_hash, true));
+
+    let need_preview = overwrite || !preview_path.exists();
+    let need_thumb = overwrite || !thumb_path.exists();
+
+    if need_preview {
+        let preview_rgb = resize_to_long_edge(img, PREVIEW_LONG_EDGE);
+        save_jpeg(&preview_rgb, &preview_path, PREVIEW_JPEG_QUALITY)?;
+        if need_thumb {
+            // 先降采样到 2048 再降采样到 640，画质一致且大图缩放显著提速
+            let preview_dyn = image::DynamicImage::ImageRgb8(preview_rgb);
+            let thumb_rgb = resize_to_long_edge(&preview_dyn, THUMB_LONG_EDGE);
+            save_jpeg(&thumb_rgb, &thumb_path, THUMB_JPEG_QUALITY)?;
+        }
+    } else if need_thumb {
+        let thumb_rgb = resize_to_long_edge(img, THUMB_LONG_EDGE);
+        save_jpeg(&thumb_rgb, &thumb_path, THUMB_JPEG_QUALITY)?;
+    }
+
+    Ok((
+        thumb_path.to_string_lossy().into_owned(),
+        preview_path.to_string_lossy().into_owned(),
+    ))
+}
+
+fn process_image_with_hash(
+    path: &Path,
+    thumbs_dir: &Path,
+    content_hash: String,
+) -> Result<NewPhoto, DecodeError> {
+    let meta = std::fs::metadata(path).map_err(|e| DecodeError::Failed(e.into()))?;
+    let exif = read_exif(path);
+
+    // 解码 + 方向转正
+    let orientation = exif.as_ref().and_then(|e| e.orientation);
+    let img = decode_image_with_orientation(path, orientation)?;
     let (w, h) = (img.width() as i64, img.height() as i64);
 
     // 缩略图两档（已存在则跳过）；JPEG 不支持 alpha，统一转 RGB8 并显式指定质量
-    std::fs::create_dir_all(thumbs_dir)?;
-    let thumb_path = thumbs_dir.join(thumb_file_name(&content_hash, false));
-    let preview_path = thumbs_dir.join(thumb_file_name(&content_hash, true));
-    if !thumb_path.exists() {
-        let t = resize_to_long_edge(&img, THUMB_LONG_EDGE);
-        save_jpeg(&t, &thumb_path, THUMB_JPEG_QUALITY)?;
-    }
-    if !preview_path.exists() {
-        let p = resize_to_long_edge(&img, PREVIEW_LONG_EDGE);
-        save_jpeg(&p, &preview_path, PREVIEW_JPEG_QUALITY)?;
-    }
+    let (thumb_path, preview_path) = write_thumb_pair(&img, thumbs_dir, &content_hash, false)?;
 
     let (taken_at, taken_at_source) = match exif.as_ref().and_then(|e| e.taken_at) {
         Some(t) => (Some(t), Some("exif".to_string())),
@@ -275,8 +532,48 @@ fn process_image(path: &Path, thumbs_dir: &Path) -> anyhow::Result<NewPhoto> {
         gps_latitude: e.gps_latitude,
         gps_longitude: e.gps_longitude,
         decode_status: "ok".into(),
-        thumb_path: Some(thumb_path.to_string_lossy().into_owned()),
-        preview_path: Some(preview_path.to_string_lossy().into_owned()),
+        thumb_path: Some(thumb_path),
+        preview_path: Some(preview_path),
+    })
+}
+
+/// 恢复单张历史 `unsupported` 照片：解码、补全 EXIF 与尺寸，并生成缩略图/预览图
+pub fn recover_photo(
+    file_path: &Path,
+    thumbs_dir: &Path,
+    content_hash: &str,
+) -> Result<RecoveredPhoto, DecodeError> {
+    let meta = std::fs::metadata(file_path).map_err(|e| DecodeError::Failed(e.into()))?;
+    let exif = read_exif(file_path);
+    let orientation = exif.as_ref().and_then(|e| e.orientation);
+    let img = decode_image_with_orientation(file_path, orientation)?;
+    let (w, h) = (img.width() as i64, img.height() as i64);
+
+    let (thumb_path, preview_path) = write_thumb_pair(&img, thumbs_dir, content_hash, true)?;
+
+    let (taken_at, taken_at_source) = match exif.as_ref().and_then(|e| e.taken_at) {
+        Some(t) => (Some(t), Some("exif".to_string())),
+        None => (mtime_unix(&meta), Some("mtime".to_string())),
+    };
+
+    let e = exif.unwrap_or_default();
+    Ok(RecoveredPhoto {
+        width: w,
+        height: h,
+        orientation: orientation.map(|o| o as i64),
+        taken_at,
+        taken_at_source,
+        camera_make: e.camera_make,
+        camera_model: e.camera_model,
+        lens_model: e.lens_model,
+        iso: e.iso,
+        aperture: e.aperture,
+        shutter_speed: e.shutter_speed,
+        focal_length: e.focal_length,
+        gps_latitude: e.gps_latitude,
+        gps_longitude: e.gps_longitude,
+        thumb_path,
+        preview_path,
     })
 }
 
@@ -287,24 +584,10 @@ pub fn regenerate_thumbs(
     content_hash: &str,
 ) -> anyhow::Result<(String, String)> {
     let exif = read_exif(file_path);
-    let img = image::open(file_path)?;
     let orientation = exif.as_ref().and_then(|e| e.orientation);
-    let img = apply_orientation(img, orientation);
-
-    std::fs::create_dir_all(thumbs_dir)?;
-    let thumb_path = thumbs_dir.join(thumb_file_name(content_hash, false));
-    let preview_path = thumbs_dir.join(thumb_file_name(content_hash, true));
-
-    let t = resize_to_long_edge(&img, THUMB_LONG_EDGE);
-    save_jpeg(&t, &thumb_path, THUMB_JPEG_QUALITY)?;
-
-    let p = resize_to_long_edge(&img, PREVIEW_LONG_EDGE);
-    save_jpeg(&p, &preview_path, PREVIEW_JPEG_QUALITY)?;
-
-    Ok((
-        thumb_path.to_string_lossy().into_owned(),
-        preview_path.to_string_lossy().into_owned(),
-    ))
+    let img = decode_image_with_orientation(file_path, orientation)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    write_thumb_pair(&img, thumbs_dir, content_hash, true)
 }
 
 /// 计算等比缩放后的目标尺寸：长边为 `min(原长边, long_edge)`，不放大，四舍五入且短边不小于 1。
@@ -404,8 +687,11 @@ pub struct ExifData {
 
 pub fn read_exif(path: &Path) -> Option<ExifData> {
     let ext = ext_of(path);
-    if !matches!(ext.as_str(), "jpg" | "jpeg" | "tif" | "tiff") {
-        return None; // kamadak-exif 支持 JPEG/TIFF 容器
+    if !matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "tif" | "tiff" | "heic" | "heif"
+    ) {
+        return None; // kamadak-exif 0.6 原生支持 JPEG/TIFF/HEIF(ISOBMFF) 容器
     }
     let file = File::open(path).ok()?;
     let mut reader = BufReader::new(file);
@@ -418,9 +704,14 @@ pub fn read_exif(path: &Path) -> Option<ExifData> {
     if let Some(Value::Short(v)) = get(Tag::Orientation) {
         out.orientation = v.first().copied().map(u32::from);
     }
-    if let Some(Value::Ascii(v)) = get(Tag::DateTimeOriginal) {
-        if let Some(s) = v.first() {
-            out.taken_at = parse_exif_datetime(std::str::from_utf8(s).unwrap_or(""));
+    for dt_tag in [Tag::DateTimeOriginal, Tag::DateTimeDigitized, Tag::DateTime] {
+        if let Some(Value::Ascii(v)) = get(dt_tag) {
+            if let Some(s) = v.first() {
+                if let Some(ts) = parse_exif_datetime(std::str::from_utf8(s).unwrap_or("")) {
+                    out.taken_at = Some(ts);
+                    break;
+                }
+            }
         }
     }
     out.camera_make = ascii_of(get(Tag::Make));
@@ -428,9 +719,11 @@ pub fn read_exif(path: &Path) -> Option<ExifData> {
     out.lens_model = exif
         .get_field(Tag::LensModel, In::PRIMARY)
         .and_then(|f| ascii_of(Some(&f.value)));
-    if let Some(Value::Short(v)) = get(Tag::PhotographicSensitivity) {
-        out.iso = v.first().map(|&x| i64::from(x));
-    }
+    out.iso = match get(Tag::PhotographicSensitivity) {
+        Some(Value::Short(v)) => v.first().map(|&x| i64::from(x)),
+        Some(Value::Long(v)) => v.first().map(|&x| i64::from(x)),
+        _ => None,
+    };
     out.aperture = get(Tag::FNumber).and_then(rational_f64);
     out.shutter_speed = get(Tag::ExposureTime)
         .and_then(rational_pair)
@@ -540,10 +833,43 @@ mod tests {
         assert_eq!(classify(Path::new("a/JPG")), FileKind::Other); // 无扩展名语义
         assert_eq!(classify(Path::new("a/IMG_0314.JPG")), FileKind::Image);
         assert_eq!(classify(Path::new("a/照片.png")), FileKind::Image);
-        assert_eq!(classify(Path::new("a/x.HEIC")), FileKind::Unsupported);
+        assert_eq!(classify(Path::new("a/x.HEIC")), FileKind::Image);
+        assert_eq!(classify(Path::new("a/x.heif")), FileKind::Image);
         assert_eq!(classify(Path::new("a/v.MOV")), FileKind::Video);
         assert_eq!(classify(Path::new("a/notes.txt")), FileKind::Other);
         assert_eq!(classify(Path::new("a/noext")), FileKind::Other);
+    }
+
+    #[test]
+    fn scan_dir_handles_corrupt_heic_gracefully() {
+        let base = std::env::temp_dir().join(format!(
+            "time-reel-corrupt-heic-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("photos");
+        let thumbs = base.join("thumbs");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 放一张正常 PNG + 一张损坏的 HEIC
+        let ok_img = image::DynamicImage::new_rgb8(64, 48);
+        ok_img.save(dir.join("good.png")).unwrap();
+        std::fs::write(dir.join("broken.heic"), b"corrupt heic payload").unwrap();
+
+        let out = scan_dir(&dir, &thumbs, &HashSet::new(), |_| {}).unwrap();
+        assert_eq!(out.result.imported, 1, "正常图片不应受损坏 HEIC 影响");
+        if heic::is_codec_available() {
+            assert_eq!(out.result.failed, 1, "有扩展时损坏 HEIC 应计入 failed");
+            assert_eq!(out.result.unsupported, 0);
+        } else {
+            assert_eq!(
+                out.result.unsupported, 1,
+                "无扩展环境下 HEIC 应优雅降级为 unsupported"
+            );
+            assert!(out.heic_codec_unavailable);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -651,6 +977,114 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn normalize_folder_path_cases() {
+        assert_eq!(normalize_folder_path("  D:\\照片\\  "), "D:\\照片");
+        assert_eq!(normalize_folder_path("D:\\照片\\\\"), "D:\\照片");
+        assert_eq!(normalize_folder_path("D:\\"), "D:\\");
+        assert_eq!(normalize_folder_path("D:/"), "D:\\");
+        assert_eq!(normalize_folder_path("/home/nan/photos/"), "/home/nan/photos");
+        assert_eq!(normalize_folder_path("/"), "/");
+        assert_eq!(normalize_folder_path("   "), "");
+    }
+
+    #[test]
+    fn validate_folder_handles_missing_and_non_dir() {
+        let base = std::env::temp_dir().join("time-reel-validate-test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let missing = base.join("does-not-exist");
+        let err = validate_folder_readable(&missing).unwrap_err();
+        assert!(err.contains("不存在"), "实际错误: {err}");
+
+        let file_path = base.join("sample.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+        let err = validate_folder_readable(&file_path).unwrap_err();
+        assert!(err.contains("不是文件夹"), "实际错误: {err}");
+
+        assert!(validate_folder_readable(&base).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_dir_empty_dedup_and_append_mtime_fallback() {
+        let base = std::env::temp_dir().join(format!(
+            "time-reel-scan-append-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_empty = base.join("empty");
+        let dir_a = base.join("folder_a");
+        let dir_b = base.join("folder_b");
+        let thumbs = base.join("thumbs");
+        std::fs::create_dir_all(&dir_empty).unwrap();
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        // 1. 空目录扫描
+        let empty_out = scan_dir(&dir_empty, &thumbs, &HashSet::new(), |_| {}).unwrap();
+        assert_eq!(empty_out.result.imported, 0);
+        assert_eq!(empty_out.result.total_files, 0);
+
+        // 2. 在 folder_a 放入两张不同图片（无 EXIF，应回退 mtime）
+        let img1 = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            64,
+            64,
+            image::Rgb([10, 20, 30]),
+        ));
+        let img2 = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            64,
+            64,
+            image::Rgb([200, 100, 50]),
+        ));
+        let p1 = dir_a.join("a1.png");
+        let p2 = dir_a.join("a2.png");
+        img1.save(&p1).unwrap();
+        img2.save(&p2).unwrap();
+
+        let mut progress_count = 0usize;
+        let out_a = scan_dir(&dir_a, &thumbs, &HashSet::new(), |_| {
+            progress_count += 1;
+        })
+        .unwrap();
+        assert_eq!(out_a.result.imported, 2);
+        assert_eq!(out_a.result.skipped_duplicate, 0);
+        assert!(progress_count >= 2);
+        assert!(out_a.photos.iter().all(|p| p.taken_at.is_some()));
+        assert!(out_a
+            .photos
+            .iter()
+            .all(|p| p.taken_at_source.as_deref() == Some("mtime")));
+
+        let mut existing_hashes: HashSet<String> =
+            out_a.photos.iter().map(|p| p.content_hash.clone()).collect();
+
+        // 3. 同一文件夹重复导入：不产生重复照片
+        let out_a_dup = scan_dir(&dir_a, &thumbs, &existing_hashes, |_| {}).unwrap();
+        assert_eq!(out_a_dup.result.imported, 0);
+        assert_eq!(out_a_dup.result.skipped_duplicate, 2);
+
+        // 4. 追加第二个文件夹：含 1 张与 folder_a 内容相同的重复图 + 1 张新图
+        std::fs::copy(&p1, dir_b.join("copy_of_a1.png")).unwrap();
+        let img3 = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            80,
+            40,
+            image::Rgb([20, 220, 120]),
+        ));
+        img3.save(dir_b.join("b_new.png")).unwrap();
+
+        let out_b = scan_dir(&dir_b, &thumbs, &existing_hashes, |_| {}).unwrap();
+        assert_eq!(out_b.result.imported, 1);
+        assert_eq!(out_b.result.skipped_duplicate, 1);
+        for p in &out_b.photos {
+            existing_hashes.insert(p.content_hash.clone());
+        }
+        assert_eq!(existing_hashes.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 真实库验收：扫描 D:\照片（仅在本机存在该目录时运行）
     /// 显式执行：cargo test -- --ignored scan_real_library
     #[test]
@@ -671,14 +1105,23 @@ mod tests {
         for f in &outcome.failed_files {
             eprintln!("失败文件: {f}");
         }
-        // D:\照片 实测构成：74 张位图 + 287 HEIC + 36 视频
-        assert!(r.imported >= 70, "应导入手写实测的 70+ 张照片，实际 {}", r.imported);
+        // D:\照片 实测构成：74+ 张常规位图 + 280+ HEIC + 36 视频
+        if heic::is_codec_available() {
+            assert!(
+                r.imported >= 300,
+                "开启 WIC HEIC 解码后应导入 300+ 张照片（含 HEIC），实际 {}",
+                r.imported
+            );
+            assert_eq!(r.unsupported, 0, "有 HEIF 扩展时不应有 unsupported");
+        } else {
+            assert!(r.imported >= 70, "应导入 70+ 张常规照片，实际 {}", r.imported);
+            assert!(r.unsupported > 200, "无 HEIF 扩展时 HEIC 应优雅降级为 unsupported");
+        }
         assert!(
             r.failed <= 2,
             "失败数应接近 0，实际 {}（见上方失败文件清单）",
             r.failed
         );
-        assert!(r.unsupported > 200, "库中大量 HEIC，应登记为 unsupported");
         assert!(outcome.video_skipped >= 30, "应跳过 30+ 视频");
         // EXIF 应至少在部分 JPEG 上生效
         let with_exif_time = outcome
