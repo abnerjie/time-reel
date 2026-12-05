@@ -1,0 +1,13 @@
+# crates.io 镜像（字节 rsproxy，国内可达）
+[source.crates-io]
+replace-with = 'rsproxy-sparse'
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[net]
+git-fetch-with-cli = true
+
+# GNU 链接器：winlibs GCC（其 cc1/ar/windres 均通过 SAC；msys2 版被拦）
+[target.x86_64-pc-windows-gnu]
+linker = "C:\\Users\\nan\\tools\\mingw64\\bin\\gcc.exe"

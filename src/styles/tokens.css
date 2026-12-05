@@ -1,0 +1,13 @@
+:root {
+  /* Time Reel design tokens — dark theme (default) */
+  --bg-primary: #0b0e14; /* Midnight Black */
+  --bg-secondary: #101828; /* Deep Navy */
+  --bg-elevated: #1a2233;
+  --fg-primary: #f5f1e8; /* Moonlight White */
+  --fg-muted: #8a8f98; /* Warm Gray */
+  --accent: #d4af7a; /* Champagne Gold */
+  --accent-dim: #9c7f56;
+  --border: rgba(245, 241, 232, 0.08);
+  --grain-opacity: 0.05;
+  --ease-cinema: cubic-bezier(0.22, 1, 0.36, 1);
+}
