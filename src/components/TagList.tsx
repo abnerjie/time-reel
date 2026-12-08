@@ -161,7 +161,7 @@ export function TagList() {
           type="button"
           onClick={() => void handleAutoTag()}
           disabled={autoTagging}
-          title="按本地规则为照片库自动生成分类标签（不联网）"
+          title="按规则为照片库自动生成分类标签（GPS 地点将解析为地名并永久缓存到本地）"
           className="rounded border border-gold/35 bg-gold/10 px-2 py-0.5 text-[11px] text-gold transition-colors hover:bg-gold/20 disabled:cursor-not-allowed disabled:opacity-45"
         >
           {autoTagging ? "分类中…" : "自动分类"}

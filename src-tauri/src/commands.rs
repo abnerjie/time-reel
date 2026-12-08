@@ -1107,7 +1107,7 @@ pub async fn tags_for_photo(
         .map_err(|e| e.to_string())
 }
 
-/// 按本地规则为照片库自动分类打标签（纯本地、幂等）
+/// 按规则为照片库自动分类打标签（幂等；GPS 地点通过可插拔地理编码解析并永久缓存到本地）
 #[tauri::command]
 pub async fn auto_tag_library(
     force: bool,

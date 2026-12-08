@@ -1,4 +1,4 @@
-//! 本地规则自动打标签（纯本地、不联网、不调用外部模型、可重复执行且幂等）
+//! 规则自动打标签（可重复执行且幂等；GPS 地点由可插拔地理编码器解析并本地永久缓存，失败降级为「地点:有坐标」）
 //!
 //! 每条规则封装为独立函数并注册在 `RULES` 中，便于后续增量扩展。
 
@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use chrono::{Datelike, DateTime, Local};
+
+pub const LOCATION_TAG_PREFIX: &str = "地点:";
+pub const FALLBACK_LOCATION_TAG: &str = "地点:有坐标";
 
 /// 自动打标签所需的照片只读字段快照
 #[derive(Debug, Clone)]
@@ -152,16 +155,29 @@ fn rule_camera(photo: &AutoTagPhotoRow) -> Vec<GeneratedTag> {
     }
 }
 
-/// 规则 4：有 GPS → `地点:有坐标`
-fn rule_gps(photo: &AutoTagPhotoRow) -> Vec<GeneratedTag> {
+/// 规则 4：有合法 GPS → 优先产出 `地点:<真实地名>`，未解析或失败则降级 `地点:有坐标`
+pub fn rule_gps_with_location(
+    photo: &AutoTagPhotoRow,
+    resolved_location: Option<&str>,
+) -> Vec<GeneratedTag> {
     match (photo.gps_latitude, photo.gps_longitude) {
-        (Some(lat), Some(lon)) if lat.is_finite() && lon.is_finite() => vec![GeneratedTag {
-            name: "地点:有坐标".into(),
-            kind: "auto",
-            source: "auto",
-        }],
+        (Some(lat), Some(lon)) if crate::geocode::is_valid_gps(lat, lon) => {
+            let name = match resolved_location.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(label) => format!("{LOCATION_TAG_PREFIX}{label}"),
+                None => FALLBACK_LOCATION_TAG.into(),
+            };
+            vec![GeneratedTag {
+                name,
+                kind: "auto",
+                source: "auto",
+            }]
+        }
         _ => Vec::new(),
     }
+}
+
+fn rule_gps(photo: &AutoTagPhotoRow) -> Vec<GeneratedTag> {
+    rule_gps_with_location(photo, None)
 }
 
 /// 规则 5：按拍摄时间加年标签 `年份:YYYY`、月标签 `YYYY-MM`（本地时区，与时间轴一致）
@@ -230,20 +246,34 @@ fn rule_focal_length(photo: &AutoTagPhotoRow) -> Vec<GeneratedTag> {
     }
 }
 
-/// 对单张照片执行全部规则，并累加每条规则的命中计数
-pub fn evaluate_photo(
+/// 对单张照片执行全部规则（允许注入已解析的地名），并累加每条规则的命中计数
+pub fn evaluate_photo_with_location(
     photo: &AutoTagPhotoRow,
+    resolved_location: Option<&str>,
     rule_hits: &mut BTreeMap<&'static str, usize>,
 ) -> Vec<GeneratedTag> {
     let mut tags = Vec::new();
     for rule in RULES {
-        let matched = (rule.eval)(photo);
+        let matched = if rule.id == "gps" {
+            rule_gps_with_location(photo, resolved_location)
+        } else {
+            (rule.eval)(photo)
+        };
         if !matched.is_empty() {
             *rule_hits.entry(rule.id).or_insert(0) += 1;
             tags.extend(matched);
         }
     }
     tags
+}
+
+/// 对单张照片执行全部纯本地规则（GPS 降级为 `地点:有坐标`）
+#[allow(dead_code)]
+pub fn evaluate_photo(
+    photo: &AutoTagPhotoRow,
+    rule_hits: &mut BTreeMap<&'static str, usize>,
+) -> Vec<GeneratedTag> {
+    evaluate_photo_with_location(photo, None, rule_hits)
 }
 
 /// 记录每条自动打标签规则的命中统计日志
@@ -325,6 +355,11 @@ mod tests {
         let mut p = sample_photo();
         assert_eq!(rule_camera(&p)[0].name, "相机:Canon");
         assert_eq!(rule_gps(&p)[0].name, "地点:有坐标");
+        assert_eq!(
+            rule_gps_with_location(&p, Some("上海市·黄浦区"))[0].name,
+            "地点:上海市·黄浦区"
+        );
+        assert_eq!(rule_gps_with_location(&p, Some("  "))[0].name, "地点:有坐标");
         assert_eq!(rule_orientation(&p)[0].name, "横向");
         assert_eq!(rule_focal_length(&p)[0].name, "广角");
 

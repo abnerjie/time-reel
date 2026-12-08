@@ -3,6 +3,7 @@
 mod auto_tag;
 mod commands;
 mod db;
+mod geocode;
 mod heic;
 mod models;
 mod ops;

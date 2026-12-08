@@ -32,3 +32,7 @@ Thumbs.db
 
 # 本地备份
 *.bak-*
+
+# 发布产物（只保留使用说明，二进制不入库）
+发布-Windows/*.exe
+发布-Windows/*.dll

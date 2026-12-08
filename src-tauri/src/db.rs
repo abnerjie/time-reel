@@ -8,6 +8,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 
 use crate::auto_tag::{self, AutoTagPhotoRow};
+use crate::geocode::{self, ReverseGeocoder};
 use crate::models::{
     AutoTagReport, LibraryFolder, LibraryStats, PhotoDetail, PhotoSummary, TagWithCount,
 };
@@ -26,7 +27,163 @@ pub async fn init(db_path: &Path) -> anyhow::Result<SqlitePool> {
         .connect_with(opts)
         .await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
+    reconcile_geocode_cache_and_tags(&pool).await?;
     Ok(pool)
+}
+
+/// 格式化规则升级后，离线自愈 `geocode_cache.label` 与已生成的自动地点标签（幂等、零网络请求）
+///
+/// 仅当某条缓存记录含结构化地点字段且按最新 [`geocode::format_place_label`] 计算的 `label`
+/// 与库内旧值不一致时才开启写事务：
+/// 1. 刷新 `geocode_cache.label`；
+/// 2. 将对应坐标桶下照片的旧 `source = 'auto'` 地点标签平滑迁移至新地名（不动用户手打标签）；
+/// 3. 清理由此变成无照片引用的 `kind = 'auto'` 旧地点标签。
+pub async fn reconcile_geocode_cache_and_tags(pool: &SqlitePool) -> anyhow::Result<usize> {
+    let cache_rows = sqlx::query(
+        r#"SELECT coord_key, country, country_code, state, city, district, display_name, label
+           FROM geocode_cache"#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut changed_buckets: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    for r in cache_rows {
+        let coord_key: String = r.get("coord_key");
+        let country: Option<String> = r.get("country");
+        let country_code: Option<String> = r.get("country_code");
+        let state: Option<String> = r.get("state");
+        let city: Option<String> = r.get("city");
+        let district: Option<String> = r.get("district");
+        let display_name: Option<String> = r.get("display_name");
+        let stored_label: Option<String> = r.get("label");
+
+        let new_label = geocode::format_cached_row_label(
+            country.as_deref(),
+            country_code.as_deref(),
+            state.as_deref(),
+            city.as_deref(),
+            district.as_deref(),
+            display_name.as_deref(),
+            stored_label.as_deref(),
+        );
+
+        if new_label != stored_label {
+            changed_buckets.insert(coord_key, (stored_label, new_label));
+        }
+    }
+
+    if changed_buckets.is_empty() {
+        return Ok(0);
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let mut tx = pool.begin().await?;
+
+    for (coord_key, (_, new_label)) in &changed_buckets {
+        sqlx::query("UPDATE geocode_cache SET label = ? WHERE coord_key = ?")
+            .bind(new_label.as_deref())
+            .bind(coord_key)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let existing_tag_rows = sqlx::query("SELECT id, name FROM tags")
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut tag_cache: HashMap<String, i64> = existing_tag_rows
+        .into_iter()
+        .map(|r| (r.get::<String, _>("name"), r.get::<i64, _>("id")))
+        .collect();
+
+    let gps_photos = sqlx::query(
+        "SELECT id, gps_latitude, gps_longitude FROM photos WHERE gps_latitude IS NOT NULL AND gps_longitude IS NOT NULL",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut touched_old_tag_ids: HashSet<i64> = HashSet::new();
+    let mut migrated_links = 0usize;
+
+    for r in gps_photos {
+        let photo_id: i64 = r.get("id");
+        let lat: f64 = r.get("gps_latitude");
+        let lon: f64 = r.get("gps_longitude");
+        let Some((coord_key, _, _)) = geocode::quantize_coord(lat, lon) else {
+            continue;
+        };
+        let Some((Some(old_label), Some(new_label))) = changed_buckets.get(&coord_key) else {
+            continue;
+        };
+        if old_label == new_label {
+            continue;
+        }
+
+        let old_tag_name = format!("{}{old_label}", auto_tag::LOCATION_TAG_PREFIX);
+        let Some(&old_tag_id) = tag_cache.get(&old_tag_name) else {
+            continue;
+        };
+
+        let del = sqlx::query(
+            "DELETE FROM photo_tags WHERE photo_id = ? AND tag_id = ? AND source = 'auto'",
+        )
+        .bind(photo_id)
+        .bind(old_tag_id)
+        .execute(&mut *tx)
+        .await?;
+        if del.rows_affected() == 0 {
+            continue;
+        }
+
+        let new_tag_name = format!("{}{new_label}", auto_tag::LOCATION_TAG_PREFIX);
+        let new_tag_id = if let Some(&id) = tag_cache.get(&new_tag_name) {
+            id
+        } else {
+            let res = sqlx::query(
+                "INSERT INTO tags (name, kind, color, created_at) VALUES (?, 'auto', NULL, ?)",
+            )
+            .bind(&new_tag_name)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            let id = res.last_insert_rowid();
+            tag_cache.insert(new_tag_name, id);
+            id
+        };
+
+        sqlx::query(
+            r#"INSERT OR IGNORE INTO photo_tags (photo_id, tag_id, source, confidence, created_at)
+               VALUES (?, ?, 'auto', NULL, ?)"#,
+        )
+        .bind(photo_id)
+        .bind(new_tag_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        touched_old_tag_ids.insert(old_tag_id);
+        migrated_links += 1;
+    }
+
+    for old_tag_id in touched_old_tag_ids {
+        sqlx::query(
+            r#"DELETE FROM tags
+               WHERE id = ?
+                 AND kind = 'auto'
+                 AND NOT EXISTS (SELECT 1 FROM photo_tags pt WHERE pt.tag_id = tags.id)"#,
+        )
+        .bind(old_tag_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    let updated_count = changed_buckets.len();
+    tracing::info!(
+        "reconciled geocode_cache labels: cache_updated={}, photo_tag_links_migrated={}",
+        updated_count,
+        migrated_links
+    );
+    Ok(updated_count)
 }
 
 pub async fn list_photos(
@@ -802,8 +959,22 @@ pub async fn tags_for_photo(
     Ok(rows.iter().map(row_to_tag_with_count).collect())
 }
 
-/// 按本地规则批量自动打标签（幂等；force=true 时先清空旧的自动/系统关联再重算，保留用户手打标签）
+/// 按规则批量自动打标签（幂等；force=true 时先清空旧的自动/系统关联再重算，保留用户手打标签）
+///
+/// GPS 坐标会按 0.01° 聚类去重，优先命中本地 SQLite `geocode_cache`，未命中时按配置调用可插拔地理编码器，
+/// 失败或无结果自动降级为「地点:有坐标」且绝不阻塞或中断分类。
 pub async fn auto_tag_library(pool: &SqlitePool, force: bool) -> anyhow::Result<AutoTagReport> {
+    let config = geocode::load_config_from_db(pool).await?;
+    let geocoder = geocode::build_geocoder(&config);
+    auto_tag_library_with_geocoder(pool, force, geocoder.as_deref()).await
+}
+
+/// 可注入任意 [`ReverseGeocoder`] 实现的批量自动打标签核心逻辑（便于测试及扩展离线/外部数据源）
+pub async fn auto_tag_library_with_geocoder(
+    pool: &SqlitePool,
+    force: bool,
+    geocoder: Option<&dyn ReverseGeocoder>,
+) -> anyhow::Result<AutoTagReport> {
     let started = Instant::now();
     let rows = sqlx::query(
         r#"SELECT id, file_name, file_path, format, width, height, taken_at,
@@ -834,6 +1005,21 @@ pub async fn auto_tag_library(pool: &SqlitePool, force: bool) -> anyhow::Result<
         })
         .collect();
 
+    // 在开启写事务前完成坐标聚类、缓存查询与必要的远程地理编码，避免网络请求期间长时间锁库
+    let buckets = geocode::cluster_coordinates(photos.iter().filter_map(|p| {
+        match (p.gps_latitude, p.gps_longitude) {
+            (Some(lat), Some(lon)) => Some((lat, lon)),
+            _ => None,
+        }
+    }));
+    let (location_by_bucket, _geo_stats) = geocode::resolve_buckets(
+        pool,
+        &buckets,
+        geocoder,
+        geocode::DEFAULT_MAX_CONSECUTIVE_FAILURES,
+    )
+    .await?;
+
     let scanned = photos.len();
     let now = chrono::Utc::now().timestamp();
     let mut tx = pool.begin().await?;
@@ -851,14 +1037,49 @@ pub async fn auto_tag_library(pool: &SqlitePool, force: bool) -> anyhow::Result<
         .into_iter()
         .map(|r| (r.get::<String, _>("name"), r.get::<i64, _>("id")))
         .collect();
+    let loc_tag_like = format!("{}%", auto_tag::LOCATION_TAG_PREFIX);
+    let mut removed_stale_loc_links = false;
 
     let mut rule_hits: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut tagged = 0usize;
     let mut tags_created = 0usize;
 
     for photo in &photos {
-        let generated = auto_tag::evaluate_photo(photo, &mut rule_hits);
+        let resolved_label = match (photo.gps_latitude, photo.gps_longitude) {
+            (Some(lat), Some(lon)) => geocode::quantize_coord(lat, lon)
+                .and_then(|(key, _, _)| location_by_bucket.get(&key))
+                .and_then(|opt| opt.as_deref()),
+            _ => None,
+        };
+
+        let generated =
+            auto_tag::evaluate_photo_with_location(photo, resolved_label, &mut rule_hits);
         let mut photo_newly_tagged = false;
+
+        // 即便 force=false，若该照片此次解析出了真实地名，也清理其旧的自动地点标签
+        // （含降级标签「地点:有坐标」与旧规则生成的地名），避免与新地名共存；不动用户手打标签
+        if !force {
+            if let Some(label) = resolved_label.map(str::trim).filter(|s| !s.is_empty()) {
+                let target_loc_tag = format!("{}{label}", auto_tag::LOCATION_TAG_PREFIX);
+                let del = sqlx::query(
+                    r#"DELETE FROM photo_tags
+                       WHERE photo_id = ?
+                         AND source = 'auto'
+                         AND tag_id IN (
+                             SELECT id FROM tags
+                             WHERE name LIKE ? AND name != ?
+                         )"#,
+                )
+                .bind(photo.id)
+                .bind(&loc_tag_like)
+                .bind(&target_loc_tag)
+                .execute(&mut *tx)
+                .await?;
+                if del.rows_affected() > 0 {
+                    removed_stale_loc_links = true;
+                }
+            }
+        }
 
         for tag in generated {
             let tag_id = if let Some(&id) = tag_cache.get(&tag.name) {
@@ -905,6 +1126,16 @@ pub async fn auto_tag_library(pool: &SqlitePool, force: bool) -> anyhow::Result<
                WHERE kind IN ('auto', 'system')
                  AND NOT EXISTS (SELECT 1 FROM photo_tags pt WHERE pt.tag_id = tags.id)"#,
         )
+        .execute(&mut *tx)
+        .await?;
+    } else if removed_stale_loc_links {
+        sqlx::query(
+            r#"DELETE FROM tags
+               WHERE kind = 'auto'
+                 AND name LIKE ?
+                 AND NOT EXISTS (SELECT 1 FROM photo_tags pt WHERE pt.tag_id = tags.id)"#,
+        )
+        .bind(&loc_tag_like)
         .execute(&mut *tx)
         .await?;
     }
@@ -1263,28 +1494,48 @@ mod tests {
             let filtered = photos_by_tag(&pool, trip.id, 0, 10).await.unwrap();
             assert_eq!(filtered.len(), 2);
 
-            // 自动分类（首次）
-            let r1 = auto_tag_library(&pool, false).await.unwrap();
+            let mock = CountingMockGeocoder::with_place(geocode::GeocodedPlace {
+                country: Some("中国".into()),
+                country_code: Some("cn".into()),
+                state: Some("北京市".into()),
+                city: Some("北京市".into()),
+                district: Some("东城区".into()),
+                display_name: Some("东城区, 北京市, 中国".into()),
+                raw_json: None,
+            });
+
+            // 自动分类（首次）：应调用一次地理编码并写入缓存
+            let r1 = auto_tag_library_with_geocoder(&pool, false, Some(&mock))
+                .await
+                .unwrap();
             assert_eq!(r1.scanned, 2);
             assert_eq!(r1.tagged, 2);
             assert!(r1.tags_created >= 6);
+            assert_eq!(mock.call_count(), 1);
 
-            // 自动分类幂等（第二次不再新增）
-            let r2 = auto_tag_library(&pool, false).await.unwrap();
+            // 自动分类幂等（第二次不再新增，且命中缓存不重复请求）
+            let r2 = auto_tag_library_with_geocoder(&pool, false, Some(&mock))
+                .await
+                .unwrap();
             assert_eq!(r2.scanned, 2);
             assert_eq!(r2.tagged, 0);
             assert_eq!(r2.tags_created, 0);
+            assert_eq!(mock.call_count(), 1);
 
-            // force=true 保留手打标签，重算自动标签
-            let r3 = auto_tag_library(&pool, true).await.unwrap();
+            // force=true 保留手打标签，重算自动标签，同样命中缓存不重复请求
+            let r3 = auto_tag_library_with_geocoder(&pool, true, Some(&mock))
+                .await
+                .unwrap();
             assert_eq!(r3.scanned, 2);
             assert_eq!(r3.tagged, 2);
+            assert_eq!(mock.call_count(), 1);
 
             let all_tags = list_tags_with_counts(&pool).await.unwrap();
             assert!(all_tags.iter().any(|t| t.name == "旅行" && t.photo_count == 2));
             assert!(all_tags.iter().any(|t| t.name == "截图" && t.kind == "system"));
             assert!(all_tags.iter().any(|t| t.name == "相机:Sony"));
-            assert!(all_tags.iter().any(|t| t.name == "地点:有坐标"));
+            assert!(all_tags.iter().any(|t| t.name == "地点:北京市·东城区"));
+            assert!(!all_tags.iter().any(|t| t.name == "地点:有坐标"));
             assert!(all_tags.iter().any(|t| t.name == "广角"));
 
             // 重命名、移除单张、删除标签
@@ -1299,6 +1550,571 @@ mod tests {
             delete_tag(&pool, trip.id).await.unwrap();
             let after_del = list_tags_with_counts(&pool).await.unwrap();
             assert!(!after_del.iter().any(|t| t.id == trip.id));
+
+            pool.close().await;
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct CountingMockGeocoder {
+        calls: std::sync::atomic::AtomicUsize,
+        mode: MockGeocodeMode,
+    }
+
+    enum MockGeocodeMode {
+        Fixed(geocode::GeocodedPlace),
+        Empty,
+        FailNetwork,
+        FailRateLimit,
+    }
+
+    impl CountingMockGeocoder {
+        fn with_place(place: geocode::GeocodedPlace) -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                mode: MockGeocodeMode::Fixed(place),
+            }
+        }
+
+        fn failing_network() -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                mode: MockGeocodeMode::FailNetwork,
+            }
+        }
+
+        fn failing_rate_limit() -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                mode: MockGeocodeMode::FailRateLimit,
+            }
+        }
+
+        fn empty() -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                mode: MockGeocodeMode::Empty,
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl ReverseGeocoder for CountingMockGeocoder {
+        fn provider_id(&self) -> &str {
+            "mock"
+        }
+
+        fn reverse(
+            &self,
+            _lat: f64,
+            _lon: f64,
+        ) -> geocode::BoxFuture<'_, Result<Option<geocode::GeocodedPlace>, geocode::GeocodeError>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let res = match &self.mode {
+                MockGeocodeMode::Fixed(p) => Ok(Some(p.clone())),
+                MockGeocodeMode::Empty => Ok(None),
+                MockGeocodeMode::FailNetwork => {
+                    Err(geocode::GeocodeError::Network("simulated timeout".into()))
+                }
+                MockGeocodeMode::FailRateLimit => Err(geocode::GeocodeError::RateLimited),
+            };
+            Box::pin(async move { res })
+        }
+    }
+
+    #[test]
+    fn geocode_cache_persists_across_restart_and_force_without_repeat_requests() {
+        let base = std::env::temp_dir().join(format!(
+            "time-reel-db-geo-cache-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("geo_cache.db");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let pool = init(&db_path).await.unwrap();
+            let mut p1 = make_new_photo("/lib/sz1.jpg", "sz1.jpg", "h_sz1", Some(1715000000));
+            p1.gps_latitude = Some(22.5431);
+            p1.gps_longitude = Some(114.0579);
+            insert_photos(&pool, &[p1]).await.unwrap();
+
+            let mock1 = CountingMockGeocoder::with_place(geocode::GeocodedPlace {
+                country: Some("中国".into()),
+                country_code: Some("cn".into()),
+                state: Some("广东省".into()),
+                city: Some("深圳市".into()),
+                district: Some("福田区".into()),
+                display_name: Some("福田区, 深圳市, 广东省, 中国".into()),
+                raw_json: Some("{\"ok\":true}".into()),
+            });
+
+            auto_tag_library_with_geocoder(&pool, false, Some(&mock1))
+                .await
+                .unwrap();
+            assert_eq!(mock1.call_count(), 1);
+            pool.close().await;
+
+            // 模拟应用重启：重新打开 SQLite，即使强制重算也不应再次请求网络
+            let reopened = init(&db_path).await.unwrap();
+            let mock2 = CountingMockGeocoder::failing_network();
+            auto_tag_library_with_geocoder(&reopened, true, Some(&mock2))
+                .await
+                .unwrap();
+            assert_eq!(mock2.call_count(), 0, "命中永久缓存后重启重算不得再次请求网络");
+
+            let tags = list_tags_with_counts(&reopened).await.unwrap();
+            assert!(tags.iter().any(|t| t.name == "地点:深圳市·福田区"));
+            assert!(!tags.iter().any(|t| t.name == "地点:有坐标"));
+            reopened.close().await;
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn geocode_failure_degrades_and_force_replaces_fallback_without_coexistence() {
+        let base = std::env::temp_dir().join(format!(
+            "time-reel-db-geo-fail-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("geo_fail.db");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let pool = init(&db_path).await.unwrap();
+            let mut p1 = make_new_photo("/lib/sh.jpg", "sh.jpg", "h_sh", Some(1715000000));
+            p1.gps_latitude = Some(31.2304);
+            p1.gps_longitude = Some(121.4737);
+
+            let mut p2 = make_new_photo("/lib/ocean.jpg", "ocean.jpg", "h_oc", Some(1715000001));
+            p2.gps_latitude = Some(0.0);
+            p2.gps_longitude = Some(0.0);
+            insert_photos(&pool, &[p1, p2]).await.unwrap();
+
+            // 1. 网络失败/限流：不报错、降级为「地点:有坐标」，且不写失败缓存
+            let rate_limited = CountingMockGeocoder::failing_rate_limit();
+            let r_fail = auto_tag_library_with_geocoder(&pool, false, Some(&rate_limited))
+                .await
+                .unwrap();
+            assert_eq!(r_fail.scanned, 2);
+            // 触发限流熔断后只请求了 1 次，第二个桶直接降级不阻塞
+            assert_eq!(rate_limited.call_count(), 1);
+            let tags_after_fail = list_tags_with_counts(&pool).await.unwrap();
+            assert!(tags_after_fail
+                .iter()
+                .any(|t| t.name == "地点:有坐标" && t.photo_count == 2));
+            let cache_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM geocode_cache")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(cache_rows, 0, "网络/限流失败不得污染 geocode_cache");
+
+            // 2. 查无结果（Empty）同样降级为「地点:有坐标」，但会写入空缓存避免重复请求
+            let empty_geo = CountingMockGeocoder::empty();
+            let _ = auto_tag_library_with_geocoder(&pool, false, Some(&empty_geo))
+                .await
+                .unwrap();
+            assert_eq!(empty_geo.call_count(), 2);
+            let _ = auto_tag_library_with_geocoder(&pool, false, Some(&empty_geo))
+                .await
+                .unwrap();
+            assert_eq!(empty_geo.call_count(), 2, "已缓存的空结果不应重复查询");
+
+            // 清空缓存后模拟网络恢复，force=true 必须完全替换旧的「地点:有坐标」
+            sqlx::query("DELETE FROM geocode_cache")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let recovered = CountingMockGeocoder::with_place(geocode::GeocodedPlace {
+                country: Some("中国".into()),
+                country_code: Some("cn".into()),
+                state: Some("上海市".into()),
+                city: Some("上海市".into()),
+                district: Some("黄浦区".into()),
+                display_name: Some("黄浦区, 上海市, 中国".into()),
+                raw_json: None,
+            });
+
+            // 3. force=false 时也应平滑把旧的「地点:有坐标」升级为真实地名且不共存
+            auto_tag_library_with_geocoder(&pool, false, Some(&recovered))
+                .await
+                .unwrap();
+            let tags_after_upgrade = list_tags_with_counts(&pool).await.unwrap();
+            assert!(tags_after_upgrade
+                .iter()
+                .any(|t| t.name == "地点:上海市·黄浦区" && t.photo_count == 2));
+            assert!(
+                !tags_after_upgrade.iter().any(|t| t.name == "地点:有坐标"),
+                "force=false 升级后旧的「地点:有坐标」也应被清理，不得共存"
+            );
+
+            // 4. 手动制造旧的「地点:有坐标」后执行 force=true，验证完全替换且命中缓存不再请求网络
+            let calls_before_force = recovered.call_count();
+            add_tag_to_photos(&pool, &[1, 2], "地点:有坐标").await.ok();
+            sqlx::query("UPDATE tags SET kind = 'auto' WHERE name = '地点:有坐标'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE photo_tags SET source = 'auto' WHERE tag_id = (SELECT id FROM tags WHERE name = '地点:有坐标')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            auto_tag_library_with_geocoder(&pool, true, Some(&recovered))
+                .await
+                .unwrap();
+            assert_eq!(
+                recovered.call_count(),
+                calls_before_force,
+                "force=true 重算时应全部命中 geocode_cache"
+            );
+            let tags_after_force = list_tags_with_counts(&pool).await.unwrap();
+            assert!(tags_after_force
+                .iter()
+                .any(|t| t.name == "地点:上海市·黄浦区" && t.photo_count == 2));
+            assert!(
+                !tags_after_force.iter().any(|t| t.name == "地点:有坐标"),
+                "force=true 后旧的「地点:有坐标」必须被替换，不得与真实地名共存"
+            );
+
+            pool.close().await;
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn geocode_clusters_nearby_photos_into_single_request_and_reads_config() {
+        let base = std::env::temp_dir().join(format!(
+            "time-reel-db-geo-cluster-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("geo_cluster.db");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let pool = init(&db_path).await.unwrap();
+
+            // 验证配置可从 user_settings 读取（不硬编码 URL）
+            set_setting(&pool, geocode::SETTING_GEOCODE_ENDPOINT, "https://geo.example.internal/reverse")
+                .await
+                .unwrap();
+            set_setting(&pool, geocode::SETTING_GEOCODE_LANGUAGE, "en-US")
+                .await
+                .unwrap();
+            set_setting(&pool, geocode::SETTING_GEOCODE_MIN_INTERVAL_MS, "1500")
+                .await
+                .unwrap();
+            let cfg = geocode::load_config_from_db(&pool).await.unwrap();
+            assert_eq!(cfg.endpoint, "https://geo.example.internal/reverse");
+            assert_eq!(cfg.language, "en-US");
+            assert_eq!(cfg.min_interval_ms, 1500);
+
+            // 三张在深圳南山同一 0.01° 桶内的照片 + 一张不同桶的照片
+            let mut a = make_new_photo("/lib/a.jpg", "a.jpg", "ha", Some(1715000001));
+            a.gps_latitude = Some(22.5311);
+            a.gps_longitude = Some(113.9312);
+
+            let mut b = make_new_photo("/lib/b.jpg", "b.jpg", "hb", Some(1715000002));
+            b.gps_latitude = Some(22.5348);
+            b.gps_longitude = Some(113.9349);
+
+            let mut c = make_new_photo("/lib/c.jpg", "c.jpg", "hc", Some(1715000003));
+            c.gps_latitude = Some(22.5302);
+            c.gps_longitude = Some(113.9301);
+
+            let mut d = make_new_photo("/lib/d.jpg", "d.jpg", "hd", Some(1715000004));
+            d.gps_latitude = Some(39.9042);
+            d.gps_longitude = Some(116.4074);
+
+            insert_photos(&pool, &[a, b, c, d]).await.unwrap();
+
+            let mock = CountingMockGeocoder::with_place(geocode::GeocodedPlace {
+                country: Some("中国".into()),
+                country_code: Some("cn".into()),
+                state: Some("广东省".into()),
+                city: Some("深圳市".into()),
+                district: Some("南山区".into()),
+                display_name: None,
+                raw_json: None,
+            });
+            auto_tag_library_with_geocoder(&pool, false, Some(&mock))
+                .await
+                .unwrap();
+            // 4 张照片聚类为 2 个桶（22.53,113.93 与 39.90,116.41），仅发 2 次请求
+            assert_eq!(mock.call_count(), 2);
+
+            let tags = list_tags_with_counts(&pool).await.unwrap();
+            assert!(tags
+                .iter()
+                .any(|t| t.name == "地点:深圳市·南山区" && t.photo_count == 4));
+            pool.close().await;
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn existing_stale_hk_cache_and_tags_self_heal_without_wiping_db() {
+        let base = std::env::temp_dir().join(format!(
+            "time-reel-db-hk-heal-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("hk_heal.db");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 1. 构造模拟用户老库：包含 2 条旧格式错误缓存、1 条正常廊坊缓存、1 条空负缓存，以及已生成的错自动标签
+            let pool = init(&db_path).await.unwrap();
+
+            let mut kowloon_1 = make_new_photo("/lib/hk_kl1.jpg", "hk_kl1.jpg", "h_kl1", Some(1716000001));
+            kowloon_1.gps_latitude = Some(22.2932);
+            kowloon_1.gps_longitude = Some(114.1721);
+
+            let mut kowloon_2 = make_new_photo("/lib/hk_kl2.jpg", "hk_kl2.jpg", "h_kl2", Some(1716000002));
+            kowloon_2.gps_latitude = Some(22.2911);
+            kowloon_2.gps_longitude = Some(114.1691);
+
+            let mut nt_1 = make_new_photo("/lib/hk_nt1.jpg", "hk_nt1.jpg", "h_nt1", Some(1716000003));
+            nt_1.gps_latitude = Some(22.4012);
+            nt_1.gps_longitude = Some(114.2015);
+
+            let mut langfang = make_new_photo("/lib/lf.jpg", "lf.jpg", "h_lf", Some(1716000004));
+            langfang.gps_latitude = Some(39.5201);
+            langfang.gps_longitude = Some(116.7011);
+
+            insert_photos(&pool, &[kowloon_1, kowloon_2, nt_1, langfang])
+                .await
+                .unwrap();
+
+            let now = chrono::Utc::now().timestamp();
+            // 写入旧版错 label 缓存（完全复刻用户真实库 geocode_cache 字段值）
+            sqlx::query(
+                r#"INSERT INTO geocode_cache
+                     (coord_key, lat, lon, provider, country, country_code, state, city, district, display_name, label, raw_json, created_at)
+                   VALUES
+                     ('22.29,114.17', 22.29, 114.17, 'nominatim', '中国', 'cn', '九龍', '香港', NULL, '九龍, 香港, 中国', '九龍·香港', NULL, ?),
+                     ('22.40,114.20', 22.40, 114.20, 'nominatim', '中国', 'cn', '新界', '香港', NULL, '新界, 香港, 中国', '新界·香港', NULL, ?),
+                     ('39.52,116.70', 39.52, 116.70, 'nominatim', '中国', 'cn', '河北省', '廊坊市', NULL, '廊坊市, 河北省, 中国', '河北省·廊坊市', NULL, ?),
+                     ('0.00,0.00', 0.00, 0.00, 'nominatim', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?)"#,
+            )
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            // 写入旧版自动分类已产出的错标签 + 一条用户手打标签（用于验证不误删手动标签）
+            for (name, kind, photo_ids, source) in [
+                ("地点:九龍·香港", "auto", vec![1i64, 2i64], "auto"),
+                ("地点:新界·香港", "auto", vec![3i64], "auto"),
+                ("地点:河北省·廊坊市", "auto", vec![4i64], "auto"),
+                ("香港旅行", "custom", vec![1i64], "manual"),
+            ] {
+                let res = sqlx::query(
+                    "INSERT INTO tags (name, kind, color, created_at) VALUES (?, ?, NULL, ?)",
+                )
+                .bind(name)
+                .bind(kind)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
+                let tid = res.last_insert_rowid();
+                for pid in photo_ids {
+                    sqlx::query(
+                        "INSERT INTO photo_tags (photo_id, tag_id, source, confidence, created_at) VALUES (?, ?, ?, NULL, ?)",
+                    )
+                    .bind(pid)
+                    .bind(tid)
+                    .bind(source)
+                    .bind(now)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+            }
+            pool.close().await;
+
+            // 2. 不删库直接重启 init(&db_path)：验证缓存与自动标签自动自愈
+            let pool = init(&db_path).await.unwrap();
+
+            let kl_label: Option<String> = sqlx::query_scalar(
+                "SELECT label FROM geocode_cache WHERE coord_key = '22.29,114.17'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let nt_label: Option<String> = sqlx::query_scalar(
+                "SELECT label FROM geocode_cache WHERE coord_key = '22.40,114.20'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let lf_label: Option<String> = sqlx::query_scalar(
+                "SELECT label FROM geocode_cache WHERE coord_key = '39.52,116.70'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(kl_label.as_deref(), Some("香港·九龍"));
+            assert_eq!(nt_label.as_deref(), Some("香港·新界"));
+            assert_eq!(lf_label.as_deref(), Some("河北省·廊坊市"));
+            // 空负缓存仍命中且保持 None（不触发重复请求）
+            assert_eq!(
+                geocode::get_cached_label(&pool, "0.00,0.00").await.unwrap(),
+                Some(None)
+            );
+
+            let tags_after_init = list_tags_with_counts(&pool).await.unwrap();
+            assert!(tags_after_init
+                .iter()
+                .any(|t| t.name == "地点:香港·九龍" && t.photo_count == 2));
+            assert!(tags_after_init
+                .iter()
+                .any(|t| t.name == "地点:香港·新界" && t.photo_count == 1));
+            assert!(tags_after_init
+                .iter()
+                .any(|t| t.name == "地点:河北省·廊坊市" && t.photo_count == 1));
+            assert!(tags_after_init
+                .iter()
+                .any(|t| t.name == "香港旅行" && t.kind == "custom" && t.photo_count == 1));
+            assert!(!tags_after_init.iter().any(|t| t.name == "地点:九龍·香港"));
+            assert!(!tags_after_init.iter().any(|t| t.name == "地点:新界·香港"));
+
+            // 3. 再次执行自动分类（force=false）验证 0 网络请求且幂等
+            let offline_mock = CountingMockGeocoder::failing_network();
+            auto_tag_library_with_geocoder(&pool, false, Some(&offline_mock))
+                .await
+                .unwrap();
+            assert_eq!(offline_mock.call_count(), 0);
+
+            // 4. 绕过 init：手动回灌一条错缓存 + 错自动标签，验证 get_cached_label 读取重算 + auto_tag(force=false) 替换旧标签
+            sqlx::query("UPDATE geocode_cache SET label = '新界·香港' WHERE coord_key = '22.40,114.20'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE tags SET name = '地点:新界·香港' WHERE name = '地点:香港·新界'")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            // 仅调用 get_cached_label 即可按结构化字段重算并回写
+            assert_eq!(
+                geocode::get_cached_label(&pool, "22.40,114.20").await.unwrap(),
+                Some(Some("香港·新界".to_string()))
+            );
+            let refreshed: Option<String> = sqlx::query_scalar(
+                "SELECT label FROM geocode_cache WHERE coord_key = '22.40,114.20'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(refreshed.as_deref(), Some("香港·新界"));
+
+            // 再次 force=false 自动分类：旧的「地点:新界·香港」被干净替换，不共存，且 0 网络请求
+            auto_tag_library_with_geocoder(&pool, false, Some(&offline_mock))
+                .await
+                .unwrap();
+            assert_eq!(offline_mock.call_count(), 0);
+            let tags_final = list_tags_with_counts(&pool).await.unwrap();
+            assert!(tags_final
+                .iter()
+                .any(|t| t.name == "地点:香港·新界" && t.photo_count == 1));
+            assert!(!tags_final.iter().any(|t| t.name == "地点:新界·香港"));
+
+            pool.close().await;
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 真实 Nominatim 端到端冒烟测试：打印 请求 URL → 返回 → 写入缓存 → 生成的标签名
+    /// 显式执行：cargo test -- --ignored real_nominatim_end_to_end_smoke --nocapture
+    #[test]
+    #[ignore]
+    fn real_nominatim_end_to_end_smoke() {
+        let base = std::env::temp_dir().join(format!(
+            "time-reel-real-nominatim-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("real_geo.db");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let pool = init(&db_path).await.unwrap();
+            let lat = 22.5431;
+            let lon = 114.0579;
+            let mut photo = make_new_photo("/lib/sz_real.jpg", "sz_real.jpg", "h_real_sz", Some(1715000000));
+            photo.gps_latitude = Some(lat);
+            photo.gps_longitude = Some(lon);
+            insert_photos(&pool, &[photo]).await.unwrap();
+
+            let cfg = geocode::load_config_from_db(&pool).await.unwrap();
+            let nominatim = geocode::NominatimGeocoder::new(cfg.clone()).unwrap();
+            let req_url = nominatim.build_request_url(lat, lon).unwrap();
+            eprintln!("[E2E] 请求 URL: {req_url}");
+
+            let report = auto_tag_library_with_geocoder(&pool, false, Some(&nominatim))
+                .await
+                .unwrap();
+            eprintln!("[E2E] auto_tag_library(force=false) report: {:?}", report);
+
+            let row = sqlx::query(
+                "SELECT coord_key, provider, country, state, city, district, label, raw_json FROM geocode_cache LIMIT 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let coord_key: String = row.get("coord_key");
+            let provider: String = row.get("provider");
+            let label: Option<String> = row.get("label");
+            let raw_json: Option<String> = row.get("raw_json");
+            eprintln!("[E2E] 原始返回 JSON: {}", raw_json.as_deref().unwrap_or("<none>"));
+            eprintln!(
+                "[E2E] 写入缓存 geocode_cache: coord_key={}, provider={}, state={:?}, city={:?}, district={:?}, label={:?}",
+                coord_key,
+                provider,
+                row.get::<Option<String>, _>("state"),
+                row.get::<Option<String>, _>("city"),
+                row.get::<Option<String>, _>("district"),
+                label
+            );
+
+            let tags = list_tags_with_counts(&pool).await.unwrap();
+            let loc_tags: Vec<String> = tags
+                .iter()
+                .filter(|t| t.name.starts_with("地点:"))
+                .map(|t| t.name.clone())
+                .collect();
+            eprintln!("[E2E] 生成的地点标签: {:?}", loc_tags);
+            assert_eq!(loc_tags, vec!["地点:深圳市·福田区"]);
+
+            // 第二次 force=true 使用断网 mock 验证完全离线命中缓存
+            let offline_mock = CountingMockGeocoder::failing_network();
+            auto_tag_library_with_geocoder(&pool, true, Some(&offline_mock))
+                .await
+                .unwrap();
+            assert_eq!(offline_mock.call_count(), 0);
+            eprintln!("[E2E] 二次 force=true 离线验证通过（网络请求次数 = 0）");
 
             pool.close().await;
         });
