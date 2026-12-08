@@ -8,6 +8,8 @@ import type { PhotoSummary } from "@/types";
 
 export function HomePage() {
   const photos = useLibrary((s) => s.photos);
+  const activeTagId = useLibrary((s) => s.activeTagId);
+  const selectedPhotoIds = useLibrary((s) => s.selectedPhotoIds);
   const pickAndImportFolder = useLibrary((s) => s.pickAndImportFolder);
   const navigate = useNavigate();
   const [centerPhoto, setCenterPhoto] = useState<PhotoSummary | null>(null);
@@ -18,6 +20,14 @@ export function HomePage() {
     () => (centerPhoto ? photos.find((p) => p.id === centerPhoto.id) ?? null : null),
     [centerPhoto, photos],
   );
+
+  // 单选网格照片时优先在右侧展示该照片信息与标签，否则沿用底部胶片中心照片
+  const infoPhoto = useMemo(() => {
+    if (selectedPhotoIds.length === 1) {
+      return photos.find((p) => p.id === selectedPhotoIds[0]) ?? activeCenterPhoto;
+    }
+    return activeCenterPhoto;
+  }, [activeCenterPhoto, photos, selectedPhotoIds]);
 
   const openPlayer = useCallback(
     (p: PhotoSummary) => navigate(`/player/${p.id}`),
@@ -32,6 +42,7 @@ export function HomePage() {
         <div className="min-h-0 flex-1 overflow-y-auto">
           <PhotoGrid
             photos={photos}
+            activeTagId={activeTagId}
             grouped
             onOpen={openPlayer}
             onLocate={locate}
@@ -51,8 +62,8 @@ export function HomePage() {
         )}
       </div>
       <InfoPanel
-        photoId={activeCenterPhoto?.id ?? null}
-        refreshKey={activeCenterPhoto?.file_path}
+        photoId={infoPhoto?.id ?? null}
+        refreshKey={infoPhoto?.file_path}
       />
     </div>
   );

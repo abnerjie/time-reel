@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type {
+  AutoTagReport,
   BatchFavoriteResult,
   BatchTransferResult,
   BatchTrashResult,
@@ -9,6 +10,7 @@ import type {
   PhotoSummary,
   ScanProgress,
   ScanResult,
+  TagWithCount,
   ThumbComplete,
 } from "@/types";
 import * as api from "@/services/api";
@@ -20,6 +22,10 @@ interface LibraryState {
   folders: LibraryFolder[];
   photos: PhotoSummary[];
   stats: LibraryStats | null;
+  tags: TagWithCount[];
+  activeTagId: number | null;
+  selectedPhotoIds: number[];
+  tagsRevision: number;
   scanning: boolean;
   progress: ScanProgress | null;
   /** 后台缩略图重建 / 历史 HEIC 自动恢复进度 */
@@ -41,6 +47,14 @@ interface LibraryState {
   /** 重新扫描所有已导入的文件夹 */
   rescanAll: () => Promise<boolean>;
   refresh: () => Promise<void>;
+  loadTags: () => Promise<void>;
+  filterByTag: (tagId: number | null) => void;
+  setSelectedPhotoIds: (ids: number[]) => void;
+  addTagToPhotos: (photoIds: number[], name: string) => Promise<TagWithCount>;
+  removeTagFromPhotos: (photoIds: number[], tagId: number) => Promise<void>;
+  renameTag: (tagId: number, newName: string) => Promise<void>;
+  deleteTag: (tagId: number) => Promise<void>;
+  autoTagLibrary: (force?: boolean) => Promise<AutoTagReport>;
   toggleFavorite: (id: number) => Promise<void>;
   setFavoritesBatch: (ids: number[], favorite: boolean) => Promise<BatchFavoriteResult>;
   trashPhotos: (ids: number[]) => Promise<BatchTrashResult>;
@@ -73,6 +87,10 @@ export const useLibrary = create<LibraryState>((set, get) => ({
   folders: [],
   photos: [],
   stats: null,
+  tags: [],
+  activeTagId: null,
+  selectedPhotoIds: [],
+  tagsRevision: 0,
   scanning: false,
   progress: null,
   thumbMaintenance: null,
@@ -151,18 +169,75 @@ export const useLibrary = create<LibraryState>((set, get) => ({
   },
 
   refresh: async () => {
-    const [photos, stats, folders, libraryPath] = await Promise.all([
+    const [photos, stats, folders, libraryPath, tags] = await Promise.all([
       api.listFilmstrip(),
       api.getStats(),
       api.listLibraryFolders().catch(() => get().folders),
       api.getLibraryPath().catch(() => get().libraryPath),
+      api.listTagsWithCounts().catch(() => get().tags),
     ]);
+    const currentActiveTagId = get().activeTagId;
+    const nextActiveTagId =
+      currentActiveTagId != null && tags.some((t) => t.id === currentActiveTagId)
+        ? currentActiveTagId
+        : null;
     set({
       photos,
       stats,
       folders,
+      tags,
+      activeTagId: nextActiveTagId,
       libraryPath: libraryPath ?? folders[0]?.path ?? null,
     });
+  },
+
+  loadTags: async () => {
+    const tags = await api.listTagsWithCounts();
+    const currentActiveTagId = get().activeTagId;
+    const nextActiveTagId =
+      currentActiveTagId != null && tags.some((t) => t.id === currentActiveTagId)
+        ? currentActiveTagId
+        : null;
+    set({ tags, activeTagId: nextActiveTagId });
+  },
+
+  filterByTag: (tagId) => set({ activeTagId: tagId }),
+
+  setSelectedPhotoIds: (selectedPhotoIds) => set({ selectedPhotoIds }),
+
+  addTagToPhotos: async (photoIds, name) => {
+    const tag = await api.addTagToPhotos(photoIds, name);
+    await get().loadTags();
+    set((s) => ({ tagsRevision: s.tagsRevision + 1 }));
+    return tag;
+  },
+
+  removeTagFromPhotos: async (photoIds, tagId) => {
+    await api.removeTagFromPhotos(photoIds, tagId);
+    await get().loadTags();
+    set((s) => ({ tagsRevision: s.tagsRevision + 1 }));
+  },
+
+  renameTag: async (tagId, newName) => {
+    await api.renameTag(tagId, newName);
+    await get().loadTags();
+    set((s) => ({ tagsRevision: s.tagsRevision + 1 }));
+  },
+
+  deleteTag: async (tagId) => {
+    await api.deleteTag(tagId);
+    if (get().activeTagId === tagId) {
+      set({ activeTagId: null });
+    }
+    await get().loadTags();
+    set((s) => ({ tagsRevision: s.tagsRevision + 1 }));
+  },
+
+  autoTagLibrary: async (force = false) => {
+    const report = await api.autoTagLibrary(force);
+    await get().loadTags();
+    set((s) => ({ tagsRevision: s.tagsRevision + 1 }));
+    return report;
   },
 
   toggleFavorite: async (id) => {

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod auto_tag;
 mod commands;
 mod db;
 mod heic;
@@ -126,6 +127,14 @@ fn main() {
             commands::copy_photos_to_dir,
             commands::move_photos_to_dir,
             commands::trash_photos,
+            commands::list_tags_with_counts,
+            commands::photos_by_tag,
+            commands::add_tag_to_photos,
+            commands::remove_tag_from_photos,
+            commands::rename_tag,
+            commands::delete_tag,
+            commands::tags_for_photo,
+            commands::auto_tag_library,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Time Reel");

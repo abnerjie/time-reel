@@ -39,6 +39,8 @@ import clsx from "clsx";
 
 interface Props {
   photos: PhotoSummary[];
+  /** 当前筛选标签 ID；非空时按该标签分页加载照片 */
+  activeTagId?: number | null;
   onOpen: (photo: PhotoSummary) => void;
   onLocate?: (photo: PhotoSummary) => void;
   /** 空库状态下可触发导入文件夹 */
@@ -48,6 +50,7 @@ interface Props {
 }
 
 const GRID_CLASS = "grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-3";
+const TAG_PAGE_SIZE = 200;
 
 async function copyTextToClipboard(text: string): Promise<void> {
   if (navigator.clipboard?.writeText) {
@@ -186,6 +189,7 @@ function PhotoCard({
 /** 照片网格：支持平铺或按拍摄年-月分组的时间轴视图，内置多选、右键菜单与批量操作 */
 export function PhotoGrid({
   photos,
+  activeTagId = null,
   onOpen,
   onLocate,
   onImport,
@@ -197,6 +201,78 @@ export function PhotoGrid({
   const copyPhotosToDir = useLibrary((s) => s.copyPhotosToDir);
   const movePhotosToDir = useLibrary((s) => s.movePhotosToDir);
   const setOpFeedback = useLibrary((s) => s.setOpFeedback);
+  const tags = useLibrary((s) => s.tags);
+  const tagsRevision = useLibrary((s) => s.tagsRevision);
+  const filterByTag = useLibrary((s) => s.filterByTag);
+  const setSelectedPhotoIds = useLibrary((s) => s.setSelectedPhotoIds);
+
+  const [taggedPhotos, setTaggedPhotos] = useState<PhotoSummary[]>([]);
+  const [tagLoading, setTagLoading] = useState(false);
+  const [tagLoadingMore, setTagLoadingMore] = useState(false);
+  const [tagHasMore, setTagHasMore] = useState(false);
+
+  useEffect(() => {
+    if (activeTagId == null) {
+      setTaggedPhotos([]);
+      setTagLoading(false);
+      setTagHasMore(false);
+      return;
+    }
+    let alive = true;
+    setTagLoading(true);
+    api
+      .photosByTag(activeTagId, 0, TAG_PAGE_SIZE)
+      .then((list) => {
+        if (!alive) return;
+        setTaggedPhotos(list);
+        setTagHasMore(list.length === TAG_PAGE_SIZE);
+      })
+      .catch((err) => {
+        if (!alive) return;
+        setTaggedPhotos([]);
+        setTagHasMore(false);
+        setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
+      })
+      .finally(() => {
+        if (alive) setTagLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeTagId, tagsRevision, photos.length, setOpFeedback]);
+
+  const handleLoadMoreTagged = useCallback(async () => {
+    if (activeTagId == null || tagLoadingMore || !tagHasMore) return;
+    setTagLoadingMore(true);
+    try {
+      const next = await api.photosByTag(activeTagId, taggedPhotos.length, TAG_PAGE_SIZE);
+      setTaggedPhotos((prev) => {
+        const seen = new Set(prev.map((p) => p.id));
+        const merged = [...prev];
+        for (const item of next) {
+          if (!seen.has(item.id)) merged.push(item);
+        }
+        return merged;
+      });
+      setTagHasMore(next.length === TAG_PAGE_SIZE);
+    } catch (err) {
+      setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
+    } finally {
+      setTagLoadingMore(false);
+    }
+  }, [activeTagId, setOpFeedback, tagHasMore, tagLoadingMore, taggedPhotos.length]);
+
+  const activeTag = useMemo(
+    () => (activeTagId != null ? tags.find((t) => t.id === activeTagId) ?? null : null),
+    [activeTagId, tags],
+  );
+
+  // 标签筛选模式下，与最新全量照片状态（收藏、路径、缩略图）即时同步
+  const livePhotoById = useMemo(() => new Map(photos.map((p) => [p.id, p])), [photos]);
+  const displayPhotos = useMemo(() => {
+    if (activeTagId == null) return photos;
+    return taggedPhotos.map((p) => livePhotoById.get(p.id) ?? p);
+  }, [activeTagId, livePhotoById, photos, taggedPhotos]);
 
   const [selection, setSelection] = useState<SelectionState>(() => createEmptySelection());
   const [contextMenu, setContextMenu] = useState<{
@@ -214,14 +290,14 @@ export function PhotoGrid({
   const [busy, setBusy] = useState(false);
 
   const groups = useMemo(
-    () => (grouped ? groupPhotosByMonth(photos) : []),
-    [grouped, photos],
+    () => (grouped ? groupPhotosByMonth(displayPhotos) : []),
+    [grouped, displayPhotos],
   );
 
   // 视觉展示顺序（确保 Shift 范围选与界面所见严格一致）
   const orderedPhotos = useMemo(
-    () => (grouped ? groups.flatMap((g) => g.photos) : photos),
-    [grouped, groups, photos],
+    () => (grouped ? groups.flatMap((g) => g.photos) : displayPhotos),
+    [grouped, groups, displayPhotos],
   );
   const orderedIds = useMemo(
     () => orderedPhotos.map((p) => p.id),
@@ -247,6 +323,17 @@ export function PhotoGrid({
     [selectedPhotos],
   );
   const selectionMode = selection.selectedIds.size > 0;
+
+  // 同步选中 ID 到全局 store，供侧边栏批量打标签使用
+  useEffect(() => {
+    setSelectedPhotoIds(selectedIdsList);
+  }, [selectedIdsList, setSelectedPhotoIds]);
+
+  useEffect(() => {
+    return () => {
+      setSelectedPhotoIds([]);
+    };
+  }, [setSelectedPhotoIds]);
 
   const resolvePhotosByIds = useCallback(
     (ids: number[]) =>
@@ -728,7 +815,32 @@ export function PhotoGrid({
     toggleFavorite,
   ]);
 
-  if (photos.length === 0) {
+  if (activeTagId != null && tagLoading && displayPhotos.length === 0) {
+    return (
+      <div className="flex h-full items-center justify-center text-xs text-moon-muted">
+        正在加载标签照片…
+      </div>
+    );
+  }
+
+  if (displayPhotos.length === 0) {
+    if (activeTagId != null) {
+      return (
+        <div className="flex h-full flex-col items-center justify-center gap-3 text-moon-muted">
+          <span className="text-3xl opacity-40">🏷</span>
+          <p className="font-serif text-lg text-moon">
+            {activeTag ? `标签「${activeTag.name}」下暂无照片` : "该标签下暂无照片"}
+          </p>
+          <button
+            type="button"
+            onClick={() => filterByTag(null)}
+            className="mt-1 rounded-full border border-gold/40 bg-gold/10 px-4 py-1.5 text-xs text-gold transition-colors hover:bg-gold/20"
+          >
+            查看全部照片
+          </button>
+        </div>
+      );
+    }
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 text-moon-muted">
         <span className="text-4xl opacity-40">🎞</span>
@@ -794,9 +906,46 @@ export function PhotoGrid({
         onTrash={() => requestTrashConfirm(selectedIdsList)}
       />
 
+      {activeTagId != null && (
+        <div
+          className="flex items-center justify-between gap-3 border-b border-[var(--border)] bg-ink-navy/60 px-6 py-2.5 text-xs"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center gap-2 text-moon">
+            <span className="text-moon-muted">标签筛选：</span>
+            <span
+              className={clsx(
+                "rounded border px-2 py-0.5 text-[11px]",
+                activeTag?.kind === "custom"
+                  ? "border-gold/45 bg-gold/20 text-gold"
+                  : activeTag?.kind === "system"
+                    ? "border-sky-300/30 bg-sky-400/10 text-sky-200"
+                    : "border-white/15 bg-white/[0.08] text-moon/90",
+              )}
+            >
+              {activeTag?.name ?? `#${activeTagId}`}
+            </span>
+            <span className="font-mono text-moon-muted">
+              {displayPhotos.length}
+              {activeTag && activeTag.photo_count > displayPhotos.length
+                ? ` / ${activeTag.photo_count}`
+                : ""}{" "}
+              张
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => filterByTag(null)}
+            className="rounded border border-[var(--border)] px-2.5 py-0.5 text-xs text-moon-muted transition-colors hover:border-gold/50 hover:text-gold"
+          >
+            取消筛选
+          </button>
+        </div>
+      )}
+
       {!grouped ? (
         <div className={clsx(GRID_CLASS, "p-6")}>
-          {photos.map(renderCard)}
+          {displayPhotos.map(renderCard)}
         </div>
       ) : (
         <div className="pb-6">
@@ -846,6 +995,22 @@ export function PhotoGrid({
               </section>
             );
           })}
+        </div>
+      )}
+
+      {activeTagId != null && tagHasMore && (
+        <div
+          className="flex justify-center pb-8 pt-2"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            disabled={tagLoadingMore}
+            onClick={() => void handleLoadMoreTagged()}
+            className="rounded-full border border-gold/40 bg-gold/10 px-5 py-1.5 text-xs text-gold transition-colors hover:bg-gold/20 disabled:opacity-45"
+          >
+            {tagLoadingMore ? "加载中…" : "加载更多"}
+          </button>
         </div>
       )}
 

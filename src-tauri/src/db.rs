@@ -1,12 +1,16 @@
 //! SQLite 连接与查询（sqlx，WAL 模式）
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::time::Instant;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 
-use crate::models::{LibraryFolder, LibraryStats, PhotoDetail, PhotoSummary};
+use crate::auto_tag::{self, AutoTagPhotoRow};
+use crate::models::{
+    AutoTagReport, LibraryFolder, LibraryStats, PhotoDetail, PhotoSummary, TagWithCount,
+};
 
 pub async fn init(db_path: &Path) -> anyhow::Result<SqlitePool> {
     if let Some(parent) = db_path.parent() {
@@ -592,6 +596,331 @@ fn row_to_summary(r: &sqlx::sqlite::SqliteRow) -> PhotoSummary {
     }
 }
 
+fn row_to_tag_with_count(r: &sqlx::sqlite::SqliteRow) -> TagWithCount {
+    TagWithCount {
+        id: r.get("id"),
+        name: r.get("name"),
+        kind: r.get("kind"),
+        color: r.get("color"),
+        photo_count: r.get("photo_count"),
+    }
+}
+
+/// 列出所有标签及关联照片数（按照片数倒序，其次名称正序）
+pub async fn list_tags_with_counts(pool: &SqlitePool) -> anyhow::Result<Vec<TagWithCount>> {
+    let rows = sqlx::query(
+        r#"SELECT t.id, t.name, t.kind, t.color, COUNT(pt.photo_id) AS photo_count
+           FROM tags t
+           LEFT JOIN photo_tags pt ON pt.tag_id = t.id
+           GROUP BY t.id
+           ORDER BY photo_count DESC, t.name ASC"#,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(row_to_tag_with_count).collect())
+}
+
+/// 按标签分页查询照片摘要（排序与 list_photos 保持一致）
+pub async fn photos_by_tag(
+    pool: &SqlitePool,
+    tag_id: i64,
+    offset: i64,
+    limit: i64,
+) -> anyhow::Result<Vec<PhotoSummary>> {
+    let safe_offset = offset.max(0);
+    let safe_limit = limit.max(0);
+    let rows = sqlx::query(
+        r#"SELECT p.id, p.file_path, p.file_name, p.width, p.height, p.taken_at,
+                  p.thumb_path, p.decode_status,
+                  EXISTS(SELECT 1 FROM favorites f WHERE f.photo_id = p.id) AS is_favorite
+           FROM photos p
+           INNER JOIN photo_tags pt ON pt.photo_id = p.id
+           WHERE pt.tag_id = ?
+           ORDER BY p.taken_at DESC NULLS LAST, p.id DESC
+           LIMIT ? OFFSET ?"#,
+    )
+    .bind(tag_id)
+    .bind(safe_limit)
+    .bind(safe_offset)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(row_to_summary).collect())
+}
+
+/// 给一组照片打标签（不存在则自动创建 custom 标签，重复关联自动忽略），返回最新标签统计
+pub async fn add_tag_to_photos(
+    pool: &SqlitePool,
+    photo_ids: &[i64],
+    name: &str,
+) -> anyhow::Result<TagWithCount> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("标签名称不能为空");
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let mut tx = pool.begin().await?;
+
+    let existing_id: Option<i64> = sqlx::query_scalar("SELECT id FROM tags WHERE name = ? LIMIT 1")
+        .bind(trimmed)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+    let tag_id = if let Some(id) = existing_id {
+        id
+    } else {
+        let res = sqlx::query(
+            "INSERT INTO tags (name, kind, color, created_at) VALUES (?, 'custom', NULL, ?)",
+        )
+        .bind(trimmed)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        res.last_insert_rowid()
+    };
+
+    let mut seen = HashSet::with_capacity(photo_ids.len());
+    for &photo_id in photo_ids {
+        if !seen.insert(photo_id) {
+            continue;
+        }
+        sqlx::query(
+            r#"INSERT OR IGNORE INTO photo_tags (photo_id, tag_id, source, confidence, created_at)
+               SELECT ?, ?, 'user', NULL, ?
+               WHERE EXISTS(SELECT 1 FROM photos WHERE id = ?)"#,
+        )
+        .bind(photo_id)
+        .bind(tag_id)
+        .bind(now)
+        .bind(photo_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let row = sqlx::query(
+        r#"SELECT t.id, t.name, t.kind, t.color, COUNT(pt.photo_id) AS photo_count
+           FROM tags t
+           LEFT JOIN photo_tags pt ON pt.tag_id = t.id
+           WHERE t.id = ?
+           GROUP BY t.id"#,
+    )
+    .bind(tag_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(row_to_tag_with_count(&row))
+}
+
+/// 从一组照片移除指定标签
+pub async fn remove_tag_from_photos(
+    pool: &SqlitePool,
+    photo_ids: &[i64],
+    tag_id: i64,
+) -> anyhow::Result<()> {
+    if photo_ids.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    let mut seen = HashSet::with_capacity(photo_ids.len());
+    for &photo_id in photo_ids {
+        if !seen.insert(photo_id) {
+            continue;
+        }
+        sqlx::query("DELETE FROM photo_tags WHERE photo_id = ? AND tag_id = ?")
+            .bind(photo_id)
+            .bind(tag_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 重命名标签（不允许重名或空名）
+pub async fn rename_tag(pool: &SqlitePool, tag_id: i64, new_name: &str) -> anyhow::Result<()> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("标签名称不能为空");
+    }
+
+    let existing: Option<String> = sqlx::query_scalar("SELECT name FROM tags WHERE id = ?")
+        .bind(tag_id)
+        .fetch_optional(pool)
+        .await?;
+    let Some(current_name) = existing else {
+        anyhow::bail!("标签不存在");
+    };
+    if current_name == trimmed {
+        return Ok(());
+    }
+
+    let conflict: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tags WHERE name = ? AND id != ?)")
+            .bind(trimmed)
+            .bind(tag_id)
+            .fetch_one(pool)
+            .await?;
+    if conflict {
+        anyhow::bail!("标签「{trimmed}」已存在");
+    }
+
+    sqlx::query("UPDATE tags SET name = ? WHERE id = ?")
+        .bind(trimmed)
+        .bind(tag_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// 删除标签（photo_tags 通过外键 ON DELETE CASCADE 自动清理）
+pub async fn delete_tag(pool: &SqlitePool, tag_id: i64) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM tags WHERE id = ?")
+        .bind(tag_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// 查询单张照片已关联的标签列表（custom 优先，其次 system、auto）
+pub async fn tags_for_photo(
+    pool: &SqlitePool,
+    photo_id: i64,
+) -> anyhow::Result<Vec<TagWithCount>> {
+    let rows = sqlx::query(
+        r#"SELECT t.id, t.name, t.kind, t.color,
+                  (SELECT COUNT(*) FROM photo_tags pt2 WHERE pt2.tag_id = t.id) AS photo_count
+           FROM tags t
+           INNER JOIN photo_tags pt ON pt.tag_id = t.id
+           WHERE pt.photo_id = ?
+           ORDER BY CASE t.kind WHEN 'custom' THEN 0 WHEN 'system' THEN 1 ELSE 2 END,
+                    t.name ASC"#,
+    )
+    .bind(photo_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(row_to_tag_with_count).collect())
+}
+
+/// 按本地规则批量自动打标签（幂等；force=true 时先清空旧的自动/系统关联再重算，保留用户手打标签）
+pub async fn auto_tag_library(pool: &SqlitePool, force: bool) -> anyhow::Result<AutoTagReport> {
+    let started = Instant::now();
+    let rows = sqlx::query(
+        r#"SELECT id, file_name, file_path, format, width, height, taken_at,
+                  camera_make, camera_model, focal_length, gps_latitude, gps_longitude,
+                  decode_status
+           FROM photos
+           ORDER BY id ASC"#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let photos: Vec<AutoTagPhotoRow> = rows
+        .iter()
+        .map(|r| AutoTagPhotoRow {
+            id: r.get("id"),
+            file_name: r.get("file_name"),
+            file_path: r.get("file_path"),
+            format: r.get("format"),
+            width: r.get("width"),
+            height: r.get("height"),
+            taken_at: r.get("taken_at"),
+            camera_make: r.get("camera_make"),
+            camera_model: r.get("camera_model"),
+            focal_length: r.get("focal_length"),
+            gps_latitude: r.get("gps_latitude"),
+            gps_longitude: r.get("gps_longitude"),
+            decode_status: r.get("decode_status"),
+        })
+        .collect();
+
+    let scanned = photos.len();
+    let now = chrono::Utc::now().timestamp();
+    let mut tx = pool.begin().await?;
+
+    if force {
+        sqlx::query("DELETE FROM photo_tags WHERE source IN ('auto', 'system')")
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let existing_tag_rows = sqlx::query("SELECT id, name FROM tags")
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut tag_cache: HashMap<String, i64> = existing_tag_rows
+        .into_iter()
+        .map(|r| (r.get::<String, _>("name"), r.get::<i64, _>("id")))
+        .collect();
+
+    let mut rule_hits: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut tagged = 0usize;
+    let mut tags_created = 0usize;
+
+    for photo in &photos {
+        let generated = auto_tag::evaluate_photo(photo, &mut rule_hits);
+        let mut photo_newly_tagged = false;
+
+        for tag in generated {
+            let tag_id = if let Some(&id) = tag_cache.get(&tag.name) {
+                id
+            } else {
+                let res = sqlx::query(
+                    "INSERT INTO tags (name, kind, color, created_at) VALUES (?, ?, NULL, ?)",
+                )
+                .bind(&tag.name)
+                .bind(tag.kind)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                let id = res.last_insert_rowid();
+                tag_cache.insert(tag.name.clone(), id);
+                tags_created += 1;
+                id
+            };
+
+            let res = sqlx::query(
+                r#"INSERT OR IGNORE INTO photo_tags (photo_id, tag_id, source, confidence, created_at)
+                   VALUES (?, ?, ?, NULL, ?)"#,
+            )
+            .bind(photo.id)
+            .bind(tag_id)
+            .bind(tag.source)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+
+            if res.rows_affected() > 0 {
+                photo_newly_tagged = true;
+            }
+        }
+
+        if photo_newly_tagged {
+            tagged += 1;
+        }
+    }
+
+    if force {
+        sqlx::query(
+            r#"DELETE FROM tags
+               WHERE kind IN ('auto', 'system')
+                 AND NOT EXISTS (SELECT 1 FROM photo_tags pt WHERE pt.tag_id = tags.id)"#,
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    let elapsed_ms = started.elapsed().as_millis();
+    auto_tag::log_rule_hits(scanned, tagged, tags_created, elapsed_ms, &rule_hits);
+
+    Ok(AutoTagReport {
+        scanned,
+        tagged,
+        tags_created,
+        elapsed_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,6 +1213,92 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(fav_remain, 0);
+
+            pool.close().await;
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tags_crud_and_auto_tag_idempotency() {
+        let base = std::env::temp_dir().join(format!(
+            "time-reel-db-tags-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("tags.db");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let pool = init(&db_path).await.unwrap();
+
+            let mut p1 = make_new_photo("/lib/shot.png", "shot.png", "h_shot", Some(1704067200));
+            p1.format = "png".into();
+            p1.width = Some(1080);
+            p1.height = Some(2340);
+
+            let mut p2 = make_new_photo("/lib/cam.jpg", "cam.jpg", "h_cam", Some(1715000000));
+            p2.width = Some(4000);
+            p2.height = Some(3000);
+            p2.camera_make = Some("Sony".into());
+            p2.focal_length = Some(24.0);
+            p2.gps_latitude = Some(39.9);
+            p2.gps_longitude = Some(116.4);
+
+            insert_photos(&pool, &[p1, p2]).await.unwrap();
+            let photos = list_filmstrip(&pool).await.unwrap();
+            assert_eq!(photos.len(), 2);
+            let ids: Vec<i64> = photos.iter().map(|p| p.id).collect();
+
+            // 手动批量打标签（含重复）
+            let trip = add_tag_to_photos(&pool, &[ids[0], ids[1], ids[0]], "旅行")
+                .await
+                .unwrap();
+            assert_eq!(trip.name, "旅行");
+            assert_eq!(trip.kind, "custom");
+            assert_eq!(trip.photo_count, 2);
+
+            let filtered = photos_by_tag(&pool, trip.id, 0, 10).await.unwrap();
+            assert_eq!(filtered.len(), 2);
+
+            // 自动分类（首次）
+            let r1 = auto_tag_library(&pool, false).await.unwrap();
+            assert_eq!(r1.scanned, 2);
+            assert_eq!(r1.tagged, 2);
+            assert!(r1.tags_created >= 6);
+
+            // 自动分类幂等（第二次不再新增）
+            let r2 = auto_tag_library(&pool, false).await.unwrap();
+            assert_eq!(r2.scanned, 2);
+            assert_eq!(r2.tagged, 0);
+            assert_eq!(r2.tags_created, 0);
+
+            // force=true 保留手打标签，重算自动标签
+            let r3 = auto_tag_library(&pool, true).await.unwrap();
+            assert_eq!(r3.scanned, 2);
+            assert_eq!(r3.tagged, 2);
+
+            let all_tags = list_tags_with_counts(&pool).await.unwrap();
+            assert!(all_tags.iter().any(|t| t.name == "旅行" && t.photo_count == 2));
+            assert!(all_tags.iter().any(|t| t.name == "截图" && t.kind == "system"));
+            assert!(all_tags.iter().any(|t| t.name == "相机:Sony"));
+            assert!(all_tags.iter().any(|t| t.name == "地点:有坐标"));
+            assert!(all_tags.iter().any(|t| t.name == "广角"));
+
+            // 重命名、移除单张、删除标签
+            rename_tag(&pool, trip.id, "2024旅行").await.unwrap();
+            remove_tag_from_photos(&pool, &[ids[0]], trip.id).await.unwrap();
+            let remain = photos_by_tag(&pool, trip.id, 0, 10).await.unwrap();
+            assert_eq!(remain.len(), 1);
+
+            let p_tags = tags_for_photo(&pool, ids[1]).await.unwrap();
+            assert!(p_tags.iter().any(|t| t.name == "2024旅行"));
+
+            delete_tag(&pool, trip.id).await.unwrap();
+            let after_del = list_tags_with_counts(&pool).await.unwrap();
+            assert!(!after_del.iter().any(|t| t.id == trip.id));
 
             pool.close().await;
         });

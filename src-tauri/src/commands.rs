@@ -13,9 +13,9 @@ use tauri_plugin_opener::OpenerExt;
 use crate::db;
 use crate::heic;
 use crate::models::{
-    BatchFavoriteResult, BatchTransferResult, BatchTrashResult, ClipboardCopyResult,
+    AutoTagReport, BatchFavoriteResult, BatchTransferResult, BatchTrashResult, ClipboardCopyResult,
     ConflictPolicy, LibraryFolder, LibraryStats, PhotoDetail, PhotoOpFailure, PhotoSummary,
-    ScanProgress, ScanResult, TransferPreflight, TransferredPhoto,
+    ScanProgress, ScanResult, TagWithCount, TransferPreflight, TransferredPhoto,
 };
 use crate::ops;
 use crate::scanner;
@@ -1027,4 +1027,93 @@ pub async fn trash_photos(
         failed: plan.failed,
         thumb_cleanup_warnings,
     })
+}
+
+/// 列出所有标签及关联照片数（按照片数倒序）
+#[tauri::command]
+pub async fn list_tags_with_counts(
+    state: State<'_, AppState>,
+) -> Result<Vec<TagWithCount>, String> {
+    db::list_tags_with_counts(&state.pool)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 按标签分页查询照片摘要
+#[tauri::command]
+pub async fn photos_by_tag(
+    tag_id: i64,
+    offset: i64,
+    limit: i64,
+    state: State<'_, AppState>,
+) -> Result<Vec<PhotoSummary>, String> {
+    db::photos_by_tag(&state.pool, tag_id, offset, limit)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 给一组照片添加标签（标签不存在时自动创建，重复关联自动忽略）
+#[tauri::command]
+pub async fn add_tag_to_photos(
+    photo_ids: Vec<i64>,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<TagWithCount, String> {
+    db::add_tag_to_photos(&state.pool, &photo_ids, &name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 从一组照片移除指定标签
+#[tauri::command]
+pub async fn remove_tag_from_photos(
+    photo_ids: Vec<i64>,
+    tag_id: i64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    db::remove_tag_from_photos(&state.pool, &photo_ids, tag_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 重命名标签
+#[tauri::command]
+pub async fn rename_tag(
+    tag_id: i64,
+    new_name: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    db::rename_tag(&state.pool, tag_id, &new_name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 删除标签（同时清理照片-标签关联）
+#[tauri::command]
+pub async fn delete_tag(tag_id: i64, state: State<'_, AppState>) -> Result<(), String> {
+    db::delete_tag(&state.pool, tag_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 查询单张照片的标签列表
+#[tauri::command]
+pub async fn tags_for_photo(
+    photo_id: i64,
+    state: State<'_, AppState>,
+) -> Result<Vec<TagWithCount>, String> {
+    db::tags_for_photo(&state.pool, photo_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 按本地规则为照片库自动分类打标签（纯本地、幂等）
+#[tauri::command]
+pub async fn auto_tag_library(
+    force: bool,
+    state: State<'_, AppState>,
+) -> Result<AutoTagReport, String> {
+    db::auto_tag_library(&state.pool, force)
+        .await
+        .map_err(|e| e.to_string())
 }

@@ -121,3 +121,20 @@ export interface BatchFavoriteResult {
   updated_ids: number[];
   favorite: boolean;
 }
+
+export type TagKind = "custom" | "auto" | "system";
+
+export interface TagWithCount {
+  id: number;
+  name: string;
+  kind: TagKind | string;
+  color: string | null;
+  photo_count: number;
+}
+
+export interface AutoTagReport {
+  scanned: number;
+  tagged: number;
+  tags_created: number;
+  elapsed_ms: number;
+}

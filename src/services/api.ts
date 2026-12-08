@@ -2,6 +2,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  AutoTagReport,
   BatchFavoriteResult,
   BatchTransferResult,
   BatchTrashResult,
@@ -13,6 +14,7 @@ import type {
   PhotoSummary,
   ScanProgress,
   ScanResult,
+  TagWithCount,
   ThumbComplete,
   TransferPreflight,
 } from "@/types";
@@ -112,6 +114,48 @@ export function movePhotosToDir(
 
 export function trashPhotos(ids: number[]): Promise<BatchTrashResult> {
   return invoke("trash_photos", { ids });
+}
+
+export function listTagsWithCounts(): Promise<TagWithCount[]> {
+  return invoke("list_tags_with_counts");
+}
+
+export function photosByTag(
+  tagId: number,
+  offset: number,
+  limit: number,
+): Promise<PhotoSummary[]> {
+  return invoke("photos_by_tag", { tagId, offset, limit });
+}
+
+export function addTagToPhotos(
+  photoIds: number[],
+  name: string,
+): Promise<TagWithCount> {
+  return invoke("add_tag_to_photos", { photoIds, name });
+}
+
+export function removeTagFromPhotos(
+  photoIds: number[],
+  tagId: number,
+): Promise<void> {
+  return invoke("remove_tag_from_photos", { photoIds, tagId });
+}
+
+export function renameTag(tagId: number, newName: string): Promise<void> {
+  return invoke("rename_tag", { tagId, newName });
+}
+
+export function deleteTag(tagId: number): Promise<void> {
+  return invoke("delete_tag", { tagId });
+}
+
+export function tagsForPhoto(photoId: number): Promise<TagWithCount[]> {
+  return invoke("tags_for_photo", { photoId });
+}
+
+export function autoTagLibrary(force = false): Promise<AutoTagReport> {
+  return invoke("auto_tag_library", { force });
 }
 
 export function getLibraryPath(): Promise<string | null> {

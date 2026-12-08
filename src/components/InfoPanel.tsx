@@ -1,6 +1,9 @@
-import { useEffect, useState } from "react";
-import type { PhotoDetail } from "@/types";
-import { getPhoto } from "@/services/api";
+import { useEffect, useState, type FormEvent } from "react";
+import clsx from "clsx";
+import type { PhotoDetail, TagWithCount } from "@/types";
+import { getPhoto, tagsForPhoto } from "@/services/api";
+import { useLibrary } from "@/stores/library";
+import { extractErrorMessage } from "@/utils/importFeedback";
 
 function fmtTime(unixSec: number | null): string {
   if (!unixSec) return "未知时间";
@@ -20,6 +23,16 @@ function Row({ label, value }: { label: string; value: string | null | undefined
   );
 }
 
+function tagChipClass(kind: string): string {
+  if (kind === "custom") {
+    return "border-gold/45 bg-gold/20 text-gold";
+  }
+  if (kind === "system") {
+    return "border-sky-300/30 bg-sky-400/10 text-sky-200";
+  }
+  return "border-white/15 bg-white/[0.08] text-moon/85";
+}
+
 export function InfoPanel({
   photoId,
   refreshKey,
@@ -27,7 +40,15 @@ export function InfoPanel({
   photoId: number | null;
   refreshKey?: string;
 }) {
+  const tagsRevision = useLibrary((s) => s.tagsRevision);
+  const addTagToPhotos = useLibrary((s) => s.addTagToPhotos);
+  const removeTagFromPhotos = useLibrary((s) => s.removeTagFromPhotos);
+  const setOpFeedback = useLibrary((s) => s.setOpFeedback);
+
   const [detail, setDetail] = useState<PhotoDetail | null>(null);
+  const [photoTags, setPhotoTags] = useState<TagWithCount[]>([]);
+  const [tagInput, setTagInput] = useState("");
+  const [tagBusy, setTagBusy] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -41,6 +62,48 @@ export function InfoPanel({
       alive = false;
     };
   }, [photoId, refreshKey]);
+
+  useEffect(() => {
+    let alive = true;
+    if (photoId == null) {
+      setPhotoTags([]);
+      return;
+    }
+    tagsForPhoto(photoId)
+      .then((list) => alive && setPhotoTags(list))
+      .catch(() => alive && setPhotoTags([]));
+    return () => {
+      alive = false;
+    };
+  }, [photoId, refreshKey, tagsRevision]);
+
+  const handleAddTag = async (e: FormEvent) => {
+    e.preventDefault();
+    if (photoId == null || tagBusy) return;
+    const trimmed = tagInput.trim();
+    if (!trimmed) return;
+    setTagBusy(true);
+    try {
+      await addTagToPhotos([photoId], trimmed);
+      setTagInput("");
+    } catch (err) {
+      setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
+    } finally {
+      setTagBusy(false);
+    }
+  };
+
+  const handleRemoveTag = async (tagId: number) => {
+    if (photoId == null || tagBusy) return;
+    setTagBusy(true);
+    try {
+      await removeTagFromPhotos([photoId], tagId);
+    } catch (err) {
+      setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
+    } finally {
+      setTagBusy(false);
+    }
+  };
 
   if (photoId == null) {
     return (
@@ -56,6 +119,60 @@ export function InfoPanel({
         {detail?.file_name ?? "…"}
       </h3>
       <p className="mb-4 text-xs text-gold/80">{fmtTime(detail?.taken_at ?? null)}</p>
+
+      {/* 标签区 */}
+      <section aria-label="照片标签" className="mb-4 border-b border-[var(--border)] pb-4">
+        <p className="mb-2 text-[10px] uppercase tracking-widest text-moon-muted/70">标签</p>
+        {photoTags.length > 0 ? (
+          <div className="mb-2.5 flex flex-wrap gap-1.5">
+            {photoTags.map((tag) => (
+              <span
+                key={tag.id}
+                className={clsx(
+                  "inline-flex max-w-full items-center gap-1 rounded border px-2 py-0.5 text-[11px]",
+                  tagChipClass(tag.kind),
+                )}
+              >
+                <span className="truncate" title={tag.name}>
+                  {tag.name}
+                </span>
+                <button
+                  type="button"
+                  disabled={tagBusy}
+                  onClick={() => void handleRemoveTag(tag.id)}
+                  aria-label={`移除标签 ${tag.name}`}
+                  title="移除该标签"
+                  className="shrink-0 opacity-65 transition-opacity hover:opacity-100 disabled:opacity-30"
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : (
+          <p className="mb-2.5 text-[11px] text-moon-muted/60">暂无标签</p>
+        )}
+
+        <form onSubmit={(e) => void handleAddTag(e)} className="flex gap-1.5">
+          <input
+            type="text"
+            value={tagInput}
+            onChange={(e) => setTagInput(e.target.value)}
+            disabled={tagBusy}
+            placeholder="新增标签…"
+            aria-label="为当前照片新增标签"
+            className="min-w-0 flex-1 rounded border border-[var(--border)] bg-white/[0.04] px-2 py-1 text-xs text-moon placeholder:text-moon-muted/50 focus:border-gold/60 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={tagBusy || !tagInput.trim()}
+            className="shrink-0 rounded border border-gold/40 bg-gold/15 px-2.5 py-1 text-xs text-gold transition-colors hover:bg-gold/25 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            添加
+          </button>
+        </form>
+      </section>
+
       {detail ? (
         <div className="space-y-2">
           <Row label="相机" value={[detail.camera_make, detail.camera_model].filter(Boolean).join(" ") || null} />

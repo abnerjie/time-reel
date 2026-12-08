@@ -145,3 +145,20 @@ pub struct BatchFavoriteResult {
     pub updated_ids: Vec<i64>,
     pub favorite: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TagWithCount {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub color: Option<String>,
+    pub photo_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoTagReport {
+    pub scanned: usize,
+    pub tagged: usize,
+    pub tags_created: usize,
+    pub elapsed_ms: u128,
+}

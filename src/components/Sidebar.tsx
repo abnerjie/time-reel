@@ -1,5 +1,6 @@
 import { NavLink } from "react-router-dom";
 import clsx from "clsx";
+import { TagList } from "@/components/TagList";
 
 const NAV = [
   { to: "/", label: "首页", icon: "◈", ready: true },
@@ -15,7 +16,7 @@ const NAV = [
 export function Sidebar() {
   return (
     <aside className="flex w-60 shrink-0 flex-col border-r border-[var(--border)] bg-ink-navy/60">
-      <div className="px-6 pb-8 pt-7">
+      <div className="px-6 pb-5 pt-6">
         <h1 className="font-serif text-2xl tracking-wide text-moon">
           时光映卷
         </h1>
@@ -23,7 +24,7 @@ export function Sidebar() {
           Time Reel
         </p>
       </div>
-      <nav className="flex-1 space-y-0.5 px-3">
+      <nav className="shrink-0 space-y-0.5 px-3 pb-3">
         {NAV.map((item) =>
           item.ready ? (
             <NavLink
@@ -54,7 +55,8 @@ export function Sidebar() {
           ),
         )}
       </nav>
-      <div className="px-6 py-4 text-[10px] text-moon-muted/50">
+      <TagList />
+      <div className="shrink-0 border-t border-[var(--border)] px-6 py-3 text-[10px] text-moon-muted/50">
         Let Your Memories Roll.
       </div>
     </aside>
