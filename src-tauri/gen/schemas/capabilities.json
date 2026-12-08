@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Time Reel 默认能力集","local":true,"windows":["main"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"Time Reel 默认能力集","local":true,"windows":["main"],"permissions":["core:default","dialog:default","opener:default"]}}

@@ -1043,14 +1043,15 @@ mod tests {
         img1.save(&p1).unwrap();
         img2.save(&p2).unwrap();
 
-        let mut progress_count = 0usize;
+        // 测试闭包需要递增计数：用 Cell 绕开 `Fn` 只读捕获的限制（不改生产签名）
+        let progress_count = std::cell::Cell::new(0usize);
         let out_a = scan_dir(&dir_a, &thumbs, &HashSet::new(), |_| {
-            progress_count += 1;
+            progress_count.set(progress_count.get() + 1);
         })
         .unwrap();
         assert_eq!(out_a.result.imported, 2);
         assert_eq!(out_a.result.skipped_duplicate, 0);
-        assert!(progress_count >= 2);
+        assert!(progress_count.get() >= 2);
         assert!(out_a.photos.iter().all(|p| p.taken_at.is_some()));
         assert!(out_a
             .photos
