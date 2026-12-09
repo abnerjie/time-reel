@@ -2,7 +2,9 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  AutoTagCompleteEvent,
   AutoTagReport,
+  AutoTagStartEvent,
   BatchFavoriteResult,
   BatchTransferResult,
   BatchTrashResult,
@@ -12,6 +14,7 @@ import type {
   LibraryStats,
   PhotoDetail,
   PhotoSummary,
+  PlacesOverview,
   ScanProgress,
   ScanResult,
   TagWithCount,
@@ -158,6 +161,10 @@ export function autoTagLibrary(force = false): Promise<AutoTagReport> {
   return invoke("auto_tag_library", { force });
 }
 
+export function listPlaces(): Promise<PlacesOverview> {
+  return invoke("list_places");
+}
+
 export function getLibraryPath(): Promise<string | null> {
   return invoke("get_library_path");
 }
@@ -176,6 +183,14 @@ export function onThumbsProgress(cb: (p: ScanProgress) => void): Promise<Unliste
 
 export function onThumbsComplete(cb: (r: ThumbComplete) => void): Promise<UnlistenFn> {
   return listen<ThumbComplete>("thumbs://complete", (e) => cb(e.payload));
+}
+
+export function onAutoTagStart(cb: (e: AutoTagStartEvent) => void): Promise<UnlistenFn> {
+  return listen<AutoTagStartEvent>("autotag://start", (e) => cb(e.payload));
+}
+
+export function onAutoTagComplete(cb: (e: AutoTagCompleteEvent) => void): Promise<UnlistenFn> {
+  return listen<AutoTagCompleteEvent>("autotag://complete", (e) => cb(e.payload));
 }
 
 /** 本地缩略图路径 → WebView 可加载的 asset:// URL */

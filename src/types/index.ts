@@ -138,3 +138,31 @@ export interface AutoTagReport {
   tags_created: number;
   elapsed_ms: number;
 }
+
+export interface PlaceSummary {
+  tag_id: number;
+  tag_name: string;
+  name: string;
+  is_fallback: boolean;
+  photo_count: number;
+  cover_thumb_path: string | null;
+  earliest_taken_at: number | null;
+  latest_taken_at: number | null;
+}
+
+export interface PlacesOverview {
+  places: PlaceSummary[];
+  fallback: PlaceSummary | null;
+  gps_photo_count: number;
+  resolved_photo_count: number;
+}
+
+export interface AutoTagStartEvent {
+  trigger: string;
+}
+
+export interface AutoTagCompleteEvent {
+  trigger: string;
+  report?: AutoTagReport | null;
+  error?: string | null;
+}

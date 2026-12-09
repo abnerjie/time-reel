@@ -162,3 +162,53 @@ pub struct AutoTagReport {
     pub tags_created: usize,
     pub elapsed_ms: u128,
 }
+
+/// 地点页展示用的单个地点聚合摘要
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlaceSummary {
+    /// 对应的 `tags.id`，可直接传给 `photos_by_tag` 查看该地点照片
+    pub tag_id: i64,
+    /// 完整标签名（例如 `地点:香港·香港島` 或 `地点:有坐标`）
+    pub tag_name: String,
+    /// 去掉 `地点:` 前缀后的展示地名（例如 `香港·香港島`；降级组为 `有坐标`）
+    pub name: String,
+    /// 是否为地理编码降级分组（`地点:有坐标`）
+    pub is_fallback: bool,
+    /// 该地点关联的照片数（与 photo_tags 严格一致）
+    pub photo_count: i64,
+    /// 封面缩略图绝对路径（优先选最新拍摄且有缩略图的照片）
+    pub cover_thumb_path: Option<String>,
+    /// 该地点最早照片拍摄时间（unix 秒）
+    pub earliest_taken_at: Option<i64>,
+    /// 该地点最新照片拍摄时间（unix 秒）
+    pub latest_taken_at: Option<i64>,
+}
+
+/// 「地点」页总览数据（已解析地点 + 降级组 + GPS 统计）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlacesOverview {
+    /// 已解析出真实地名的地点列表（按 photo_count 倒序、最新拍摄倒序、名称正序）
+    pub places: Vec<PlaceSummary>,
+    /// 降级分组 `地点:有坐标`（仅当存在照片时为 Some）
+    pub fallback: Option<PlaceSummary>,
+    /// 库中带有合法 GPS 坐标的照片总数
+    pub gps_photo_count: i64,
+    /// 已归入真实地名标签的去重照片数
+    pub resolved_photo_count: i64,
+}
+
+/// 自动分类开始事件载荷（`autotag://start`）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoTagStartEvent {
+    pub trigger: String,
+}
+
+/// 自动分类完成事件载荷（`autotag://complete`）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoTagCompleteEvent {
+    pub trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<AutoTagReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}

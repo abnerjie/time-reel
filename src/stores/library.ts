@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import type {
+  AutoTagCompleteEvent,
   AutoTagReport,
+  AutoTagStartEvent,
   BatchFavoriteResult,
   BatchTransferResult,
   BatchTrashResult,
@@ -14,7 +16,7 @@ import type {
   ThumbComplete,
 } from "@/types";
 import * as api from "@/services/api";
-import { extractErrorMessage } from "@/utils/importFeedback";
+import { extractErrorMessage, formatAutoTagFeedback } from "@/utils/importFeedback";
 import type { OpFeedback } from "@/utils/photoOpsFeedback";
 
 interface LibraryState {
@@ -30,6 +32,10 @@ interface LibraryState {
   progress: ScanProgress | null;
   /** 后台缩略图重建 / 历史 HEIC 自动恢复进度 */
   thumbMaintenance: ScanProgress | null;
+  /** 自动分类（含导入后后台自动分类与手动触发）运行中状态 */
+  autoTagging: boolean;
+  /** 自动分类触发来源（import / rescan / manual / heic_recovery） */
+  autoTagTrigger: string | null;
   lastScan: ScanResult | null;
   scanError: string | null;
   /** 照片右键/批量文件操作后的反馈（成功/警告/错误） */
@@ -76,6 +82,8 @@ interface LibraryState {
   _onComplete: (r: ScanResult) => void;
   _onThumbProgress: (p: ScanProgress) => void;
   _onThumbComplete: (r: ThumbComplete) => void;
+  _onAutoTagStart: (e: AutoTagStartEvent) => void;
+  _onAutoTagComplete: (e: AutoTagCompleteEvent) => void;
 }
 
 const THUMB_REFRESH_INTERVAL_MS = 1500;
@@ -94,6 +102,8 @@ export const useLibrary = create<LibraryState>((set, get) => ({
   scanning: false,
   progress: null,
   thumbMaintenance: null,
+  autoTagging: false,
+  autoTagTrigger: null,
   lastScan: null,
   scanError: null,
   opFeedback: null,
@@ -122,7 +132,7 @@ export const useLibrary = create<LibraryState>((set, get) => ({
       set({ scanError: "请选择或输入有效的文件夹路径", lastScan: null });
       return false;
     }
-    set({ scanning: true, progress: null, lastScan: null, scanError: null });
+    set({ scanning: true, progress: null, lastScan: null, scanError: null, opFeedback: null });
     try {
       await api.importFolder(trimmed);
       return true;
@@ -154,7 +164,7 @@ export const useLibrary = create<LibraryState>((set, get) => ({
 
   rescanAll: async () => {
     if (get().scanning) return false;
-    set({ scanning: true, progress: null, lastScan: null, scanError: null });
+    set({ scanning: true, progress: null, lastScan: null, scanError: null, opFeedback: null });
     try {
       await api.rescanAllFolders();
       return true;
@@ -234,10 +244,15 @@ export const useLibrary = create<LibraryState>((set, get) => ({
   },
 
   autoTagLibrary: async (force = false) => {
-    const report = await api.autoTagLibrary(force);
-    await get().loadTags();
-    set((s) => ({ tagsRevision: s.tagsRevision + 1 }));
-    return report;
+    set({ autoTagging: true, autoTagTrigger: "manual" });
+    try {
+      const report = await api.autoTagLibrary(force);
+      await get().loadTags();
+      set((s) => ({ tagsRevision: s.tagsRevision + 1 }));
+      return report;
+    } finally {
+      set({ autoTagging: false, autoTagTrigger: null });
+    }
   },
 
   toggleFavorite: async (id) => {
@@ -330,21 +345,55 @@ export const useLibrary = create<LibraryState>((set, get) => ({
     set({ thumbMaintenance: null });
     void get().refresh();
   },
+  _onAutoTagStart: (event) => {
+    set({ autoTagging: true, autoTagTrigger: event.trigger });
+  },
+  _onAutoTagComplete: (event) => {
+    set((s) => ({
+      autoTagging: false,
+      autoTagTrigger: null,
+      tagsRevision: s.tagsRevision + 1,
+    }));
+    void get()
+      .loadTags()
+      .catch(() => {
+        // 忽略瞬态拉取异常，下次 refresh 会同步
+      });
+    if (event.trigger !== "manual") {
+      if (event.report) {
+        const importedCount =
+          event.trigger === "import" || event.trigger === "rescan"
+            ? get().lastScan?.imported
+            : undefined;
+        set({
+          opFeedback: formatAutoTagFeedback(event.report, importedCount),
+        });
+      } else if (event.error) {
+        // 后台自动分类失败不影响导入结果，仅记录警告日志不覆盖导入反馈
+        console.warn("[auto-tag] background auto-tag failed:", event.error);
+      }
+    }
+  },
 }));
 
-/** 在 App 挂载时调用一次：初始化 + 订阅扫描与后台缩略图恢复事件 */
+/** 在 App 挂载时调用一次：初始化 + 订阅扫描、缩略图恢复与自动分类事件 */
 export async function bootstrapLibrary(): Promise<() => void> {
-  const [unProg, unDone, unThumbProg, unThumbDone] = await Promise.all([
-    api.onScanProgress((p) => useLibrary.getState()._onProgress(p)),
-    api.onScanComplete((r) => useLibrary.getState()._onComplete(r)),
-    api.onThumbsProgress((p) => useLibrary.getState()._onThumbProgress(p)),
-    api.onThumbsComplete((r) => useLibrary.getState()._onThumbComplete(r)),
-  ]);
+  const [unProg, unDone, unThumbProg, unThumbDone, unAutoTagStart, unAutoTagDone] =
+    await Promise.all([
+      api.onScanProgress((p) => useLibrary.getState()._onProgress(p)),
+      api.onScanComplete((r) => useLibrary.getState()._onComplete(r)),
+      api.onThumbsProgress((p) => useLibrary.getState()._onThumbProgress(p)),
+      api.onThumbsComplete((r) => useLibrary.getState()._onThumbComplete(r)),
+      api.onAutoTagStart((e) => useLibrary.getState()._onAutoTagStart(e)),
+      api.onAutoTagComplete((e) => useLibrary.getState()._onAutoTagComplete(e)),
+    ]);
   await useLibrary.getState().init();
   return () => {
     unProg();
     unDone();
     unThumbProg();
     unThumbDone();
+    unAutoTagStart();
+    unAutoTagDone();
   };
 }

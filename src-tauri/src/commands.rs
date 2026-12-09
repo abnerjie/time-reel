@@ -13,9 +13,10 @@ use tauri_plugin_opener::OpenerExt;
 use crate::db;
 use crate::heic;
 use crate::models::{
-    AutoTagReport, BatchFavoriteResult, BatchTransferResult, BatchTrashResult, ClipboardCopyResult,
-    ConflictPolicy, LibraryFolder, LibraryStats, PhotoDetail, PhotoOpFailure, PhotoSummary,
-    ScanProgress, ScanResult, TagWithCount, TransferPreflight, TransferredPhoto,
+    AutoTagCompleteEvent, AutoTagReport, AutoTagStartEvent, BatchFavoriteResult,
+    BatchTransferResult, BatchTrashResult, ClipboardCopyResult, ConflictPolicy, LibraryFolder,
+    LibraryStats, PhotoDetail, PhotoOpFailure, PhotoSummary, PlacesOverview, ScanProgress,
+    ScanResult, TagWithCount, TransferPreflight, TransferredPhoto,
 };
 use crate::ops;
 use crate::scanner;
@@ -34,6 +35,99 @@ impl Drop for ScanGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
+}
+
+/// 后台自动分类协调器：独立于 `ScanLock`，互斥防重入并合并并发导入触发的补跑请求
+pub struct AutoTagCoordinator {
+    running: AtomicBool,
+    rerun_requested: AtomicBool,
+}
+
+impl AutoTagCoordinator {
+    pub fn new() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            rerun_requested: AtomicBool::new(false),
+        }
+    }
+}
+
+struct AutoTagGuard(Arc<AutoTagCoordinator>);
+impl Drop for AutoTagGuard {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 在后台异步执行增量自动分类（不持有 `ScanLock`、不阻塞 UI；失败只记日志，绝不影响导入）
+pub(crate) fn spawn_background_auto_tag(
+    app: AppHandle,
+    pool: SqlitePool,
+    coord: Arc<AutoTagCoordinator>,
+    trigger: &'static str,
+) {
+    if coord
+        .running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        // 已有自动分类在进行中，标记一次合并补跑，确保新导入照片不会被遗漏
+        coord.rerun_requested.store(true, Ordering::SeqCst);
+        tracing::info!("后台自动分类进行中，已登记合并补跑 trigger={trigger}");
+        return;
+    }
+
+    tauri::async_runtime::spawn(async move {
+        let guard = AutoTagGuard(coord.clone());
+        let _ = app.emit(
+            "autotag://start",
+            AutoTagStartEvent {
+                trigger: trigger.to_string(),
+            },
+        );
+
+        let mut merged_report: Option<AutoTagReport> = None;
+        let mut last_error: Option<String> = None;
+
+        loop {
+            coord.rerun_requested.store(false, Ordering::SeqCst);
+            match db::auto_tag_library(&pool, false).await {
+                Ok(rep) => {
+                    merged_report = Some(match merged_report {
+                        Some(mut prev) => {
+                            prev.scanned = rep.scanned;
+                            prev.tagged += rep.tagged;
+                            prev.tags_created += rep.tags_created;
+                            prev.elapsed_ms += rep.elapsed_ms;
+                            prev
+                        }
+                        None => rep,
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!("后台自动分类失败（不影响导入） trigger={trigger}: {e:#}");
+                    last_error = Some(e.to_string());
+                    break;
+                }
+            }
+
+            if !coord.rerun_requested.swap(false, Ordering::SeqCst) {
+                break;
+            }
+            tracing::info!("检测到新导入合并请求，继续补跑一轮增量自动分类");
+        }
+
+        // 先释放运行锁，再向前端广播完成事件
+        drop(guard);
+        let _ = app.emit(
+            "autotag://complete",
+            AutoTagCompleteEvent {
+                trigger: trigger.to_string(),
+                report: merged_report,
+                error: last_error,
+            },
+        );
+    });
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -62,8 +156,9 @@ pub async fn scan_library(
     app: AppHandle,
     state: State<'_, AppState>,
     lock: State<'_, ScanLock>,
+    auto_tag_coord: State<'_, Arc<AutoTagCoordinator>>,
 ) -> Result<(), String> {
-    start_single_folder_scan(path, app, state, lock).await
+    start_single_folder_scan(path, app, state, lock, auto_tag_coord).await
 }
 
 /// 增量导入单个文件夹（追加到已有库，不覆盖历史照片）
@@ -73,8 +168,9 @@ pub async fn import_folder(
     app: AppHandle,
     state: State<'_, AppState>,
     lock: State<'_, ScanLock>,
+    auto_tag_coord: State<'_, Arc<AutoTagCoordinator>>,
 ) -> Result<(), String> {
-    start_single_folder_scan(path, app, state, lock).await
+    start_single_folder_scan(path, app, state, lock, auto_tag_coord).await
 }
 
 async fn start_single_folder_scan(
@@ -82,6 +178,7 @@ async fn start_single_folder_scan(
     app: AppHandle,
     state: State<'_, AppState>,
     lock: State<'_, ScanLock>,
+    auto_tag_coord: State<'_, Arc<AutoTagCoordinator>>,
 ) -> Result<(), String> {
     let normalized = scanner::normalize_folder_path(&path);
     if normalized.is_empty() {
@@ -103,9 +200,10 @@ async fn start_single_folder_scan(
         }
     };
     let lock2 = lock.0.clone();
+    let coord = auto_tag_coord.inner().clone();
 
     tauri::async_runtime::spawn(async move {
-        let _guard = ScanGuard(lock2);
+        let guard = ScanGuard(lock2);
 
         let (existing_hashes, existing_paths) =
             match db::list_existing_hashes_and_paths(&pool).await {
@@ -153,9 +251,11 @@ async fn start_single_folder_scan(
             }
         };
 
+        let mut inserted_count = 0usize;
         if !outcome.photos.is_empty() {
             match db::insert_photos(&pool, &outcome.photos).await {
                 Ok(inserted) => {
+                    inserted_count = inserted;
                     let attempted = outcome.photos.len();
                     if inserted < attempted {
                         let ignored = attempted - inserted;
@@ -223,7 +323,16 @@ async fn start_single_folder_scan(
         for f in &outcome.failed_files {
             tracing::warn!("解码失败，已跳过: {f}");
         }
+        let has_error = outcome.result.error.is_some();
+        // 先释放 ScanLock 并通知前端导入完成，使界面立即可用；再在后台异步执行自动分类
+        drop(guard);
         let _ = app.emit("scan://complete", outcome.result);
+
+        if !has_error
+            && (inserted_count > 0 || db::needs_initial_auto_tag(&pool).await.unwrap_or(false))
+        {
+            spawn_background_auto_tag(app, pool, coord, "import");
+        }
     });
 
     Ok(())
@@ -235,6 +344,7 @@ pub async fn rescan_all_folders(
     app: AppHandle,
     state: State<'_, AppState>,
     lock: State<'_, ScanLock>,
+    auto_tag_coord: State<'_, Arc<AutoTagCoordinator>>,
 ) -> Result<(), String> {
     let mut folders: Vec<String> = db::list_library_folders(&state.pool)
         .await
@@ -272,9 +382,10 @@ pub async fn rescan_all_folders(
         }
     };
     let lock2 = lock.0.clone();
+    let coord = auto_tag_coord.inner().clone();
 
     tauri::async_runtime::spawn(async move {
-        let _guard = ScanGuard(lock2);
+        let guard = ScanGuard(lock2);
         let started = std::time::Instant::now();
 
         let (mut existing_hashes, mut existing_paths) =
@@ -304,6 +415,7 @@ pub async fn rescan_all_folders(
         let mut inaccessible: Vec<String> = Vec::new();
         let mut total_unreadable_entries = 0usize;
         let mut any_heic_codec_unavailable = false;
+        let mut total_inserted = 0usize;
         let folder_total = folders.len();
 
         for (idx, folder) in folders.into_iter().enumerate() {
@@ -355,6 +467,7 @@ pub async fn rescan_all_folders(
             if !outcome.photos.is_empty() {
                 match db::insert_photos(&pool, &outcome.photos).await {
                     Ok(inserted) => {
+                        total_inserted += inserted;
                         let attempted = outcome.photos.len();
                         if inserted < attempted {
                             let ignored = attempted - inserted;
@@ -431,7 +544,15 @@ pub async fn rescan_all_folders(
             agg.notice = Some("已扫描全部目录，未发现可导入的照片".into());
         }
 
+        let has_error = agg.error.is_some();
+        drop(guard);
         let _ = app.emit("scan://complete", agg);
+
+        if !has_error
+            && (total_inserted > 0 || db::needs_initial_auto_tag(&pool).await.unwrap_or(false))
+        {
+            spawn_background_auto_tag(app, pool, coord, "rescan");
+        }
     });
 
     Ok(())
@@ -1111,9 +1232,60 @@ pub async fn tags_for_photo(
 #[tauri::command]
 pub async fn auto_tag_library(
     force: bool,
+    app: AppHandle,
     state: State<'_, AppState>,
+    auto_tag_coord: State<'_, Arc<AutoTagCoordinator>>,
 ) -> Result<AutoTagReport, String> {
-    db::auto_tag_library(&state.pool, force)
+    let coord = auto_tag_coord.inner().clone();
+    if coord
+        .running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("自动分类正在后台进行中，请稍候".into());
+    }
+    let guard = AutoTagGuard(coord);
+    let _ = app.emit(
+        "autotag://start",
+        AutoTagStartEvent {
+            trigger: "manual".into(),
+        },
+    );
+
+    let res = db::auto_tag_library(&state.pool, force)
+        .await
+        .map_err(|e| e.to_string());
+
+    drop(guard);
+    match &res {
+        Ok(report) => {
+            let _ = app.emit(
+                "autotag://complete",
+                AutoTagCompleteEvent {
+                    trigger: "manual".into(),
+                    report: Some(report.clone()),
+                    error: None,
+                },
+            );
+        }
+        Err(err) => {
+            let _ = app.emit(
+                "autotag://complete",
+                AutoTagCompleteEvent {
+                    trigger: "manual".into(),
+                    report: None,
+                    error: Some(err.clone()),
+                },
+            );
+        }
+    }
+    res
+}
+
+/// 列出「地点」页聚合总览（已解析地点 + 降级组 + GPS 照片数）
+#[tauri::command]
+pub async fn list_places(state: State<'_, AppState>) -> Result<PlacesOverview, String> {
+    db::list_places(&state.pool)
         .await
         .map_err(|e| e.to_string())
 }

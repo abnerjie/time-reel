@@ -1,4 +1,4 @@
-import type { ScanProgress, ScanResult } from "@/types";
+import type { AutoTagReport, ScanProgress, ScanResult } from "@/types";
 
 export interface ScanFeedback {
   kind: "success" | "notice" | "error";
@@ -90,5 +90,39 @@ export function formatScanFeedback(
   return {
     kind: "notice",
     text: "该文件夹为空或未找到支持的图片文件",
+  };
+}
+
+/** 将自动分类结果格式化为顶栏反馈文案（导入后后台触发时可合并展示新导入张数） */
+export function formatAutoTagFeedback(
+  report: AutoTagReport,
+  importedCount?: number,
+): ScanFeedback {
+  const createdSuffix =
+    report.tags_created > 0 ? `（新增 ${report.tags_created} 个标签）` : "";
+
+  if (importedCount && importedCount > 0) {
+    if (report.tagged > 0) {
+      return {
+        kind: "success",
+        text: `已导入 ${importedCount} 张新照片 · 自动分类已为 ${report.tagged} 张打标签${createdSuffix}`,
+      };
+    }
+    return {
+      kind: "success",
+      text: `已导入 ${importedCount} 张新照片 · 自动分类完成`,
+    };
+  }
+
+  if (report.tagged > 0) {
+    return {
+      kind: "success",
+      text: `自动分类完成：已为 ${report.tagged} 张照片打标签${createdSuffix}`,
+    };
+  }
+
+  return {
+    kind: "notice",
+    text: `自动分类完成：已检查 ${report.scanned} 张照片，无新增标签`,
   };
 }

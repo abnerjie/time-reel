@@ -13,6 +13,7 @@ export function TopBar({ onImport, onRescan }: TopBarProps) {
   const scanning = useLibrary((s) => s.scanning);
   const progress = useLibrary((s) => s.progress);
   const thumbMaintenance = useLibrary((s) => s.thumbMaintenance);
+  const autoTagging = useLibrary((s) => s.autoTagging);
   const libraryPath = useLibrary((s) => s.libraryPath);
   const folders = useLibrary((s) => s.folders);
   const lastScan = useLibrary((s) => s.lastScan);
@@ -23,9 +24,12 @@ export function TopBar({ onImport, onRescan }: TopBarProps) {
   const activeProgress = scanning ? progress : thumbMaintenance;
   const percent = formatProgressPercent(activeProgress);
   const scanFeedback = formatScanFeedback(lastScan, scanError);
-  const feedback = scanning || thumbMaintenance ? null : (opFeedback ?? scanFeedback);
+  const feedback =
+    scanning || thumbMaintenance || autoTagging ? null : (opFeedback ?? scanFeedback);
   const feedbackDetails =
-    !scanning && !thumbMaintenance && opFeedback ? opFeedback.details : undefined;
+    !scanning && !thumbMaintenance && !autoTagging && opFeedback
+      ? opFeedback.details
+      : undefined;
   const feedbackTitle =
     feedback && feedbackDetails && feedbackDetails.length > 0
       ? `${feedback.text}\n${feedbackDetails.join("\n")}`
@@ -74,6 +78,21 @@ export function TopBar({ onImport, onRescan }: TopBarProps) {
               {activeProgress.current}
             </span>
           )}
+        </div>
+      ) : autoTagging ? (
+        <div
+          className="flex items-center gap-3 text-xs text-moon-muted"
+          aria-live="polite"
+          title="正在后台自动生成分类与地点标签，界面可正常浏览"
+        >
+          <div className="h-1.5 w-28 overflow-hidden rounded-full bg-white/10">
+            <div className="h-full w-1/2 animate-pulse rounded-full bg-gold/80" />
+          </div>
+          <span className="shrink-0 text-gold">
+            {lastScan && lastScan.imported > 0
+              ? `已导入 ${lastScan.imported} 张 · 自动分类中…`
+              : "自动分类中…"}
+          </span>
         </div>
       ) : feedback ? (
         <div

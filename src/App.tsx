@@ -9,6 +9,7 @@ import { PlayerPage } from "@/pages/PlayerPage";
 import { Onboarding } from "@/pages/Onboarding";
 import { FavoritesPage } from "@/pages/FavoritesPage";
 import { TimelinePage } from "@/pages/TimelinePage";
+import { PlacesPage } from "@/pages/PlacesPage";
 import { SettingsPage } from "@/pages/SettingsPage";
 
 /** 带侧栏/顶栏的应用壳（布局路由，内容经 Outlet 渲染） */
@@ -73,6 +74,7 @@ export default function App() {
         <Route element={<ShellLayout />}>
           <Route path="/" element={<HomePage />} />
           <Route path="/timeline" element={<TimelinePage />} />
+          <Route path="/places" element={<PlacesPage />} />
           <Route path="/favorites" element={<FavoritesPage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Route>

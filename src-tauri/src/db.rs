@@ -10,7 +10,8 @@ use sqlx::{Row, SqlitePool};
 use crate::auto_tag::{self, AutoTagPhotoRow};
 use crate::geocode::{self, ReverseGeocoder};
 use crate::models::{
-    AutoTagReport, LibraryFolder, LibraryStats, PhotoDetail, PhotoSummary, TagWithCount,
+    AutoTagReport, LibraryFolder, LibraryStats, PhotoDetail, PhotoSummary, PlaceSummary,
+    PlacesOverview, TagWithCount,
 };
 
 pub async fn init(db_path: &Path) -> anyhow::Result<SqlitePool> {
@@ -1152,6 +1153,119 @@ pub async fn auto_tag_library_with_geocoder(
     })
 }
 
+/// 判断库内是否存在照片但从未产生过任何自动/系统标签（用于老库在导入/重扫时补打一次，避免启动或重复扫描全量重跑）
+pub async fn needs_initial_auto_tag(pool: &SqlitePool) -> anyhow::Result<bool> {
+    let has_photos: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM photos)")
+        .fetch_one(pool)
+        .await?;
+    if !has_photos {
+        return Ok(false);
+    }
+    let has_auto_tags: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM photo_tags WHERE source IN ('auto', 'system'))",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(!has_auto_tags)
+}
+
+/// 聚合「地点」页总览：真实地名优先，降级标签「地点:有坐标」单独分组，封面取最新拍摄且有缩略图的照片
+pub async fn list_places(pool: &SqlitePool) -> anyhow::Result<PlacesOverview> {
+    let loc_prefix_like = format!("{}%", auto_tag::LOCATION_TAG_PREFIX);
+
+    let rows = sqlx::query(
+        r#"SELECT t.id AS tag_id,
+                  t.name AS tag_name,
+                  COUNT(pt.photo_id) AS photo_count,
+                  MIN(p.taken_at) AS earliest_taken_at,
+                  MAX(p.taken_at) AS latest_taken_at,
+                  (
+                    SELECT p2.thumb_path
+                    FROM photo_tags pt2
+                    INNER JOIN photos p2 ON p2.id = pt2.photo_id
+                    WHERE pt2.tag_id = t.id
+                      AND p2.thumb_path IS NOT NULL
+                      AND p2.thumb_path != ''
+                    ORDER BY p2.taken_at DESC NULLS LAST, p2.id DESC
+                    LIMIT 1
+                  ) AS cover_thumb_path
+           FROM tags t
+           INNER JOIN photo_tags pt ON pt.tag_id = t.id
+           INNER JOIN photos p ON p.id = pt.photo_id
+           WHERE t.name LIKE ?
+           GROUP BY t.id
+           HAVING COUNT(pt.photo_id) > 0
+           ORDER BY photo_count DESC, latest_taken_at DESC NULLS LAST, t.name ASC"#,
+    )
+    .bind(&loc_prefix_like)
+    .fetch_all(pool)
+    .await?;
+
+    let mut places = Vec::with_capacity(rows.len());
+    let mut fallback: Option<PlaceSummary> = None;
+
+    for r in rows {
+        let tag_id: i64 = r.get("tag_id");
+        let tag_name: String = r.get("tag_name");
+        let stripped = tag_name
+            .strip_prefix(auto_tag::LOCATION_TAG_PREFIX)
+            .unwrap_or(&tag_name)
+            .trim()
+            .to_string();
+        if stripped.is_empty() {
+            continue;
+        }
+        let is_fallback = tag_name == auto_tag::FALLBACK_LOCATION_TAG;
+        let summary = PlaceSummary {
+            tag_id,
+            tag_name,
+            name: stripped,
+            is_fallback,
+            photo_count: r.get("photo_count"),
+            cover_thumb_path: r.get("cover_thumb_path"),
+            earliest_taken_at: r.get("earliest_taken_at"),
+            latest_taken_at: r.get("latest_taken_at"),
+        };
+        if is_fallback {
+            fallback = Some(summary);
+        } else {
+            places.push(summary);
+        }
+    }
+
+    let gps_photo_count: i64 = sqlx::query_scalar(
+        r#"SELECT COUNT(*)
+           FROM photos
+           WHERE gps_latitude IS NOT NULL
+             AND gps_longitude IS NOT NULL
+             AND gps_latitude >= -90.0 AND gps_latitude <= 90.0
+             AND gps_longitude >= -180.0 AND gps_longitude <= 180.0"#,
+    )
+    .fetch_one(pool)
+    .await?;
+
+    let resolved_photo_count: i64 = sqlx::query_scalar(
+        r#"SELECT COUNT(DISTINCT pt.photo_id)
+           FROM photo_tags pt
+           INNER JOIN tags t ON t.id = pt.tag_id
+           WHERE t.name LIKE ?
+             AND t.name != ?
+             AND LENGTH(TRIM(SUBSTR(t.name, ?))) > 0"#,
+    )
+    .bind(&loc_prefix_like)
+    .bind(auto_tag::FALLBACK_LOCATION_TAG)
+    .bind((auto_tag::LOCATION_TAG_PREFIX.chars().count() + 1) as i64)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(PlacesOverview {
+        places,
+        fallback,
+        gps_photo_count,
+        resolved_photo_count,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2038,6 +2152,129 @@ mod tests {
                 .iter()
                 .any(|t| t.name == "地点:香港·新界" && t.photo_count == 1));
             assert!(!tags_final.iter().any(|t| t.name == "地点:新界·香港"));
+
+            pool.close().await;
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_places_aggregates_counts_covers_and_separates_fallback() {
+        let base = std::env::temp_dir().join(format!(
+            "time-reel-db-places-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("places.db");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let pool = init(&db_path).await.unwrap();
+
+            // 1. 空库：地点为空、无需首次自动分类
+            let empty = list_places(&pool).await.unwrap();
+            assert!(empty.places.is_empty());
+            assert!(empty.fallback.is_none());
+            assert_eq!(empty.gps_photo_count, 0);
+            assert_eq!(empty.resolved_photo_count, 0);
+            assert!(!needs_initial_auto_tag(&pool).await.unwrap());
+
+            // 2. 插入 5 张照片：3 张深圳（其中最新一张无缩略图，验证封面回退到有缩略图的最新张）、1 张无 GPS、1 张离线降级坐标
+            let mut sz_old = make_new_photo("/lib/sz1.jpg", "sz1.jpg", "h_sz1", Some(1700000100));
+            sz_old.gps_latitude = Some(22.531);
+            sz_old.gps_longitude = Some(113.931);
+            sz_old.thumb_path = Some("/thumbs/sz1.jpg".into());
+
+            let mut sz_mid = make_new_photo("/lib/sz2.jpg", "sz2.jpg", "h_sz2", Some(1700000200));
+            sz_mid.gps_latitude = Some(22.532);
+            sz_mid.gps_longitude = Some(113.932);
+            sz_mid.thumb_path = Some("/thumbs/sz2.jpg".into());
+
+            let mut sz_latest_no_thumb =
+                make_new_photo("/lib/sz3.jpg", "sz3.jpg", "h_sz3", Some(1700000300));
+            sz_latest_no_thumb.gps_latitude = Some(22.533);
+            sz_latest_no_thumb.gps_longitude = Some(113.933);
+            sz_latest_no_thumb.thumb_path = None;
+
+            let mut no_gps = make_new_photo("/lib/nogps.jpg", "nogps.jpg", "h_ng", Some(1700000400));
+            no_gps.thumb_path = Some("/thumbs/ng.jpg".into());
+
+            insert_photos(&pool, &[sz_old, sz_mid, sz_latest_no_thumb, no_gps])
+                .await
+                .unwrap();
+
+            // 分类前：有 3 张 GPS 照片，尚未分类
+            let before_tag = list_places(&pool).await.unwrap();
+            assert!(before_tag.places.is_empty());
+            assert!(before_tag.fallback.is_none());
+            assert_eq!(before_tag.gps_photo_count, 3);
+            assert_eq!(before_tag.resolved_photo_count, 0);
+            assert!(needs_initial_auto_tag(&pool).await.unwrap());
+
+            // 跑一次自动分类解析深圳
+            let mock_sz = CountingMockGeocoder::with_place(geocode::GeocodedPlace {
+                country: Some("中国".into()),
+                country_code: Some("cn".into()),
+                state: Some("广东省".into()),
+                city: Some("深圳市".into()),
+                district: Some("南山区".into()),
+                display_name: Some("南山区, 深圳市, 广东省, 中国".into()),
+                raw_json: None,
+            });
+            auto_tag_library_with_geocoder(&pool, false, Some(&mock_sz))
+                .await
+                .unwrap();
+            assert!(!needs_initial_auto_tag(&pool).await.unwrap());
+
+            // 再追加 1 张新坐标照片并在断网情况下自动分类 → 产生降级「地点:有坐标」，已有深圳命中缓存不受影响
+            let mut offline_gps =
+                make_new_photo("/lib/off.jpg", "off.jpg", "h_off", Some(1700000500));
+            offline_gps.gps_latitude = Some(39.9042);
+            offline_gps.gps_longitude = Some(116.4074);
+            offline_gps.thumb_path = Some("/thumbs/off.jpg".into());
+            insert_photos(&pool, &[offline_gps]).await.unwrap();
+
+            let offline_mock = CountingMockGeocoder::failing_network();
+            auto_tag_library_with_geocoder(&pool, false, Some(&offline_mock))
+                .await
+                .unwrap();
+
+            let overview = list_places(&pool).await.unwrap();
+            assert_eq!(overview.gps_photo_count, 4);
+            assert_eq!(overview.resolved_photo_count, 3);
+            assert_eq!(overview.places.len(), 1);
+
+            let sz = &overview.places[0];
+            assert_eq!(sz.name, "深圳市·南山区");
+            assert_eq!(sz.tag_name, "地点:深圳市·南山区");
+            assert!(!sz.is_fallback);
+            assert_eq!(sz.photo_count, 3);
+            assert_eq!(sz.cover_thumb_path.as_deref(), Some("/thumbs/sz2.jpg"));
+            assert_eq!(sz.earliest_taken_at, Some(1700000100));
+            assert_eq!(sz.latest_taken_at, Some(1700000300));
+
+            // 核对 photos_by_tag 返回张数与 PlaceSummary.photo_count 完全一致
+            let sz_photos = photos_by_tag(&pool, sz.tag_id, 0, 100).await.unwrap();
+            assert_eq!(sz_photos.len() as i64, sz.photo_count);
+
+            // 降级分组单独存在，不混入 places 主列表
+            let fb = overview.fallback.as_ref().expect("应存在降级分组");
+            assert!(fb.is_fallback);
+            assert_eq!(fb.tag_name, "地点:有坐标");
+            assert_eq!(fb.photo_count, 1);
+            assert_eq!(fb.cover_thumb_path.as_deref(), Some("/thumbs/off.jpg"));
+            let fb_photos = photos_by_tag(&pool, fb.tag_id, 0, 100).await.unwrap();
+            assert_eq!(fb_photos.len(), 1);
+
+            // 删除离线照片后，降级分组应自动消失（不展示 0 张空地点）
+            delete_photos_by_ids(&pool, &[fb_photos[0].id]).await.unwrap();
+            let after_del = list_places(&pool).await.unwrap();
+            assert!(after_del.fallback.is_none());
+            assert_eq!(after_del.gps_photo_count, 3);
+            assert_eq!(after_del.resolved_photo_count, 3);
+            assert_eq!(after_del.places.len(), 1);
 
             pool.close().await;
         });

@@ -35,8 +35,10 @@ fn main() {
             let db_path = app_data.join("time-reel.db");
             let pool = tauri::async_runtime::block_on(db::init(&db_path))?;
             let scan_lock = Arc::new(AtomicBool::new(false));
+            let auto_tag_coord = Arc::new(commands::AutoTagCoordinator::new());
             app.manage(AppState { pool: pool.clone() });
             app.manage(commands::ScanLock(scan_lock.clone()));
+            app.manage(auto_tag_coord.clone());
             tracing::info!("database ready at {}", db_path.display());
 
             let handle = app.handle().clone();
@@ -100,8 +102,19 @@ fn main() {
                     tracing::info!(
                         "检测到 {pending_heic_count} 条历史 HEIC 记录待恢复，开始后台自动生成缩略图与补全 EXIF"
                     );
-                    if let Err(e) = commands::run_heic_recovery(handle, pool).await {
-                        tracing::warn!("后台自动恢复 HEIC 失败: {e}");
+                    match commands::run_heic_recovery(handle.clone(), pool.clone()).await {
+                        Ok((recovered, _)) if recovered > 0 => {
+                            commands::spawn_background_auto_tag(
+                                handle,
+                                pool,
+                                auto_tag_coord,
+                                "heic_recovery",
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!("后台自动恢复 HEIC 失败: {e}");
+                        }
                     }
                 }
             });
@@ -136,6 +149,7 @@ fn main() {
             commands::delete_tag,
             commands::tags_for_photo,
             commands::auto_tag_library,
+            commands::list_places,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Time Reel");

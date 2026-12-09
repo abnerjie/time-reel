@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import clsx from "clsx";
 import { useLibrary } from "@/stores/library";
-import { extractErrorMessage } from "@/utils/importFeedback";
+import { extractErrorMessage, formatAutoTagFeedback } from "@/utils/importFeedback";
 import type { TagWithCount } from "@/types";
 
 function tagDotClass(kind: string): string {
@@ -23,6 +23,7 @@ export function TagList() {
   const renameTag = useLibrary((s) => s.renameTag);
   const deleteTag = useLibrary((s) => s.deleteTag);
   const autoTagLibrary = useLibrary((s) => s.autoTagLibrary);
+  const autoTagging = useLibrary((s) => s.autoTagging);
   const setOpFeedback = useLibrary((s) => s.setOpFeedback);
 
   const navigate = useNavigate();
@@ -30,7 +31,6 @@ export function TagList() {
 
   const [tagInput, setTagInput] = useState("");
   const [tagging, setTagging] = useState(false);
-  const [autoTagging, setAutoTagging] = useState(false);
   const [hint, setHint] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const [editingTagId, setEditingTagId] = useState<number | null>(null);
   const [editingName, setEditingName] = useState("");
@@ -102,19 +102,16 @@ export function TagList() {
 
   const handleAutoTag = async () => {
     if (autoTagging) return;
-    setAutoTagging(true);
     setHint(null);
     try {
       const report = await autoTagLibrary(false);
-      const summary = `新增 ${report.tags_created} 个标签，${report.tagged} 张照片`;
-      setOpFeedback({ kind: "success", text: summary });
-      setHint({ kind: "info", text: summary });
+      const feedback = formatAutoTagFeedback(report);
+      setOpFeedback(feedback);
+      setHint({ kind: "info", text: feedback.text });
     } catch (err) {
       const msg = extractErrorMessage(err);
       setHint({ kind: "error", text: msg });
       setOpFeedback({ kind: "error", text: msg });
-    } finally {
-      setAutoTagging(false);
     }
   };
 

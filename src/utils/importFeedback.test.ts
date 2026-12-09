@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   extractErrorMessage,
+  formatAutoTagFeedback,
   formatProgressPercent,
   formatScanFeedback,
 } from "./importFeedback";
@@ -92,6 +93,56 @@ describe("formatScanFeedback", () => {
     expect(formatScanFeedback(makeResult({ failed: 4 }), null)).toEqual({
       kind: "error",
       text: "导入失败：4 个图片文件无法解码",
+    });
+  });
+});
+
+describe("formatAutoTagFeedback", () => {
+  it("导入后自动分类完成时合并新导入张数与打标签数", () => {
+    expect(
+      formatAutoTagFeedback(
+        { scanned: 20, tagged: 5, tags_created: 3, elapsed_ms: 120 },
+        5,
+      ),
+    ).toEqual({
+      kind: "success",
+      text: "已导入 5 张新照片 · 自动分类已为 5 张打标签（新增 3 个标签）",
+    });
+
+    expect(
+      formatAutoTagFeedback(
+        { scanned: 20, tagged: 5, tags_created: 0, elapsed_ms: 80 },
+        5,
+      ),
+    ).toEqual({
+      kind: "success",
+      text: "已导入 5 张新照片 · 自动分类已为 5 张打标签",
+    });
+  });
+
+  it("手动或无新增导入时展示清晰的分类结果", () => {
+    expect(
+      formatAutoTagFeedback({
+        scanned: 419,
+        tagged: 128,
+        tags_created: 9,
+        elapsed_ms: 350,
+      }),
+    ).toEqual({
+      kind: "success",
+      text: "自动分类完成：已为 128 张照片打标签（新增 9 个标签）",
+    });
+
+    expect(
+      formatAutoTagFeedback({
+        scanned: 419,
+        tagged: 0,
+        tags_created: 0,
+        elapsed_ms: 25,
+      }),
+    ).toEqual({
+      kind: "notice",
+      text: "自动分类完成：已检查 419 张照片，无新增标签",
     });
   });
 });

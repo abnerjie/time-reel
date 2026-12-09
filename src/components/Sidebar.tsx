@@ -5,7 +5,7 @@ import { TagList } from "@/components/TagList";
 const NAV = [
   { to: "/", label: "首页", icon: "◈", ready: true },
   { to: "/timeline", label: "时间轴", icon: "◷", ready: true },
-  { to: "/places", label: "地点", icon: "◇", ready: false },
+  { to: "/places", label: "地点", icon: "◇", ready: true },
   { to: "/people", label: "人物", icon: "◌", ready: false },
   { to: "/collections", label: "智能分类", icon: "✦", ready: false },
   { to: "/favorites", label: "我的收藏", icon: "★", ready: true },
