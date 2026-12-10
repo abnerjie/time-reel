@@ -8,7 +8,8 @@ import type { PhotoSummary } from "@/types";
 
 export function HomePage() {
   const photos = useLibrary((s) => s.photos);
-  const activeTagId = useLibrary((s) => s.activeTagId);
+  const activeTagIds = useLibrary((s) => s.activeTagIds);
+  const tagFilterMode = useLibrary((s) => s.tagFilterMode);
   const selectedPhotoIds = useLibrary((s) => s.selectedPhotoIds);
   const pickAndImportFolder = useLibrary((s) => s.pickAndImportFolder);
   const navigate = useNavigate();
@@ -42,7 +43,8 @@ export function HomePage() {
         <div className="min-h-0 flex-1 overflow-y-auto">
           <PhotoGrid
             photos={photos}
-            activeTagId={activeTagId}
+            activeTagIds={activeTagIds}
+            tagFilterMode={tagFilterMode}
             grouped
             onOpen={openPlayer}
             onLocate={locate}

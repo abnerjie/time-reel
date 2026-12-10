@@ -4,6 +4,7 @@ import type { PhotoDetail, TagWithCount } from "@/types";
 import { getPhoto, tagsForPhoto } from "@/services/api";
 import { useLibrary } from "@/stores/library";
 import { extractErrorMessage } from "@/utils/importFeedback";
+import { isLongTagName, tagChipClass, tagDotClass } from "@/utils/tags";
 
 function fmtTime(unixSec: number | null): string {
   if (!unixSec) return "未知时间";
@@ -21,16 +22,6 @@ function Row({ label, value }: { label: string; value: string | null | undefined
       </span>
     </div>
   );
-}
-
-function tagChipClass(kind: string): string {
-  if (kind === "custom") {
-    return "border-gold/45 bg-gold/20 text-gold";
-  }
-  if (kind === "system") {
-    return "border-sky-300/30 bg-sky-400/10 text-sky-200";
-  }
-  return "border-white/15 bg-white/[0.08] text-moon/85";
 }
 
 export function InfoPanel({
@@ -129,11 +120,21 @@ export function InfoPanel({
               <span
                 key={tag.id}
                 className={clsx(
-                  "inline-flex max-w-full items-center gap-1 rounded border px-2 py-0.5 text-[11px]",
+                  "inline-flex max-w-full items-center gap-1.5 rounded border px-2 py-0.5 text-[11px]",
                   tagChipClass(tag.kind),
                 )}
               >
-                <span className="truncate" title={tag.name}>
+                <span
+                  className={clsx(
+                    "h-1.5 w-1.5 shrink-0 rounded-full",
+                    tagDotClass(tag.kind),
+                  )}
+                  aria-hidden="true"
+                />
+                <span
+                  className={clsx("truncate", isLongTagName(tag.name) && "max-w-[14ch]")}
+                  title={tag.name}
+                >
                   {tag.name}
                 </span>
                 <button
@@ -142,7 +143,7 @@ export function InfoPanel({
                   onClick={() => void handleRemoveTag(tag.id)}
                   aria-label={`移除标签 ${tag.name}`}
                   title="移除该标签"
-                  className="shrink-0 opacity-65 transition-opacity hover:opacity-100 disabled:opacity-30"
+                  className="shrink-0 rounded px-0.5 opacity-65 transition-all hover:bg-white/10 hover:opacity-100 active:scale-95 disabled:opacity-30"
                 >
                   ×
                 </button>

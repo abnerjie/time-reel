@@ -26,6 +26,13 @@ import {
   formatTrashFeedback,
 } from "@/utils/photoOpsFeedback";
 import {
+  combineTaggedPhotos,
+  isLongTagName,
+  tagChipClass,
+  tagDotClass,
+  type TagFilterMode,
+} from "@/utils/tags";
+import {
   PhotoContextMenu,
   type ContextMenuItem,
   type ContextMenuSection,
@@ -39,8 +46,12 @@ import clsx from "clsx";
 
 interface Props {
   photos: PhotoSummary[];
-  /** 当前筛选标签 ID；非空时按该标签分页加载照片 */
+  /** 当前筛选标签 ID（兼容单选旧调用） */
   activeTagId?: number | null;
+  /** 当前筛选标签 ID 列表（支持 Ctrl/⌘ 多选） */
+  activeTagIds?: number[];
+  /** 多选标签时的组合方式：and=交集 / or=并集 */
+  tagFilterMode?: TagFilterMode;
   onOpen: (photo: PhotoSummary) => void;
   onLocate?: (photo: PhotoSummary) => void;
   /** 空库状态下可触发导入文件夹 */
@@ -51,6 +62,27 @@ interface Props {
 
 const GRID_CLASS = "grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-3";
 const TAG_PAGE_SIZE = 200;
+
+async function fetchAllPhotosByTag(
+  tagId: number,
+  isAlive: () => boolean,
+): Promise<PhotoSummary[]> {
+  const collected: PhotoSummary[] = [];
+  const seen = new Set<number>();
+  let offset = 0;
+  while (isAlive()) {
+    const batch = await api.photosByTag(tagId, offset, TAG_PAGE_SIZE);
+    for (const item of batch) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        collected.push(item);
+      }
+    }
+    if (batch.length < TAG_PAGE_SIZE) break;
+    offset += batch.length;
+  }
+  return collected;
+}
 
 async function copyTextToClipboard(text: string): Promise<void> {
   if (navigator.clipboard?.writeText) {
@@ -190,6 +222,8 @@ function PhotoCard({
 export function PhotoGrid({
   photos,
   activeTagId = null,
+  activeTagIds,
+  tagFilterMode = "and",
   onOpen,
   onLocate,
   onImport,
@@ -203,49 +237,88 @@ export function PhotoGrid({
   const setOpFeedback = useLibrary((s) => s.setOpFeedback);
   const tags = useLibrary((s) => s.tags);
   const tagsRevision = useLibrary((s) => s.tagsRevision);
-  const filterByTag = useLibrary((s) => s.filterByTag);
+  const clearTagFilter = useLibrary((s) => s.clearTagFilter);
+  const toggleTagFilterMode = useLibrary((s) => s.toggleTagFilterMode);
   const setSelectedPhotoIds = useLibrary((s) => s.setSelectedPhotoIds);
 
+  const effectiveTagIds = useMemo(() => {
+    if (activeTagIds && activeTagIds.length > 0) return activeTagIds;
+    if (activeTagId != null) return [activeTagId];
+    return [];
+  }, [activeTagId, activeTagIds]);
+  const effectiveTagKey = effectiveTagIds.join(",");
+  const isTagFiltered = effectiveTagIds.length > 0;
+  const isMultiTag = effectiveTagIds.length > 1;
+  const singleTagId = effectiveTagIds.length === 1 ? effectiveTagIds[0] : null;
+
   const [taggedPhotos, setTaggedPhotos] = useState<PhotoSummary[]>([]);
+  const [multiTagPhotoLists, setMultiTagPhotoLists] = useState<PhotoSummary[][]>([]);
   const [tagLoading, setTagLoading] = useState(false);
   const [tagLoadingMore, setTagLoadingMore] = useState(false);
   const [tagHasMore, setTagHasMore] = useState(false);
 
   useEffect(() => {
-    if (activeTagId == null) {
+    if (effectiveTagIds.length === 0) {
       setTaggedPhotos([]);
+      setMultiTagPhotoLists([]);
       setTagLoading(false);
       setTagHasMore(false);
       return;
     }
+
     let alive = true;
     setTagLoading(true);
-    api
-      .photosByTag(activeTagId, 0, TAG_PAGE_SIZE)
-      .then((list) => {
-        if (!alive) return;
-        setTaggedPhotos(list);
-        setTagHasMore(list.length === TAG_PAGE_SIZE);
-      })
-      .catch((err) => {
-        if (!alive) return;
-        setTaggedPhotos([]);
-        setTagHasMore(false);
-        setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
-      })
-      .finally(() => {
-        if (alive) setTagLoading(false);
-      });
+
+    if (effectiveTagIds.length === 1) {
+      const targetId = effectiveTagIds[0];
+      setMultiTagPhotoLists([]);
+      api
+        .photosByTag(targetId, 0, TAG_PAGE_SIZE)
+        .then((list) => {
+          if (!alive) return;
+          setTaggedPhotos(list);
+          setTagHasMore(list.length === TAG_PAGE_SIZE);
+        })
+        .catch((err) => {
+          if (!alive) return;
+          setTaggedPhotos([]);
+          setTagHasMore(false);
+          setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
+        })
+        .finally(() => {
+          if (alive) setTagLoading(false);
+        });
+    } else {
+      setTaggedPhotos([]);
+      setTagHasMore(false);
+      Promise.all(
+        effectiveTagIds.map((id) => fetchAllPhotosByTag(id, () => alive)),
+      )
+        .then((lists) => {
+          if (!alive) return;
+          setMultiTagPhotoLists(lists);
+        })
+        .catch((err) => {
+          if (!alive) return;
+          setMultiTagPhotoLists([]);
+          setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
+        })
+        .finally(() => {
+          if (alive) setTagLoading(false);
+        });
+    }
+
     return () => {
       alive = false;
     };
-  }, [activeTagId, tagsRevision, photos.length, setOpFeedback]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveTagKey, tagsRevision, photos.length, setOpFeedback]);
 
   const handleLoadMoreTagged = useCallback(async () => {
-    if (activeTagId == null || tagLoadingMore || !tagHasMore) return;
+    if (singleTagId == null || tagLoadingMore || !tagHasMore) return;
     setTagLoadingMore(true);
     try {
-      const next = await api.photosByTag(activeTagId, taggedPhotos.length, TAG_PAGE_SIZE);
+      const next = await api.photosByTag(singleTagId, taggedPhotos.length, TAG_PAGE_SIZE);
       setTaggedPhotos((prev) => {
         const seen = new Set(prev.map((p) => p.id));
         const merged = [...prev];
@@ -260,19 +333,32 @@ export function PhotoGrid({
     } finally {
       setTagLoadingMore(false);
     }
-  }, [activeTagId, setOpFeedback, tagHasMore, tagLoadingMore, taggedPhotos.length]);
+  }, [setOpFeedback, singleTagId, tagHasMore, tagLoadingMore, taggedPhotos.length]);
 
-  const activeTag = useMemo(
-    () => (activeTagId != null ? tags.find((t) => t.id === activeTagId) ?? null : null),
-    [activeTagId, tags],
-  );
+  const activeTags = useMemo(() => {
+    const byId = new Map(tags.map((t) => [t.id, t]));
+    return effectiveTagIds.map((id) => ({ id, tag: byId.get(id) ?? null }));
+  }, [effectiveTagIds, tags]);
+
+  const singleActiveTag = activeTags.length === 1 ? activeTags[0].tag : null;
 
   // 标签筛选模式下，与最新全量照片状态（收藏、路径、缩略图）即时同步
   const livePhotoById = useMemo(() => new Map(photos.map((p) => [p.id, p])), [photos]);
   const displayPhotos = useMemo(() => {
-    if (activeTagId == null) return photos;
-    return taggedPhotos.map((p) => livePhotoById.get(p.id) ?? p);
-  }, [activeTagId, livePhotoById, photos, taggedPhotos]);
+    if (!isTagFiltered) return photos;
+    const raw = isMultiTag
+      ? combineTaggedPhotos(multiTagPhotoLists, tagFilterMode)
+      : taggedPhotos;
+    return raw.map((p) => livePhotoById.get(p.id) ?? p);
+  }, [
+    isMultiTag,
+    isTagFiltered,
+    livePhotoById,
+    multiTagPhotoLists,
+    photos,
+    tagFilterMode,
+    taggedPhotos,
+  ]);
 
   const [selection, setSelection] = useState<SelectionState>(() => createEmptySelection());
   const [contextMenu, setContextMenu] = useState<{
@@ -815,7 +901,7 @@ export function PhotoGrid({
     toggleFavorite,
   ]);
 
-  if (activeTagId != null && tagLoading && displayPhotos.length === 0) {
+  if (isTagFiltered && tagLoading && displayPhotos.length === 0) {
     return (
       <div className="flex h-full items-center justify-center text-xs text-moon-muted">
         正在加载标签照片…
@@ -824,20 +910,37 @@ export function PhotoGrid({
   }
 
   if (displayPhotos.length === 0) {
-    if (activeTagId != null) {
+    if (isTagFiltered) {
       return (
         <div className="flex h-full flex-col items-center justify-center gap-3 text-moon-muted">
           <span className="text-3xl opacity-40">🏷</span>
           <p className="font-serif text-lg text-moon">
-            {activeTag ? `标签「${activeTag.name}」下暂无照片` : "该标签下暂无照片"}
+            {isMultiTag
+              ? tagFilterMode === "and"
+                ? `同时包含所选 ${effectiveTagIds.length} 个标签的照片暂无结果`
+                : `所选 ${effectiveTagIds.length} 个标签下暂无照片`
+              : singleActiveTag
+                ? `标签「${singleActiveTag.name}」下暂无照片`
+                : "该标签下暂无照片"}
           </p>
-          <button
-            type="button"
-            onClick={() => filterByTag(null)}
-            className="mt-1 rounded-full border border-gold/40 bg-gold/10 px-4 py-1.5 text-xs text-gold transition-colors hover:bg-gold/20"
-          >
-            查看全部照片
-          </button>
+          <div className="mt-1 flex items-center gap-2">
+            {isMultiTag && tagFilterMode === "and" && (
+              <button
+                type="button"
+                onClick={toggleTagFilterMode}
+                className="rounded-full border border-[var(--border)] bg-white/[0.04] px-4 py-1.5 text-xs text-moon transition-colors hover:border-gold/50 hover:text-gold active:bg-white/[0.08]"
+              >
+                切换为「或」筛选
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={clearTagFilter}
+              className="rounded-full border border-gold/40 bg-gold/10 px-4 py-1.5 text-xs text-gold transition-colors hover:bg-gold/20 active:bg-gold/30"
+            >
+              查看全部照片
+            </button>
+          </div>
         </div>
       );
     }
@@ -906,39 +1009,61 @@ export function PhotoGrid({
         onTrash={() => requestTrashConfirm(selectedIdsList)}
       />
 
-      {activeTagId != null && (
+      {isTagFiltered && (
         <div
-          className="flex items-center justify-between gap-3 border-b border-[var(--border)] bg-ink-navy/60 px-6 py-2.5 text-xs"
+          className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] bg-ink-navy/60 px-6 py-2.5 text-xs"
           onClick={(e) => e.stopPropagation()}
         >
-          <div className="flex items-center gap-2 text-moon">
+          <div className="flex flex-wrap items-center gap-2 text-moon">
             <span className="text-moon-muted">标签筛选：</span>
-            <span
-              className={clsx(
-                "rounded border px-2 py-0.5 text-[11px]",
-                activeTag?.kind === "custom"
-                  ? "border-gold/45 bg-gold/20 text-gold"
-                  : activeTag?.kind === "system"
-                    ? "border-sky-300/30 bg-sky-400/10 text-sky-200"
-                    : "border-white/15 bg-white/[0.08] text-moon/90",
-              )}
-            >
-              {activeTag?.name ?? `#${activeTagId}`}
-            </span>
+            {activeTags.map(({ id, tag }) => {
+              const label = tag?.name ?? `#${id}`;
+              return (
+                <span
+                  key={id}
+                  title={label}
+                  className={clsx(
+                    "inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px]",
+                    tagChipClass(tag?.kind ?? "auto"),
+                  )}
+                >
+                  <span
+                    className={clsx(
+                      "h-1.5 w-1.5 shrink-0 rounded-full",
+                      tagDotClass(tag?.kind ?? "auto"),
+                    )}
+                    aria-hidden="true"
+                  />
+                  <span className={clsx("truncate", isLongTagName(label) && "max-w-[14ch]")}>
+                    {label}
+                  </span>
+                </span>
+              );
+            })}
+            {isMultiTag && (
+              <button
+                type="button"
+                onClick={toggleTagFilterMode}
+                title="切换多标签组合逻辑：与（同时具备全部标签）/ 或（具备任一标签）"
+                className="rounded border border-gold/35 bg-gold/10 px-2 py-0.5 text-[11px] text-gold transition-colors hover:bg-gold/20 active:bg-gold/30"
+              >
+                {tagFilterMode === "and" ? "逻辑：与（交集）" : "逻辑：或（并集）"}
+              </button>
+            )}
             <span className="font-mono text-moon-muted">
               {displayPhotos.length}
-              {activeTag && activeTag.photo_count > displayPhotos.length
-                ? ` / ${activeTag.photo_count}`
+              {!isMultiTag && singleActiveTag && singleActiveTag.photo_count > displayPhotos.length
+                ? ` / ${singleActiveTag.photo_count}`
                 : ""}{" "}
               张
             </span>
           </div>
           <button
             type="button"
-            onClick={() => filterByTag(null)}
-            className="rounded border border-[var(--border)] px-2.5 py-0.5 text-xs text-moon-muted transition-colors hover:border-gold/50 hover:text-gold"
+            onClick={clearTagFilter}
+            className="rounded border border-[var(--border)] px-2.5 py-0.5 text-xs text-moon-muted transition-colors hover:border-gold/50 hover:text-gold active:bg-white/[0.06]"
           >
-            取消筛选
+            {isMultiTag ? "清除筛选" : "取消筛选"}
           </button>
         </div>
       )}
@@ -998,7 +1123,7 @@ export function PhotoGrid({
         </div>
       )}
 
-      {activeTagId != null && tagHasMore && (
+      {singleTagId != null && tagHasMore && (
         <div
           className="flex justify-center pb-8 pt-2"
           onClick={(e) => e.stopPropagation()}

@@ -18,6 +18,7 @@ import type {
 import * as api from "@/services/api";
 import { extractErrorMessage, formatAutoTagFeedback } from "@/utils/importFeedback";
 import type { OpFeedback } from "@/utils/photoOpsFeedback";
+import type { TagFilterMode } from "@/utils/tags";
 
 interface LibraryState {
   libraryPath: string | null;
@@ -25,7 +26,14 @@ interface LibraryState {
   photos: PhotoSummary[];
   stats: LibraryStats | null;
   tags: TagWithCount[];
+  /** 兼容单选旧调用：等于 activeTagIds[0] ?? null */
   activeTagId: number | null;
+  /** 当前激活的标签筛选 ID 列表（支持 Ctrl/⌘ 多选） */
+  activeTagIds: number[];
+  /** 多选标签筛选模式：and=交集，or=并集 */
+  tagFilterMode: TagFilterMode;
+  /** 内存中记录的各标签最近点击筛选时间戳（用于「最近使用」排序） */
+  tagLastUsedAt: Record<number, number>;
   selectedPhotoIds: number[];
   tagsRevision: number;
   scanning: boolean;
@@ -55,6 +63,10 @@ interface LibraryState {
   refresh: () => Promise<void>;
   loadTags: () => Promise<void>;
   filterByTag: (tagId: number | null) => void;
+  toggleTagFilter: (tagId: number, multi?: boolean) => void;
+  setTagFilterMode: (mode: TagFilterMode) => void;
+  toggleTagFilterMode: () => void;
+  clearTagFilter: () => void;
   setSelectedPhotoIds: (ids: number[]) => void;
   addTagToPhotos: (photoIds: number[], name: string) => Promise<TagWithCount>;
   removeTagFromPhotos: (photoIds: number[], tagId: number) => Promise<void>;
@@ -89,6 +101,20 @@ interface LibraryState {
 const THUMB_REFRESH_INTERVAL_MS = 1500;
 let lastThumbRefreshAt = 0;
 let thumbRefreshInFlight = false;
+let lastTagUsageClock = 0;
+
+function nextTagUsageTimestamp(): number {
+  const now = Date.now();
+  lastTagUsageClock = now > lastTagUsageClock ? now : lastTagUsageClock + 1;
+  return lastTagUsageClock;
+}
+
+function pruneActiveTagIds(activeTagIds: number[], tags: TagWithCount[]): number[] {
+  if (activeTagIds.length === 0) return activeTagIds;
+  const valid = new Set(tags.map((t) => t.id));
+  const next = activeTagIds.filter((id) => valid.has(id));
+  return next.length === activeTagIds.length ? activeTagIds : next;
+}
 
 export const useLibrary = create<LibraryState>((set, get) => ({
   libraryPath: null,
@@ -97,6 +123,9 @@ export const useLibrary = create<LibraryState>((set, get) => ({
   stats: null,
   tags: [],
   activeTagId: null,
+  activeTagIds: [],
+  tagFilterMode: "and",
+  tagLastUsedAt: {},
   selectedPhotoIds: [],
   tagsRevision: 0,
   scanning: false,
@@ -186,32 +215,85 @@ export const useLibrary = create<LibraryState>((set, get) => ({
       api.getLibraryPath().catch(() => get().libraryPath),
       api.listTagsWithCounts().catch(() => get().tags),
     ]);
-    const currentActiveTagId = get().activeTagId;
-    const nextActiveTagId =
-      currentActiveTagId != null && tags.some((t) => t.id === currentActiveTagId)
-        ? currentActiveTagId
-        : null;
+    const nextActiveTagIds = pruneActiveTagIds(get().activeTagIds, tags);
     set({
       photos,
       stats,
       folders,
       tags,
-      activeTagId: nextActiveTagId,
+      activeTagIds: nextActiveTagIds,
+      activeTagId: nextActiveTagIds[0] ?? null,
       libraryPath: libraryPath ?? folders[0]?.path ?? null,
     });
   },
 
   loadTags: async () => {
     const tags = await api.listTagsWithCounts();
-    const currentActiveTagId = get().activeTagId;
-    const nextActiveTagId =
-      currentActiveTagId != null && tags.some((t) => t.id === currentActiveTagId)
-        ? currentActiveTagId
-        : null;
-    set({ tags, activeTagId: nextActiveTagId });
+    const nextActiveTagIds = pruneActiveTagIds(get().activeTagIds, tags);
+    set({
+      tags,
+      activeTagIds: nextActiveTagIds,
+      activeTagId: nextActiveTagIds[0] ?? null,
+    });
   },
 
-  filterByTag: (tagId) => set({ activeTagId: tagId }),
+  filterByTag: (tagId) => {
+    if (tagId == null) {
+      set({ activeTagIds: [], activeTagId: null });
+      return;
+    }
+    set((s) => ({
+      activeTagIds: [tagId],
+      activeTagId: tagId,
+      tagLastUsedAt: {
+        ...s.tagLastUsedAt,
+        [tagId]: nextTagUsageTimestamp(),
+      },
+    }));
+  },
+
+  toggleTagFilter: (tagId, multi = false) => {
+    set((s) => {
+      if (!multi) {
+        if (s.activeTagIds.length === 1 && s.activeTagIds[0] === tagId) {
+          return { activeTagIds: [], activeTagId: null };
+        }
+        return {
+          activeTagIds: [tagId],
+          activeTagId: tagId,
+          tagLastUsedAt: {
+            ...s.tagLastUsedAt,
+            [tagId]: nextTagUsageTimestamp(),
+          },
+        };
+      }
+
+      if (s.activeTagIds.includes(tagId)) {
+        const next = s.activeTagIds.filter((id) => id !== tagId);
+        return {
+          activeTagIds: next,
+          activeTagId: next[0] ?? null,
+        };
+      }
+
+      const next = [...s.activeTagIds, tagId];
+      return {
+        activeTagIds: next,
+        activeTagId: next[0] ?? null,
+        tagLastUsedAt: {
+          ...s.tagLastUsedAt,
+          [tagId]: nextTagUsageTimestamp(),
+        },
+      };
+    });
+  },
+
+  setTagFilterMode: (tagFilterMode) => set({ tagFilterMode }),
+
+  toggleTagFilterMode: () =>
+    set((s) => ({ tagFilterMode: s.tagFilterMode === "and" ? "or" : "and" })),
+
+  clearTagFilter: () => set({ activeTagIds: [], activeTagId: null }),
 
   setSelectedPhotoIds: (selectedPhotoIds) => set({ selectedPhotoIds }),
 
@@ -236,9 +318,15 @@ export const useLibrary = create<LibraryState>((set, get) => ({
 
   deleteTag: async (tagId) => {
     await api.deleteTag(tagId);
-    if (get().activeTagId === tagId) {
-      set({ activeTagId: null });
-    }
+    set((s) => {
+      const nextIds = s.activeTagIds.filter((id) => id !== tagId);
+      const { [tagId]: _removed, ...restLastUsed } = s.tagLastUsedAt;
+      return {
+        activeTagIds: nextIds,
+        activeTagId: nextIds[0] ?? null,
+        tagLastUsedAt: restLastUsed,
+      };
+    });
     await get().loadTags();
     set((s) => ({ tagsRevision: s.tagsRevision + 1 }));
   },
