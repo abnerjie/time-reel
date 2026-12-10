@@ -166,3 +166,68 @@ export interface AutoTagCompleteEvent {
   report?: AutoTagReport | null;
   error?: string | null;
 }
+
+export interface PersonSummary {
+  id: number;
+  name: string | null;
+  display_name: string;
+  is_named: boolean;
+  photo_count: number;
+  face_count: number;
+  cover_path: string | null;
+  tag_id: number | null;
+  tag_name: string | null;
+  earliest_taken_at: number | null;
+  latest_taken_at: number | null;
+}
+
+export interface FaceStats {
+  photo_total: number;
+  photo_scanned: number;
+  photo_pending: number;
+  face_total: number;
+  person_total: number;
+  unassigned_faces: number;
+}
+
+export type FaceScanPhase =
+  | "idle"
+  | "downloading"
+  | "loading"
+  | "scanning"
+  | "clustering"
+  | "done"
+  | "cancelled"
+  | "error";
+
+export interface FaceScanProgress {
+  phase: FaceScanPhase | string;
+  total: number;
+  done: number;
+  faces_found: number;
+  failed: number;
+  current: string;
+  download_file: string | null;
+  download_received: number;
+  download_total: number;
+  message: string | null;
+}
+
+export interface FaceScanReport {
+  status: "done" | "cancelled" | "error" | string;
+  scanned: number;
+  faces_found: number;
+  failed: number;
+  people_total: number;
+  elapsed_ms: number;
+  error: string | null;
+}
+
+export interface FaceScanStatus {
+  running: boolean;
+  progress: FaceScanProgress;
+  stats: FaceStats;
+  models_ready: boolean;
+  model_dir: string;
+  model_help: string;
+}

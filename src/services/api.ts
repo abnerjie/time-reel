@@ -10,8 +10,10 @@ import type {
   BatchTrashResult,
   ClipboardCopyResult,
   ConflictPolicy,
+  FaceScanStatus,
   LibraryFolder,
   LibraryStats,
+  PersonSummary,
   PhotoDetail,
   PhotoSummary,
   PlacesOverview,
@@ -163,6 +165,49 @@ export function autoTagLibrary(force = false): Promise<AutoTagReport> {
 
 export function listPlaces(): Promise<PlacesOverview> {
   return invoke("list_places");
+}
+
+export function getFaceScanStatus(): Promise<FaceScanStatus> {
+  return invoke("get_face_scan_status");
+}
+
+export function startFaceScan(): Promise<FaceScanStatus> {
+  return invoke("start_face_scan");
+}
+
+export function cancelFaceScan(): Promise<void> {
+  return invoke("cancel_face_scan");
+}
+
+export function listPeople(): Promise<PersonSummary[]> {
+  return invoke("list_people");
+}
+
+export function getPerson(personId: number): Promise<PersonSummary | null> {
+  return invoke("get_person", { personId });
+}
+
+export function photosByPerson(
+  personId: number,
+  offset: number,
+  limit: number,
+): Promise<PhotoSummary[]> {
+  return invoke("photos_by_person", { personId, offset, limit });
+}
+
+export function renamePerson(
+  personId: number,
+  name: string,
+): Promise<PersonSummary | null> {
+  return invoke("rename_person", { personId, name });
+}
+
+export function addTagToPersonPhotos(
+  personId: number,
+  photoIds: number[],
+  name: string,
+): Promise<TagWithCount> {
+  return invoke("add_tag_to_person_photos", { personId, photoIds, name });
 }
 
 export function getLibraryPath(): Promise<string | null> {
