@@ -24,6 +24,10 @@ import type {
   SearchRequest,
   SearchResponse,
   SearchSuggestions,
+  SemanticIndexProgress,
+  SemanticIndexReport,
+  SemanticIndexStatus,
+  SemanticSettingsPatch,
   TagWithCount,
   ThumbComplete,
   TransferPreflight,
@@ -263,6 +267,44 @@ export function upsertPersonAlias(
 
 export function deletePersonAlias(alias: string): Promise<void> {
   return invoke("delete_person_alias", { alias });
+}
+
+// ───────────────────────── 语义索引引擎（Phase S2.1） ─────────────────────────
+
+export function getSearchIndexStatus(reverify = false): Promise<SemanticIndexStatus> {
+  return invoke("get_search_index_status", { reverify });
+}
+
+export function startSearchIndex(rebuild = false): Promise<SemanticIndexStatus> {
+  return invoke("start_search_index", { rebuild });
+}
+
+export function pauseSearchIndex(): Promise<void> {
+  return invoke("pause_search_index");
+}
+
+export function cancelSearchIndex(): Promise<void> {
+  return invoke("cancel_search_index");
+}
+
+export function downloadSearchModels(baseUrl?: string | null): Promise<SemanticIndexStatus> {
+  return invoke("download_search_models", { baseUrl: baseUrl ?? null });
+}
+
+export function updateSearchSettings(patch: SemanticSettingsPatch): Promise<SemanticIndexStatus> {
+  return invoke("update_search_settings", { patch });
+}
+
+export function onSearchIndexProgress(
+  cb: (p: SemanticIndexProgress) => void,
+): Promise<UnlistenFn> {
+  return listen<SemanticIndexProgress>("search://index-progress", (e) => cb(e.payload));
+}
+
+export function onSearchIndexComplete(
+  cb: (r: SemanticIndexReport) => void,
+): Promise<UnlistenFn> {
+  return listen<SemanticIndexReport>("search://index-complete", (e) => cb(e.payload));
 }
 
 export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {

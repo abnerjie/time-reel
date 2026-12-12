@@ -57,6 +57,11 @@ interface Props {
   onImport?: () => void;
   /** 是否按拍摄年-月分组展示时间轴（默认平铺） */
   grouped?: boolean;
+  /** 可选：按照片 ID 展示左下角低饱和度徽标（如搜索页的「画面匹配分档」徽标） */
+  badgeByPhotoId?: ReadonlyMap<
+    number,
+    { label: string; title: string; tone?: "emerald" | "sky" | "amber" }
+  >;
 }
 
 const GRID_CLASS = "grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-3";
@@ -116,6 +121,7 @@ function PhotoCard({
   photo,
   selected,
   selectionMode,
+  badge,
   onClick,
   onDoubleClick,
   onToggleSelect,
@@ -125,6 +131,7 @@ function PhotoCard({
   photo: PhotoSummary;
   selected: boolean;
   selectionMode: boolean;
+  badge?: { label: string; title: string; tone?: "emerald" | "sky" | "amber" };
   onClick: (e: React.MouseEvent, photo: PhotoSummary) => void;
   onDoubleClick: (photo: PhotoSummary) => void;
   onToggleSelect: (photo: PhotoSummary) => void;
@@ -213,6 +220,26 @@ function PhotoCard({
       >
         {photo.is_favorite ? "★" : "☆"}
       </button>
+
+      {/* 左下角画面匹配分档徽标（仅搜索页语义命中时展示） */}
+      {badge && (
+        <span
+          data-semantic-badge="true"
+          data-semantic-tone={badge.tone ?? "sky"}
+          title={badge.title}
+          className={clsx(
+            "pointer-events-none absolute bottom-2 left-2 inline-flex items-center gap-1 rounded-full border bg-black/65 px-2 py-0.5 font-mono text-[10px] backdrop-blur-sm",
+            badge.tone === "emerald"
+              ? "border-emerald-300/35 text-emerald-200"
+              : badge.tone === "amber"
+                ? "border-amber-300/35 text-amber-200"
+                : "border-sky-300/30 text-sky-200",
+          )}
+        >
+          <span aria-hidden="true">✦</span>
+          <span>{badge.label}</span>
+        </span>
+      )}
     </figure>
   );
 }
@@ -226,6 +253,7 @@ export function PhotoGrid({
   onOpen,
   onImport,
   grouped = false,
+  badgeByPhotoId,
 }: Props) {
   const toggleFavorite = useLibrary((s) => s.toggleFavorite);
   const setFavoritesBatch = useLibrary((s) => s.setFavoritesBatch);
@@ -988,6 +1016,7 @@ export function PhotoGrid({
       photo={p}
       selected={selection.selectedIds.has(p.id)}
       selectionMode={selectionMode}
+      badge={badgeByPhotoId?.get(p.id)}
       onClick={handleCardClick}
       onDoubleClick={onOpen}
       onToggleSelect={handleToggleSelectCard}

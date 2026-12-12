@@ -10,6 +10,12 @@ description = "Independent Linux verification crate for src-tauri/src/search (ze
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+reqwest = { version = "=0.12.28", default-features = false, features = [
+  "json",
+  "charset",
+  "system-proxy",
+  "rustls-tls-webpki-roots",
+] }
 sqlx = { version = "0.8", default-features = false, features = [
   "runtime-tokio-rustls",
   "sqlite",
@@ -17,6 +23,14 @@ sqlx = { version = "0.8", default-features = false, features = [
   "migrate",
   "macros",
 ] }
+image = { version = "0.25", default-features = false, features = [
+  "jpeg",
+  "png",
+  "webp",
+  "tiff",
+] }
+tract-onnx = "=0.23.11"
+blake3 = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 anyhow = "1"
 tracing = "0.1"

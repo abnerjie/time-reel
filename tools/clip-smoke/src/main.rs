@@ -4,16 +4,16 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
-use image::imageops::FilterType;
 use serde::{Deserialize, Serialize};
-use tract_onnx::prelude::*;
 
-const IMG_SIZE: usize = 224;
-const CONTEXT_LEN: usize = 52;
-const CLIP_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
-const CLIP_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
+#[path = "../../../src-tauri/src/search/encoder.rs"]
+mod encoder;
 
-type RunnablePlan = std::sync::Arc<TypedRunnableModel>;
+use encoder::{
+    cosine_sim_f64 as cosine_sim, l2_norm, l2_normalize, load_text_plan, load_vision_plan,
+    preprocess_image_path, run_text_tokens as run_text, run_vision_tensor as run_vision,
+    BertTokenizer, CONTEXT_LEN, IMG_SIZE,
+};
 
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
@@ -132,147 +132,6 @@ struct SmokeReport {
     tract_topk: HashMap<String, Vec<TopKItem>>,
 }
 
-struct BertTokenizer {
-    vocab: HashMap<String, i64>,
-    cls_id: i64,
-    sep_id: i64,
-    unk_id: i64,
-}
-
-impl BertTokenizer {
-    fn from_vocab_file(path: &Path) -> Result<Self> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("读取 vocab.txt 失败: {}", path.display()))?;
-        let mut vocab = HashMap::new();
-        for (idx, line) in content.lines().enumerate() {
-            let tok = line.trim();
-            if !tok.is_empty() {
-                vocab.insert(tok.to_string(), idx as i64);
-            }
-        }
-        let cls_id = *vocab.get("[CLS]").ok_or_else(|| anyhow!("vocab 缺少 [CLS]"))?;
-        let sep_id = *vocab.get("[SEP]").ok_or_else(|| anyhow!("vocab 缺少 [SEP]"))?;
-        let unk_id = *vocab.get("[UNK]").ok_or_else(|| anyhow!("vocab 缺少 [UNK]"))?;
-        Ok(Self {
-            vocab,
-            cls_id,
-            sep_id,
-            unk_id,
-        })
-    }
-
-    fn is_cjk(c: char) -> bool {
-        let cp = c as u32;
-        (0x4E00..=0x9FFF).contains(&cp)
-            || (0x3400..=0x4DBF).contains(&cp)
-            || (0x20000..=0x2A6DF).contains(&cp)
-            || (0x2A700..=0x2B73F).contains(&cp)
-            || (0x2B740..=0x2B81F).contains(&cp)
-            || (0x2B820..=0x2CEAF).contains(&cp)
-            || (0xF900..=0xFAFF).contains(&cp)
-            || (0x2F800..=0x2FA1F).contains(&cp)
-    }
-
-    fn is_punct(c: char) -> bool {
-        let cp = c as u32;
-        (33..=47).contains(&cp)
-            || (58..=64).contains(&cp)
-            || (91..=96).contains(&cp)
-            || (123..=126).contains(&cp)
-            || c.is_ascii_punctuation()
-            || matches!(c, '，' | '。' | '！' | '？' | '、' | '；' | '：' | '“' | '”' | '‘' | '’' | '（' | '）' | '《' | '》')
-    }
-
-    fn tokenize_basic(&self, text: &str) -> Vec<String> {
-        let mut spaced = String::with_capacity(text.len() * 2);
-        for c in text.chars() {
-            if c == '\0' || c == '\u{FFFD}' || (c.is_control() && !c.is_whitespace()) {
-                continue;
-            }
-            if c.is_whitespace() {
-                spaced.push(' ');
-            } else if Self::is_cjk(c) {
-                spaced.push(' ');
-                spaced.push(c);
-                spaced.push(' ');
-            } else {
-                spaced.push(c);
-            }
-        }
-        let mut out = Vec::new();
-        for tok in spaced.split_whitespace() {
-            let lower = tok.to_lowercase();
-            let mut buf = String::new();
-            for c in lower.chars() {
-                if Self::is_punct(c) {
-                    if !buf.is_empty() {
-                        out.push(std::mem::take(&mut buf));
-                    }
-                    out.push(c.to_string());
-                } else {
-                    buf.push(c);
-                }
-            }
-            if !buf.is_empty() {
-                out.push(buf);
-            }
-        }
-        out
-    }
-
-    fn wordpiece(&self, token: &str) -> Vec<i64> {
-        let chars: Vec<char> = token.chars().collect();
-        if chars.len() > 200 {
-            return vec![self.unk_id];
-        }
-        let mut sub_ids = Vec::new();
-        let mut start = 0usize;
-        while start < chars.len() {
-            let mut end = chars.len();
-            let mut found = None;
-            while start < end {
-                let mut piece = String::new();
-                if start > 0 {
-                    piece.push_str("##");
-                }
-                for &c in &chars[start..end] {
-                    piece.push(c);
-                }
-                if let Some(&id) = self.vocab.get(&piece) {
-                    found = Some(id);
-                    break;
-                }
-                end -= 1;
-            }
-            if let Some(id) = found {
-                sub_ids.push(id);
-                start = end;
-            } else {
-                return vec![self.unk_id];
-            }
-        }
-        sub_ids
-    }
-
-    fn encode(&self, text: &str, context_len: usize) -> Vec<i64> {
-        let mut ids = vec![0i64; context_len];
-        let mut seq = Vec::with_capacity(context_len);
-        seq.push(self.cls_id);
-        for tok in self.tokenize_basic(text) {
-            for id in self.wordpiece(&tok) {
-                if seq.len() < context_len - 1 {
-                    seq.push(id);
-                }
-            }
-        }
-        seq.push(self.sep_id);
-        for (i, &id) in seq.iter().take(context_len).enumerate() {
-            ids[i] = id;
-        }
-        ids
-    }
-}
-
 fn read_memory_stats() -> MemoryStats {
     let mut vm_rss_mib = None;
     let mut vm_hwm_mib = None;
@@ -295,53 +154,6 @@ fn read_memory_stats() -> MemoryStats {
     }
 }
 
-fn load_vision_plan(path: &Path) -> Result<RunnablePlan> {
-    let model = onnx()
-        .model_for_path(path)
-        .with_context(|| format!("解析视觉 ONNX 失败: {}", path.display()))?
-        .with_input_fact(0, f32::fact([1, 3, IMG_SIZE, IMG_SIZE]).into())
-        .context("设置视觉模型静态输入 [1,3,224,224] f32 失败")?
-        .into_optimized()
-        .context("视觉模型 into_optimized() 失败")?
-        .into_runnable()
-        .context("视觉模型 into_runnable() 失败")?;
-    Ok(model)
-}
-
-fn load_text_plan(path: &Path) -> Result<RunnablePlan> {
-    let model = onnx()
-        .model_for_path(path)
-        .with_context(|| format!("解析文本 ONNX 失败: {}", path.display()))?
-        .with_input_fact(0, i64::fact([1, CONTEXT_LEN]).into())
-        .context("设置文本模型静态输入 [1,52] i64 失败")?
-        .into_optimized()
-        .context("文本模型 into_optimized() 失败")?
-        .into_runnable()
-        .context("文本模型 into_runnable() 失败")?;
-    Ok(model)
-}
-
-fn preprocess_image_rust(path: &Path) -> Result<(u32, u32, Vec<f32>)> {
-    let dyn_img = image::open(path).with_context(|| format!("解码图片失败: {}", path.display()))?;
-    let (w, h) = (dyn_img.width(), dyn_img.height());
-    let rgb = dyn_img.to_rgb8();
-    // 对齐 cn_clip.clip.utils.image_transform(224): Resize((224, 224), BICUBIC)
-    let resized = image::imageops::resize(&rgb, IMG_SIZE as u32, IMG_SIZE as u32, FilterType::CatmullRom);
-
-    let plane = IMG_SIZE * IMG_SIZE;
-    let mut data = vec![0.0f32; 3 * plane];
-    for y in 0..IMG_SIZE {
-        for x in 0..IMG_SIZE {
-            let p = resized.get_pixel(x as u32, y as u32);
-            let idx = y * IMG_SIZE + x;
-            data[idx] = (p[0] as f32 / 255.0 - CLIP_MEAN[0]) / CLIP_STD[0];
-            data[plane + idx] = (p[1] as f32 / 255.0 - CLIP_MEAN[1]) / CLIP_STD[1];
-            data[2 * plane + idx] = (p[2] as f32 / 255.0 - CLIP_MEAN[2]) / CLIP_STD[2];
-        }
-    }
-    Ok((w, h, data))
-}
-
 fn load_f32_bin(path: &Path) -> Result<Vec<f32>> {
     let bytes = fs::read(path).with_context(|| format!("读取参考张量失败: {}", path.display()))?;
     if bytes.len() != 3 * IMG_SIZE * IMG_SIZE * 4 {
@@ -352,38 +164,6 @@ fn load_f32_bin(path: &Path) -> Result<Vec<f32>> {
         out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
     Ok(out)
-}
-
-fn run_vision(plan: &RunnablePlan, data: &[f32]) -> Result<Vec<f32>> {
-    let input = Tensor::from_shape(&[1, 3, IMG_SIZE, IMG_SIZE], data)?;
-    let outputs = plan.run(tvec!(input.into()))?;
-    let view = outputs[0].to_plain_array_view::<f32>()?;
-    Ok(view.iter().copied().collect())
-}
-
-fn run_text(plan: &RunnablePlan, ids: &[i64]) -> Result<Vec<f32>> {
-    let input = Tensor::from_shape(&[1, CONTEXT_LEN], ids)?;
-    let outputs = plan.run(tvec!(input.into()))?;
-    let view = outputs[0].to_plain_array_view::<f32>()?;
-    Ok(view.iter().copied().collect())
-}
-
-fn l2_norm(v: &[f32]) -> f64 {
-    v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt()
-}
-
-fn l2_normalize(v: &[f32]) -> (Vec<f32>, f64) {
-    let n = l2_norm(v);
-    let denom = n.max(1e-12) as f32;
-    (v.iter().map(|&x| x / denom).collect(), n)
-}
-
-fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    let dot: f64 = a.iter().zip(b.iter()).map(|(&x, &y)| (x as f64) * (y as f64)).sum();
-    let na = l2_norm(a).max(1e-12);
-    let nb = l2_norm(b).max(1e-12);
-    dot / (na * nb)
 }
 
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f64 {
@@ -414,6 +194,47 @@ fn round6(v: f64) -> f64 {
     (v * 1_000_000.0).round() / 1_000_000.0
 }
 
+#[derive(Debug, Serialize)]
+struct QueryCalibrationStats {
+    query: String,
+    count: usize,
+    top1: f64,
+    top3: f64,
+    top5: f64,
+    top10: f64,
+    top20: f64,
+    p95: f64,
+    p90: f64,
+    p75: f64,
+    p50: f64,
+    p25: f64,
+    min: f64,
+    mean: f64,
+    std_dev: f64,
+    top20_items: Vec<TopKItem>,
+    all_scores_desc: Vec<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct CalibrationReport {
+    vision_model: Option<String>,
+    text_model: Option<String>,
+    thumbs_dir: Option<String>,
+    image_count: usize,
+    image_succeeded: usize,
+    threads: usize,
+    wall_ms: f64,
+    queries: Vec<QueryCalibrationStats>,
+}
+
+fn percentile_sorted_asc(sorted_asc: &[f64], p: f64) -> f64 {
+    if sorted_asc.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted_asc.len() - 1) as f64 * p).round() as usize;
+    sorted_asc[idx.min(sorted_asc.len() - 1)]
+}
+
 struct Args {
     vision: Option<PathBuf>,
     text: Option<PathBuf>,
@@ -421,6 +242,8 @@ struct Args {
     vocab: Option<PathBuf>,
     ref_json: Option<PathBuf>,
     out_json: Option<PathBuf>,
+    calibrate_json: Option<PathBuf>,
+    threads: usize,
     texts: Vec<String>,
     bench_threads: Option<usize>,
 }
@@ -433,6 +256,8 @@ fn parse_args() -> Result<Args> {
         vocab: None,
         ref_json: None,
         out_json: None,
+        calibrate_json: None,
+        threads: 1,
         texts: vec!["猫".into(), "火锅".into(), "海边日落".into()],
         bench_threads: None,
     };
@@ -445,6 +270,11 @@ fn parse_args() -> Result<Args> {
             "--vocab" => args.vocab = Some(PathBuf::from(it.next().ok_or_else(|| anyhow!("--vocab 缺少参数"))?)),
             "--ref-json" => args.ref_json = Some(PathBuf::from(it.next().ok_or_else(|| anyhow!("--ref-json 缺少参数"))?)),
             "--out-json" => args.out_json = Some(PathBuf::from(it.next().ok_or_else(|| anyhow!("--out-json 缺少参数"))?)),
+            "--calibrate-json" => args.calibrate_json = Some(PathBuf::from(it.next().ok_or_else(|| anyhow!("--calibrate-json 缺少参数"))?)),
+            "--threads" => {
+                let s = it.next().ok_or_else(|| anyhow!("--threads 缺少参数"))?;
+                args.threads = s.parse::<usize>().context("--threads 必须是正整数")?.max(1);
+            }
             "--bench-threads" => {
                 let s = it.next().ok_or_else(|| anyhow!("--bench-threads 缺少参数"))?;
                 args.bench_threads = Some(s.parse::<usize>().context("--bench-threads 必须是正整数")?);
@@ -540,6 +370,7 @@ fn main() -> Result<()> {
 
     let mut image_results = Vec::new();
     let mut image_embs_e2e: Vec<(String, Vec<f32>)> = Vec::new();
+    let mut vision_wall_ms = 0.0;
 
     if let (Some(plan), Some(ref thumbs_dir)) = (&vision_plan, &args.thumbs) {
         let mut files: Vec<PathBuf> = fs::read_dir(thumbs_dir)?
@@ -553,92 +384,200 @@ fn main() -> Result<()> {
             })
             .collect();
         files.sort();
-        println!("[RUN] Vision inference on {} images...", files.len());
-
-        for p in files {
-            let fname = p.file_name().unwrap().to_string_lossy().to_string();
-            let t_pre = Instant::now();
-            let pre_res = preprocess_image_rust(&p);
-            let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-
-            match pre_res {
-                Err(e) => {
-                    image_results.push(ImageBenchResult {
-                        filename: fname,
-                        width: 0,
-                        height: 0,
-                        preprocess_ms: round3(pre_ms),
-                        infer_ms: 0.0,
-                        dim: 0,
-                        raw_norm: 0.0,
-                        l2_norm_after: 0.0,
-                        cosine_same_tensor_vs_pytorch: None,
-                        cosine_e2e_vs_pytorch: None,
-                        max_abs_diff_same_tensor: None,
-                        error: Some(format!("{:#}", e)),
-                    });
-                }
-                Ok((w, h, rust_tensor)) => {
-                    let t_inf = Instant::now();
-                    let inf_res = run_vision(plan, &rust_tensor);
-                    let inf_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
-
-                    match inf_res {
-                        Err(e) => {
-                            image_results.push(ImageBenchResult {
-                                filename: fname,
-                                width: w,
-                                height: h,
-                                preprocess_ms: round3(pre_ms),
-                                infer_ms: round3(inf_ms),
-                                dim: 0,
-                                raw_norm: 0.0,
-                                l2_norm_after: 0.0,
-                                cosine_same_tensor_vs_pytorch: None,
-                                cosine_e2e_vs_pytorch: None,
-                                max_abs_diff_same_tensor: None,
-                                error: Some(format!("{:#}", e)),
-                            });
+        let t_vis_all = Instant::now();
+        if args.threads > 1 && args.ref_json.is_none() {
+            let n_threads = args.threads.min(files.len().max(1));
+            println!(
+                "[RUN] Vision inference on {} images ({} threads)...",
+                files.len(),
+                n_threads
+            );
+            let idx_counter = std::sync::atomic::AtomicUsize::new(0);
+            let out_mu = std::sync::Mutex::new(Vec::<(usize, ImageBenchResult, Option<(String, Vec<f32>)>)>::with_capacity(files.len()));
+            std::thread::scope(|s| {
+                for _ in 0..n_threads {
+                    let plan_ref = plan.clone();
+                    let files_ref = &files;
+                    let counter_ref = &idx_counter;
+                    let out_ref = &out_mu;
+                    s.spawn(move || loop {
+                        let i = counter_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= files_ref.len() {
+                            break;
                         }
-                        Ok(raw_feat) => {
-                            let (norm_feat, raw_n) = l2_normalize(&raw_feat);
-                            let after_n = l2_norm(&norm_feat);
-
-                            let mut cos_e2e = None;
-                            let mut cos_same = None;
-                            let mut mad_same = None;
-
-                            if let Some(ref_im) = ref_img_map.get(&fname) {
-                                cos_e2e = Some(round6(cosine_sim(&norm_feat, &ref_im.embedding_norm)));
-                                if let Ok(py_tensor) = load_f32_bin(Path::new(&ref_im.tensor_file)) {
-                                    if let Ok(same_raw) = run_vision(plan, &py_tensor) {
-                                        let (same_norm, _) = l2_normalize(&same_raw);
-                                        cos_same = Some(round6(cosine_sim(&same_norm, &ref_im.embedding_norm)));
-                                        mad_same = Some(round6(max_abs_diff(&same_norm, &ref_im.embedding_norm)));
+                        let p = &files_ref[i];
+                        let fname = p.file_name().unwrap().to_string_lossy().to_string();
+                        let t_pre = Instant::now();
+                        let pre_res = preprocess_image_path(p, None);
+                        let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+                        let item = match pre_res {
+                            Err(e) => (
+                                i,
+                                ImageBenchResult {
+                                    filename: fname,
+                                    width: 0,
+                                    height: 0,
+                                    preprocess_ms: round3(pre_ms),
+                                    infer_ms: 0.0,
+                                    dim: 0,
+                                    raw_norm: 0.0,
+                                    l2_norm_after: 0.0,
+                                    cosine_same_tensor_vs_pytorch: None,
+                                    cosine_e2e_vs_pytorch: None,
+                                    max_abs_diff_same_tensor: None,
+                                    error: Some(format!("{:#}", e)),
+                                },
+                                None,
+                            ),
+                            Ok((w, h, rust_tensor)) => {
+                                let t_inf = Instant::now();
+                                let inf_res = run_vision(&plan_ref, &rust_tensor);
+                                let inf_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
+                                match inf_res {
+                                    Err(e) => (
+                                        i,
+                                        ImageBenchResult {
+                                            filename: fname,
+                                            width: w,
+                                            height: h,
+                                            preprocess_ms: round3(pre_ms),
+                                            infer_ms: round3(inf_ms),
+                                            dim: 0,
+                                            raw_norm: 0.0,
+                                            l2_norm_after: 0.0,
+                                            cosine_same_tensor_vs_pytorch: None,
+                                            cosine_e2e_vs_pytorch: None,
+                                            max_abs_diff_same_tensor: None,
+                                            error: Some(format!("{:#}", e)),
+                                        },
+                                        None,
+                                    ),
+                                    Ok(raw_feat) => {
+                                        let (norm_feat, raw_n) = l2_normalize(&raw_feat);
+                                        let after_n = l2_norm(&norm_feat);
+                                        (
+                                            i,
+                                            ImageBenchResult {
+                                                filename: fname.clone(),
+                                                width: w,
+                                                height: h,
+                                                preprocess_ms: round3(pre_ms),
+                                                infer_ms: round3(inf_ms),
+                                                dim: raw_feat.len(),
+                                                raw_norm: round6(raw_n),
+                                                l2_norm_after: round6(after_n),
+                                                cosine_same_tensor_vs_pytorch: None,
+                                                cosine_e2e_vs_pytorch: None,
+                                                max_abs_diff_same_tensor: None,
+                                                error: None,
+                                            },
+                                            Some((fname, norm_feat)),
+                                        )
                                     }
                                 }
                             }
+                        };
+                        out_ref.lock().unwrap().push(item);
+                    });
+                }
+            });
+            let mut collected = out_mu.into_inner().unwrap();
+            collected.sort_by_key(|x| x.0);
+            for (_, res, emb_opt) in collected {
+                image_results.push(res);
+                if let Some(e) = emb_opt {
+                    image_embs_e2e.push(e);
+                }
+            }
+        } else {
+            println!("[RUN] Vision inference on {} images...", files.len());
 
-                            image_embs_e2e.push((fname.clone(), norm_feat));
-                            image_results.push(ImageBenchResult {
-                                filename: fname,
-                                width: w,
-                                height: h,
-                                preprocess_ms: round3(pre_ms),
-                                infer_ms: round3(inf_ms),
-                                dim: raw_feat.len(),
-                                raw_norm: round6(raw_n),
-                                l2_norm_after: round6(after_n),
-                                cosine_same_tensor_vs_pytorch: cos_same,
-                                cosine_e2e_vs_pytorch: cos_e2e,
-                                max_abs_diff_same_tensor: mad_same,
-                                error: None,
-                            });
+            for p in files {
+                let fname = p.file_name().unwrap().to_string_lossy().to_string();
+                let t_pre = Instant::now();
+                let pre_res = preprocess_image_path(&p, None);
+                let pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+                match pre_res {
+                    Err(e) => {
+                        image_results.push(ImageBenchResult {
+                            filename: fname,
+                            width: 0,
+                            height: 0,
+                            preprocess_ms: round3(pre_ms),
+                            infer_ms: 0.0,
+                            dim: 0,
+                            raw_norm: 0.0,
+                            l2_norm_after: 0.0,
+                            cosine_same_tensor_vs_pytorch: None,
+                            cosine_e2e_vs_pytorch: None,
+                            max_abs_diff_same_tensor: None,
+                            error: Some(format!("{:#}", e)),
+                        });
+                    }
+                    Ok((w, h, rust_tensor)) => {
+                        let t_inf = Instant::now();
+                        let inf_res = run_vision(plan, &rust_tensor);
+                        let inf_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
+
+                        match inf_res {
+                            Err(e) => {
+                                image_results.push(ImageBenchResult {
+                                    filename: fname,
+                                    width: w,
+                                    height: h,
+                                    preprocess_ms: round3(pre_ms),
+                                    infer_ms: round3(inf_ms),
+                                    dim: 0,
+                                    raw_norm: 0.0,
+                                    l2_norm_after: 0.0,
+                                    cosine_same_tensor_vs_pytorch: None,
+                                    cosine_e2e_vs_pytorch: None,
+                                    max_abs_diff_same_tensor: None,
+                                    error: Some(format!("{:#}", e)),
+                                });
+                            }
+                            Ok(raw_feat) => {
+                                let (norm_feat, raw_n) = l2_normalize(&raw_feat);
+                                let after_n = l2_norm(&norm_feat);
+
+                                let mut cos_e2e = None;
+                                let mut cos_same = None;
+                                let mut mad_same = None;
+
+                                if let Some(ref_im) = ref_img_map.get(&fname) {
+                                    cos_e2e = Some(round6(cosine_sim(&norm_feat, &ref_im.embedding_norm)));
+                                    if let Ok(py_tensor) = load_f32_bin(Path::new(&ref_im.tensor_file)) {
+                                        if let Ok(same_raw) = run_vision(plan, &py_tensor) {
+                                            let (same_norm, _) = l2_normalize(&same_raw);
+                                            cos_same = Some(round6(cosine_sim(&same_norm, &ref_im.embedding_norm)));
+                                            mad_same = Some(round6(max_abs_diff(&same_norm, &ref_im.embedding_norm)));
+                                        }
+                                    }
+                                }
+
+                                image_embs_e2e.push((fname.clone(), norm_feat));
+                                image_results.push(ImageBenchResult {
+                                    filename: fname,
+                                    width: w,
+                                    height: h,
+                                    preprocess_ms: round3(pre_ms),
+                                    infer_ms: round3(inf_ms),
+                                    dim: raw_feat.len(),
+                                    raw_norm: round6(raw_n),
+                                    l2_norm_after: round6(after_n),
+                                    cosine_same_tensor_vs_pytorch: cos_same,
+                                    cosine_e2e_vs_pytorch: cos_e2e,
+                                    max_abs_diff_same_tensor: mad_same,
+                                    error: None,
+                                });
+                            }
                         }
                     }
                 }
             }
         }
+        vision_wall_ms = t_vis_all.elapsed().as_secs_f64() * 1000.0;
     }
 
     let mut text_results = Vec::new();
@@ -737,7 +676,7 @@ fn main() -> Result<()> {
                     if i >= files_ref.len() {
                         break;
                     }
-                    if let Ok((_, _, tensor)) = preprocess_image_rust(&files_ref[i]) {
+                    if let Ok((_, _, tensor)) = preprocess_image_path(&files_ref[i], None) {
                         let _ = run_vision(&plan_ref, &tensor);
                     }
                 });
@@ -851,6 +790,86 @@ fn main() -> Result<()> {
     if let Some(ref out_p) = args.out_json {
         fs::write(out_p, serde_json::to_string_pretty(&report)?)?;
         println!("[SAVED] {}", out_p.display());
+    }
+
+    if let Some(ref cal_p) = args.calibrate_json {
+        let mut cal_queries = Vec::new();
+        for (txt, tvec) in &text_embs {
+            let mut scored: Vec<TopKItem> = image_embs_e2e
+                .iter()
+                .map(|(fname, ivec)| TopKItem {
+                    filename: fname.clone(),
+                    cosine: round6(cosine_sim(ivec, tvec)),
+                })
+                .collect();
+            scored.sort_by(|a, b| b.cosine.partial_cmp(&a.cosine).unwrap());
+            let n = scored.len();
+            let desc_scores: Vec<f64> = scored.iter().map(|s| s.cosine).collect();
+            let mut asc_scores = desc_scores.clone();
+            asc_scores.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let mean = if n > 0 {
+                desc_scores.iter().sum::<f64>() / n as f64
+            } else {
+                0.0
+            };
+            let var = if n > 0 {
+                desc_scores
+                    .iter()
+                    .map(|x| (x - mean) * (x - mean))
+                    .sum::<f64>()
+                    / n as f64
+            } else {
+                0.0
+            };
+            let at_rank = |r: usize| -> f64 {
+                desc_scores
+                    .get(r.saturating_sub(1))
+                    .copied()
+                    .unwrap_or_else(|| desc_scores.last().copied().unwrap_or(0.0))
+            };
+            cal_queries.push(QueryCalibrationStats {
+                query: txt.clone(),
+                count: n,
+                top1: round6(at_rank(1)),
+                top3: round6(at_rank(3)),
+                top5: round6(at_rank(5)),
+                top10: round6(at_rank(10)),
+                top20: round6(at_rank(20)),
+                p95: round6(percentile_sorted_asc(&asc_scores, 0.95)),
+                p90: round6(percentile_sorted_asc(&asc_scores, 0.90)),
+                p75: round6(percentile_sorted_asc(&asc_scores, 0.75)),
+                p50: round6(percentile_sorted_asc(&asc_scores, 0.50)),
+                p25: round6(percentile_sorted_asc(&asc_scores, 0.25)),
+                min: round6(asc_scores.first().copied().unwrap_or(0.0)),
+                mean: round6(mean),
+                std_dev: round6(var.sqrt()),
+                top20_items: scored.into_iter().take(20).collect(),
+                all_scores_desc: desc_scores,
+            });
+        }
+        let cal_report = CalibrationReport {
+            vision_model: args.vision.as_ref().map(|p| p.display().to_string()),
+            text_model: args.text.as_ref().map(|p| p.display().to_string()),
+            thumbs_dir: args.thumbs.as_ref().map(|p| p.display().to_string()),
+            image_count: report.image_count,
+            image_succeeded: report.image_succeeded,
+            threads: args.threads,
+            wall_ms: round3(vision_wall_ms),
+            queries: cal_queries,
+        };
+        println!("\n=== CALIBRATION SUMMARY ({} images) ===", cal_report.image_succeeded);
+        println!("query | top1 | top3 | top10 | p90 | p50 | mean | std");
+        for q in &cal_report.queries {
+            println!(
+                "{} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4}",
+                q.query, q.top1, q.top3, q.top10, q.p90, q.p50, q.mean, q.std_dev
+            );
+        }
+        if let Some(parent) = cal_p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(cal_p, serde_json::to_string_pretty(&cal_report)?)?;
+        println!("[SAVED CALIBRATION] {}", cal_p.display());
     }
 
     Ok(())

@@ -5,7 +5,13 @@ import * as api from "@/services/api";
 import { useLibrary } from "@/stores/library";
 import { PhotoGrid } from "@/components/PhotoGrid";
 import { InfoPanel } from "@/components/InfoPanel";
+import { SemanticIndexCard } from "@/components/SemanticIndexCard";
 import { extractErrorMessage } from "@/utils/importFeedback";
+import {
+  describeSemanticQueryStatus,
+  extractSemanticMatch,
+  formatSemanticBadge,
+} from "@/utils/semanticIndex";
 import {
   applyRelaxHint,
   buildFilterChips,
@@ -300,6 +306,36 @@ export function SearchPage() {
     () => new Map(liveHits.map((h) => [h.photo.id, h])),
     [liveHits],
   );
+  const semanticBadgeByPhotoId = useMemo(() => {
+    const map = new Map<
+      number,
+      { label: string; title: string; tone: "emerald" | "sky" | "amber" }
+    >();
+    for (const hit of liveHits) {
+      const sem = extractSemanticMatch(hit.match_reasons);
+      if (sem) {
+        const badge = formatSemanticBadge(sem);
+        map.set(hit.photo.id, {
+          label: badge.label,
+          title: badge.title,
+          tone: badge.tone,
+        });
+      }
+    }
+    return map;
+  }, [liveHits]);
+  const semanticStatusInfo = useMemo(
+    () =>
+      response
+        ? describeSemanticQueryStatus(
+            response.semantic_status,
+            semanticText,
+            Boolean(response.semantic_low_confidence),
+            response.semantic_low_confidence_reason ?? null,
+          )
+        : null,
+    [response, semanticText],
+  );
 
   // 时间轴分组（复用 utils/timeline.ts）
   const { groups: timelineGroups, yearSections } = useMemo(
@@ -332,6 +368,17 @@ export function SearchPage() {
     if (selectedPhotoIds.length !== 1) return null;
     return hitById.get(selectedPhotoIds[0]) ?? null;
   }, [hitById, selectedPhotoIds]);
+
+  const handleSemanticIndexComplete = useCallback(() => {
+    if (!hasActiveSearchCriteria(filters, semanticText) && !queryParam) return;
+    void runSearch({
+      query: queryParam,
+      overrideFilters: filtersDirty ? filters : null,
+      overrideSemantic: filtersDirty ? semanticText : null,
+      nextSort: sort,
+      recordHistory: false,
+    });
+  }, [filters, filtersDirty, queryParam, runSearch, semanticText, sort]);
 
   const chips = useMemo(
     () => buildFilterChips(filters, semanticText),
@@ -488,24 +535,39 @@ export function SearchPage() {
             </div>
           )}
 
-          {/* Phase S1 语义通道说明提示（可关闭，不阻断关键词结果） */}
-          {response &&
-            response.semantic_status.status === "model_missing" &&
-            !dismissSemanticBanner && (
-              <div className="mt-2.5 flex items-center justify-between gap-3 rounded-lg border border-sky-400/25 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-100/90">
-                <span>
-                  ✦ 当前已通过文件名 / 标签 / 地名 / 人物关键词检索「{semanticText}」；本地画面语义理解（Chinese-CLIP RN50）将在下一阶段启用。
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setDismissSemanticBanner(true)}
-                  aria-label="关闭语义提示"
-                  className="shrink-0 opacity-70 hover:opacity-100"
-                >
-                  ✕
-                </button>
-              </div>
-            )}
+          {/* 语义检索通道状态提示（模型未就绪 / 损坏 / 部分索引 / 低置信度降级 / 异常降级） */}
+          {semanticStatusInfo?.banner && !dismissSemanticBanner && (
+            <div
+              role={response?.semantic_low_confidence ? "status" : undefined}
+              data-semantic-low-confidence={response?.semantic_low_confidence ? "true" : "false"}
+              className={clsx(
+                "mt-2.5 flex items-center justify-between gap-3 rounded-lg border px-3 py-1.5 text-xs",
+                semanticStatusInfo.pillTone === "red"
+                  ? "border-red-400/35 bg-red-500/10 text-red-200"
+                  : semanticStatusInfo.pillTone === "amber"
+                    ? "border-amber-400/35 bg-amber-500/12 text-amber-100"
+                    : "border-sky-400/25 bg-sky-500/10 text-sky-100/90",
+              )}
+            >
+              <span>✦ {semanticStatusInfo.banner}</span>
+              <button
+                type="button"
+                onClick={() => setDismissSemanticBanner(true)}
+                aria-label="关闭语义提示"
+                className="shrink-0 opacity-70 hover:opacity-100"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
+          {/* 搜索页语义索引状态卡（离线模型未就绪时温和提示，不报错） */}
+          <div className="mt-2.5">
+            <SemanticIndexCard
+              variant="compact"
+              onIndexComplete={handleSemanticIndexComplete}
+            />
+          </div>
         </section>
 
         {/* 2. 结果工具栏（计数 + 网格/时间轴切换 + 排序） */}
@@ -536,6 +598,25 @@ export function SearchPage() {
                   >
                     {response.fts_enabled ? "FTS5" : "LIKE"}
                   </span>
+                  {semanticStatusInfo?.pill && (
+                    <span
+                      className={clsx(
+                        "rounded border px-1.5 py-0.5 font-mono text-[10px]",
+                        semanticStatusInfo.pillTone === "emerald" &&
+                          "border-emerald-400/40 bg-emerald-500/10 text-emerald-200",
+                        semanticStatusInfo.pillTone === "gold" &&
+                          "border-gold/40 bg-gold/10 text-gold",
+                        semanticStatusInfo.pillTone === "amber" &&
+                          "border-amber-400/40 bg-amber-500/10 text-amber-200",
+                        semanticStatusInfo.pillTone === "red" &&
+                          "border-red-400/40 bg-red-500/10 text-red-200",
+                        semanticStatusInfo.pillTone === "muted" &&
+                          "border-[var(--border)] text-moon-muted/70",
+                      )}
+                    >
+                      {semanticStatusInfo.pill}
+                    </span>
+                  )}
                 </>
               ) : null}
             </div>
@@ -613,7 +694,7 @@ export function SearchPage() {
               <div>
                 <h2 className="font-serif text-xl text-moon">探索你的时间记忆</h2>
                 <p className="mt-1 text-xs text-moon-muted">
-                  支持自然中文组合检索：时间 · 地点 · 人物 · 相机 · 收藏 · 标签与文件名
+                  支持自然中文组合检索：时间 · 地点 · 人物 · 相机 · 收藏 · 画面内容（猫 / 火锅 / 海边日落）
                 </p>
               </div>
 
@@ -718,6 +799,7 @@ export function SearchPage() {
               <PhotoGrid
                 photos={resultPhotos}
                 grouped={false}
+                badgeByPhotoId={semanticBadgeByPhotoId}
                 onOpen={openPlayer}
               />
             </div>
@@ -788,6 +870,7 @@ export function SearchPage() {
                 <PhotoGrid
                   photos={displayedTimelinePhotos}
                   grouped
+                  badgeByPhotoId={semanticBadgeByPhotoId}
                   onOpen={openPlayer}
                 />
               </div>

@@ -5,6 +5,37 @@
 
 ---
 
+## 2026-12-12 · 智能搜索 S2.1/S2.2：语义索引与文字搜图上线（RN50 FP16 随包，纯 Rust 推理）
+
+### 做了什么
+
+- `src-tauri/src/search/`：`encoder.rs`（`tract-onnx 0.23` 双塔推理 + 纯 Rust WordPiece，复用冒烟实现，`tools/clip-smoke` 里那份重复代码已抽走）、`model_store.rs`（模型解析：`TIME_REEL_SEARCH_MODEL_DIR` → `<exe同目录>/models/` → `$RESOURCE/models/` → `%APPDATA%\...\models\search\cn-clip-rn50\`，逐文件校验字节数 + BLAKE3）、`indexer.rs`（`SemanticIndexCoordinator`：并发 `(cpus/2).clamp(1,4)`、`catch_unwind` 单图隔离、优先 640px `thumb_path`、HEIC 解不出记 `skipped`、断点续跑、批量事务落库 + 内存热更新）、`vector_index.rs`（内存 f16 缓存 + 余弦 Top-K）
+- 向量写入 S1 建好的 `photo_embeddings`，按 `(model_id='cn-clip-rn50', model_version)` 严格隔离
+- 检索：结构化预过滤收窄候选集 → 候选集内算余弦 → 融合打分 + `MatchReason::Semantic`；阈值策略改为 **Top-K 150 + 相对容差 Δ=0.035 + 绝对底线 0.25**，结构化条件已收窄到 ≤40 张时不截断，全部低于底线或 `best<0.465` 时降级为「最接近的 20 张 + 低置信度」
+- UI：设置页/搜索页语义索引状态卡（未启用/索引中 done-total/暂停/取消/重建）、卡片角标改为 **高匹配 / 中匹配 / 弱相关 / 最接近 #n**（不再显示会误导的「画面 43%」），InfoPanel 保留原始余弦供排障
+- 分发：FP16 权重存储版双塔（视觉 73.10 MiB + 文本 73.85 MiB）随便携包放 `发布-Windows/models/`，词表 109 KB 内嵌二进制
+
+### 为什么这么定
+
+- **单一阈值实测两头失灵**（`docs/search-s2-calibration.md`）：300 张跨相册真实缩略图上，15 条查询 p50 分布 0.3996–0.4792，「猫」p50 0.4130 → `>=0.44` 返回 0 张；「人像」p50 0.4792 → 放行 274 张（占 91%）。这是 CLIP 锥效应 + 查询基线漂移，不能用一个绝对数
+- 相对 margin 自适应：花 3 张、日落 17、海边日落 19、海边 31、城市 35、人像 77、夜景 86，全部命中真实题材
+- INT8 实测不提速（tract 支持量化算子但 138–154 ms 与 FP32 持平）且精度崩（per-tensor 视觉余弦 0.70），故用 FP16 存储 + FP32 计算
+
+### 怎么验证的
+
+- Linux 独立 crate `search-verify`：**15 passed**（含 300 张真实模型标定回归，16.5 s；编码器 FP16 vs FP32 视觉余弦 0.999995、文本 1.000000；取消→续跑不重算、单图 panic 隔离、`model_version` 隔离、模型缺失/损坏降级）
+- 前端：`build:web` 退出码 0，`vitest` **11 文件 105 条**通过
+- Windows 真实 crate：`cargo test` **59 passed / 0 failed**，release 构建通过
+- 300 张集真实检索抽查：日落/海边/夜景/城市/人像/美食/花 Top-3 全是真实对应题材；库中确实没有猫/狗/键盘照片，故这三类正确触发低置信度降级（不谎称高匹配）
+
+### 遗留与风险
+
+- 库中缺失的主体偶尔越过 0.465 门槛被标「中匹配」（如「宇宙飞船」best 0.4735 命中星空穹顶、「恐龙化石」best 0.4820 命中铜虎符）——CLIP 固有局限，后续可加 z-score 门槛（花那张 z=+5.11 说明可区分）
+- 语义索引默认需用户手点一次（919 张约 45 秒–2 分钟），未做「导入后自动索引」
+- 阈值常量是按用户这批库标的，换库（大量美食/宠物照）后应重标
+
+---
+
 ## 2026-12-12 · 智能搜索 S2.0 冒烟门禁：`tract-onnx 0.23` 跑通 Chinese-CLIP RN50
 
 ### 做了什么

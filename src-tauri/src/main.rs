@@ -41,11 +41,51 @@ fn main() {
             let pool = tauri::async_runtime::block_on(db::init(&db_path))?;
             let scan_lock = Arc::new(AtomicBool::new(false));
             let auto_tag_coord = Arc::new(commands::AutoTagCoordinator::new());
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            let resource_dir = app.path().resource_dir().ok();
+            let semantic_paths = search::ModelSearchPaths::from_runtime(
+                exe_dir.as_deref(),
+                resource_dir.as_deref(),
+                &app_data,
+            );
+            let semantic_coord = Arc::new(search::SemanticIndexCoordinator::new(semantic_paths));
+
             app.manage(AppState { pool: pool.clone() });
             app.manage(commands::ScanLock(scan_lock.clone()));
             app.manage(auto_tag_coord.clone());
             app.manage(Arc::new(face_scan::FaceScanCoordinator::new()));
+            app.manage(semantic_coord.clone());
             tracing::info!("database ready at {}", db_path.display());
+
+            // 启动时后台校验离线语义模型完整性（字节数 + BLAKE3）；缺失或损坏自动关闭语义通道，绝不阻断启动
+            let semantic_for_startup = semantic_coord.clone();
+            tauri::async_runtime::spawn(async move {
+                match tauri::async_runtime::spawn_blocking(move || {
+                    semantic_for_startup.refresh_model_verification()
+                })
+                .await
+                {
+                    Ok(res) if res.is_ready() => {
+                        tracing::info!(
+                            "semantic model verified ready: source={:?} dir={:?}",
+                            res.source,
+                            res.active_dir
+                        );
+                    }
+                    Ok(res) => {
+                        tracing::warn!(
+                            "semantic model unavailable (semantic channel disabled; structured/FTS5 unaffected): state={:?} err={:?}",
+                            res.state,
+                            res.error
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!("semantic model startup verification failed: {e}");
+                    }
+                }
+            });
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -166,6 +206,12 @@ fn main() {
             commands::add_tag_to_person_photos,
             commands::parse_search_query,
             commands::search_photos,
+            commands::get_search_index_status,
+            commands::start_search_index,
+            commands::pause_search_index,
+            commands::cancel_search_index,
+            commands::download_search_models,
+            commands::update_search_settings,
             commands::get_search_suggestions,
             commands::list_search_history,
             commands::list_person_aliases,

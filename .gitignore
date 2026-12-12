@@ -37,5 +37,12 @@ Thumbs.db
 发布-Windows/*.exe
 发布-Windows/*.dll
 
-# 搜索验证 crate 的构建产物
+# 搜索验证 crate 与冒烟工具的构建产物
 src-tauri/search-verify/target/
+tools/clip-smoke/target/
+
+# 语义模型权重（禁止入库，发布打包时从离线目录拷贝）
+*.onnx
+*.pt
+发布-Windows/models/*.onnx
+src-tauri/models/*.onnx

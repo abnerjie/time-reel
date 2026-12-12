@@ -25,7 +25,8 @@ use crate::ops;
 use crate::scanner;
 use crate::search::{
     self, ParsedSearchQuery, PersonAlias, SearchEngine, SearchRequest, SearchResponse,
-    SearchSuggestions,
+    SearchSuggestions, SemanticIndexCoordinator, SemanticIndexProgress, SemanticIndexReport,
+    SemanticIndexStatus, SemanticProgressFn, SemanticSettingsPatch,
 };
 use crate::AppState;
 
@@ -130,6 +131,7 @@ pub(crate) fn spawn_background_auto_tag(
             if let Err(e) = search::sync_photos_fts(&pool, None).await {
                 tracing::warn!("后台自动分类后刷新 FTS 索引失败（不影响导入）: {e:#}");
             }
+            maybe_spawn_incremental_semantic_index(app.clone(), pool.clone());
         }
         let _ = app.emit(
             "autotag://complete",
@@ -1133,6 +1135,9 @@ pub async fn trash_photos(
         if let Err(e) = search::delete_photos_from_fts(&state.pool, &removed_ids).await {
             tracing::warn!("删除照片后清理 FTS 索引失败（不影响删除）: {e:#}");
         }
+        if let Some(sem) = app.try_state::<Arc<SemanticIndexCoordinator>>() {
+            sem.remove_photo_ids(&removed_ids);
+        }
     }
 
     // 3. 仅在 DB 删除成功后，清理 thumbs 目录内的对应缩略图与预览图文件
@@ -1288,6 +1293,7 @@ pub async fn auto_tag_library(
             if let Err(e) = search::sync_photos_fts(&state.pool, None).await {
                 tracing::warn!("自动分类后刷新 FTS 索引失败（不影响分类结果）: {e:#}");
             }
+            maybe_spawn_incremental_semantic_index(app.clone(), state.pool.clone());
             let _ = app.emit(
                 "autotag://complete",
                 AutoTagCompleteEvent {
@@ -1502,7 +1508,52 @@ pub async fn add_tag_to_person_photos(
     Ok(res)
 }
 
-// ───────────────────────── 智能搜索（Phase S1：结构化 + FTS5/LIKE） ─────────────────────────
+// ───────────────────────── 智能搜索（Phase S1 + S2.1：结构化 + FTS5/LIKE + 语义索引） ─────────────────────────
+
+/// 新照片导入或自动分类合并后，若已开启自动索引且模型就绪，则在后台增量补齐未索引照片
+fn maybe_spawn_incremental_semantic_index(app: AppHandle, pool: SqlitePool) {
+    let Some(coord_state) = app.try_state::<Arc<SemanticIndexCoordinator>>() else {
+        return;
+    };
+    let coord = coord_state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let settings = search::load_semantic_settings(&pool).await;
+        if !settings.enabled || !settings.auto_index_on_import {
+            return;
+        }
+        if !coord.model_resolution().is_ready() {
+            return;
+        }
+        let model_id = coord.active_model_id();
+        let model_version = coord.active_model_version();
+        let pending = match search::query_semantic_stats(
+            &pool,
+            &model_id,
+            model_version,
+            search::MAX_RETRY_COUNT,
+        )
+        .await
+        {
+            Ok(s) => s.photo_pending,
+            Err(_) => return,
+        };
+        if pending <= 0 {
+            return;
+        }
+        if !coord.try_start() {
+            return;
+        }
+        tracing::info!("检测到 {pending} 张新照片待建立语义索引，开始后台增量补齐");
+        let app_emit = app.clone();
+        let emit: SemanticProgressFn = Arc::new(move |p: &SemanticIndexProgress| {
+            let _ = app_emit.emit("search://index-progress", p.clone());
+        });
+        let report: SemanticIndexReport =
+            search::run_semantic_index(pool, coord.clone(), false, emit).await;
+        coord.finish();
+        let _ = app.emit("search://index-complete", report);
+    });
+}
 
 /// 解析自然语言搜索词为结构化条件与残余关键词（供顶栏实时预览与筛选芯片初始化）
 #[tauri::command]
@@ -1517,15 +1568,186 @@ pub async fn parse_search_query(
         .map_err(|e| e.to_string())
 }
 
-/// 执行智能搜索（支持原始自然语言或用户编辑筛选芯片后的结构化条件）
+/// 执行智能搜索（结构化硬过滤 + FTS5/LIKE + Chinese-CLIP 语义向量召回）
 #[tauri::command]
 pub async fn search_photos(
     req: SearchRequest,
     state: State<'_, AppState>,
+    semantic: State<'_, Arc<SemanticIndexCoordinator>>,
 ) -> Result<SearchResponse, String> {
     let engine = SearchEngine::new();
     engine
-        .search(&state.pool, &req)
+        .search_with_semantic(&state.pool, &req, Some(semantic.inner().as_ref()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 查询语义索引状态（模型完整性、进度、统计、设置项）
+#[tauri::command]
+pub async fn get_search_index_status(
+    reverify: Option<bool>,
+    state: State<'_, AppState>,
+    semantic: State<'_, Arc<SemanticIndexCoordinator>>,
+) -> Result<SemanticIndexStatus, String> {
+    let do_reverify = reverify.unwrap_or(false);
+    if do_reverify {
+        let coord = semantic.inner().clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || coord.refresh_model_verification())
+            .await;
+    }
+    semantic
+        .build_status(&state.pool, false)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 启动（或继续 / 重建）后台语义索引；进度走 `search://index-progress`，完成发 `search://index-complete`
+#[tauri::command]
+pub async fn start_search_index(
+    rebuild: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    semantic: State<'_, Arc<SemanticIndexCoordinator>>,
+) -> Result<SemanticIndexStatus, String> {
+    let rebuild = rebuild.unwrap_or(false);
+    let coord = semantic.inner().clone();
+
+    // 若当前尚未就绪，先在后台线程快速复验一次（用户可能刚手动放入了模型文件）
+    if !coord.model_resolution().is_ready() {
+        let c = coord.clone();
+        let verified = tauri::async_runtime::spawn_blocking(move || c.refresh_model_verification())
+            .await
+            .map_err(|e| format!("模型校验线程异常：{e}"))?;
+        if !verified.is_ready() {
+            return Err(verified
+                .error
+                .unwrap_or_else(|| "模型文件缺失或损坏，无法启动语义索引".into()));
+        }
+    }
+
+    if !coord.try_start() {
+        return Err("语义索引或模型下载正在进行中".into());
+    }
+
+    // 用户手动开启一次索引后，自动开启语义通道与后续新导入自动增量补齐
+    let _ = search::write_setting(&state.pool, search::SETTING_SEMANTIC_ENABLED, "1").await;
+    let _ = search::write_setting(&state.pool, search::SETTING_AUTO_INDEX_ON_IMPORT, "1").await;
+
+    let pool = state.pool.clone();
+    let app_for_task = app.clone();
+    let coord_for_task = coord.clone();
+    tauri::async_runtime::spawn(async move {
+        let app_emit = app_for_task.clone();
+        let emit: SemanticProgressFn = Arc::new(move |p: &SemanticIndexProgress| {
+            let _ = app_emit.emit("search://index-progress", p.clone());
+        });
+        let report = search::run_semantic_index(pool, coord_for_task.clone(), rebuild, emit).await;
+        coord_for_task.finish();
+        let _ = app_for_task.emit("search://index-complete", report);
+    });
+
+    let mut status = coord
+        .build_status(&state.pool, false)
+        .await
+        .map_err(|e| e.to_string())?;
+    status.running = true;
+    status.paused = false;
+    Ok(status)
+}
+
+/// 暂停后台语义索引：在途照片完成后安全落库并释放视觉模型，下次点「继续索引」无缝续跑
+#[tauri::command]
+pub async fn pause_search_index(
+    semantic: State<'_, Arc<SemanticIndexCoordinator>>,
+) -> Result<(), String> {
+    semantic.request_pause();
+    Ok(())
+}
+
+/// 取消后台语义索引或模型下载：保留已落库向量，安全停止任务
+#[tauri::command]
+pub async fn cancel_search_index(
+    semantic: State<'_, Arc<SemanticIndexCoordinator>>,
+) -> Result<(), String> {
+    semantic.request_cancel();
+    Ok(())
+}
+
+/// 可选的可配置 URL 兜底下载模型（默认关闭，仅当用户显式配置了 base_url 时才联网下载）
+#[tauri::command]
+pub async fn download_search_models(
+    base_url: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    semantic: State<'_, Arc<SemanticIndexCoordinator>>,
+) -> Result<SemanticIndexStatus, String> {
+    let coord = semantic.inner().clone();
+    let settings = search::load_semantic_settings(&state.pool).await;
+
+    let resolved_url = base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or(settings.download_base_url);
+
+    let Some(url) = resolved_url else {
+        return Err(
+            "当前未配置模型下载 URL：语义模型默认随软件便携包离线分发（位于程序目录/models/）。请先配置镜像基础 URL，或将两个 ONNX 文件手动放入模型目录。"
+                .into(),
+        );
+    };
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("模型下载 URL 必须以 http:// 或 https:// 开头".into());
+    }
+
+    // 持久化用户填入的 URL 方便下次复用
+    if base_url.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        let _ = search::write_setting(
+            &state.pool,
+            search::model_store::SETTING_DOWNLOAD_BASE_URL,
+            &url,
+        )
+        .await;
+    }
+
+    if !coord.try_start() {
+        return Err("语义索引或模型下载正在进行中".into());
+    }
+
+    let pool = state.pool.clone();
+    let app_for_task = app.clone();
+    let coord_for_task = coord.clone();
+    tauri::async_runtime::spawn(async move {
+        let app_emit = app_for_task.clone();
+        let emit: SemanticProgressFn = Arc::new(move |p: &SemanticIndexProgress| {
+            let _ = app_emit.emit("search://index-progress", p.clone());
+        });
+        let report = search::run_model_download(pool, coord_for_task.clone(), url, emit).await;
+        coord_for_task.finish();
+        let _ = app_for_task.emit("search://index-complete", report);
+    });
+
+    let mut status = coord
+        .build_status(&state.pool, false)
+        .await
+        .map_err(|e| e.to_string())?;
+    status.running = true;
+    Ok(status)
+}
+
+/// 更新语义搜索设置（启用开关、导入自动增量、相似度阈值、可选下载源 URL）
+#[tauri::command]
+pub async fn update_search_settings(
+    patch: SemanticSettingsPatch,
+    state: State<'_, AppState>,
+    semantic: State<'_, Arc<SemanticIndexCoordinator>>,
+) -> Result<SemanticIndexStatus, String> {
+    search::apply_semantic_settings_patch(&state.pool, &patch)
+        .await
+        .map_err(|e| e.to_string())?;
+    semantic
+        .build_status(&state.pool, false)
         .await
         .map_err(|e| e.to_string())
 }

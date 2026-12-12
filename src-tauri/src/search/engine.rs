@@ -9,11 +9,20 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use crate::models::PhotoSummary;
 
 use super::fts;
+use super::indexer::{
+    load_semantic_settings, SemanticIndexCoordinator, DEFAULT_HIGH_SIMILARITY,
+    DEFAULT_LOW_CONFIDENCE_BEST_SIM, DEFAULT_MIN_SIMILARITY, DEFAULT_RELATIVE_MARGIN,
+    DEFAULT_SEMANTIC_TOP_K, LOW_CONFIDENCE_FALLBACK_K,
+};
+use super::model_store::ModelReadyState;
 use super::parser::{QueryParser, RuleQueryParser, SearchDictionary, LOCATION_TAG_PREFIX};
 use super::types::{
     FacetCount, MatchReason, ParsedSearchQuery, PersonAlias, PersonFilter, RelaxHint, SearchHit,
-    SearchRequest, SearchResponse, SearchSort, SearchSuggestions, SemanticQueryStatus,
-    StructuredFilters, TagFilter,
+    SearchRequest, SearchResponse, SearchSort, SearchSuggestions, SemanticConfidence,
+    SemanticQueryStatus, StructuredFilters, TagFilter,
+};
+use super::vector_index::{
+    classify_semantic_confidence, select_semantic_candidates, SemanticSelectionPolicy, VectorIndex,
 };
 
 const DEFAULT_SEARCH_LIMIT: i64 = 500;
@@ -73,13 +82,25 @@ impl SearchEngine {
         Ok(self.parser.parse(raw_query, &dict, now))
     }
 
-    /// 执行搜索（支持原始自然语言，也支持用户删改芯片后的结构化条件）
+    /// 执行搜索（纯结构化 + FTS5/LIKE，不启用语义通道；保留兼容旧调用与单测）
     pub async fn search(
         &self,
         pool: &SqlitePool,
         req: &SearchRequest,
     ) -> anyhow::Result<SearchResponse> {
-        self.search_at(pool, req, Local::now()).await
+        self.search_with_semantic_at(pool, req, None, Local::now())
+            .await
+    }
+
+    /// 执行混合搜索（结构化硬过滤 + FTS5/LIKE 关键词 + Chinese-CLIP 语义向量召回与融合重排）
+    pub async fn search_with_semantic(
+        &self,
+        pool: &SqlitePool,
+        req: &SearchRequest,
+        semantic: Option<&SemanticIndexCoordinator>,
+    ) -> anyhow::Result<SearchResponse> {
+        self.search_with_semantic_at(pool, req, semantic, Local::now())
+            .await
     }
 
     /// 带固定参考时间的搜索执行（便于单元测试）
@@ -87,6 +108,17 @@ impl SearchEngine {
         &self,
         pool: &SqlitePool,
         req: &SearchRequest,
+        now: DateTime<Local>,
+    ) -> anyhow::Result<SearchResponse> {
+        self.search_with_semantic_at(pool, req, None, now).await
+    }
+
+    /// 带固定参考时间与可选语义协调器的混合搜索执行
+    pub async fn search_with_semantic_at(
+        &self,
+        pool: &SqlitePool,
+        req: &SearchRequest,
+        semantic: Option<&SemanticIndexCoordinator>,
         now: DateTime<Local>,
     ) -> anyhow::Result<SearchResponse> {
         let started = Instant::now();
@@ -142,16 +174,12 @@ impl SearchEngine {
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 fts_enabled,
                 semantic_status: SemanticQueryStatus::NotNeeded,
+                semantic_low_confidence: false,
+                semantic_low_confidence_reason: None,
                 facet_counts: Vec::new(),
                 relax_hints: Vec::new(),
             });
         }
-
-        let semantic_status = if semantic_text.is_some() {
-            SemanticQueryStatus::ModelMissing
-        } else {
-            SemanticQueryStatus::NotNeeded
-        };
 
         // 2. 阶段 1：结构化硬条件过滤
         let structured_ids: Option<HashSet<i64>> = if !filters.is_empty() {
@@ -160,12 +188,12 @@ impl SearchEngine {
         } else {
             None
         };
+        let hard_filter_empty = structured_ids.as_ref().is_some_and(|s| s.is_empty());
 
-        // 3. 阶段 2：关键词通道（当 semantic_text 非空时）
+        // 3. 阶段 2A：关键词通道（FTS5 / LIKE）
         let (keyword_scores, keyword_channel): (Option<HashMap<i64, f32>>, String) =
             if let Some(kw) = semantic_text {
-                // 如果硬条件已经返回空集，直接跳过关键词扫描，进入空结果诊断
-                if structured_ids.as_ref().is_some_and(|s| s.is_empty()) {
+                if hard_filter_empty {
                     (Some(HashMap::new()), "skipped".into())
                 } else {
                     let (map, ch) =
@@ -176,26 +204,465 @@ impl SearchEngine {
                 (None, "none".into())
             };
 
-        // 4. 合并候选 ID 与打分
-        let candidate_scores: HashMap<i64, f32> = match (&structured_ids, &keyword_scores) {
-            (Some(s_ids), Some(kw_map)) => kw_map
-                .iter()
-                .filter(|(pid, _)| s_ids.contains(pid))
-                .map(|(&pid, &sc)| (pid, sc))
-                .collect(),
-            (Some(s_ids), None) => s_ids.iter().map(|&pid| (pid, 1.0_f32)).collect(),
-            (None, Some(kw_map)) => kw_map.clone(),
-            (None, None) => HashMap::new(),
+        let has_keyword_hits = keyword_scores.as_ref().is_some_and(|kw_map| {
+            kw_map.keys().any(|pid| {
+                structured_ids
+                    .as_ref()
+                    .map(|s| s.contains(pid))
+                    .unwrap_or(true)
+            })
+        });
+
+        // 4. 阶段 2B：跨模态语义向量通道（结构化预过滤缩小候选集 → 候选集内算余弦 + Top-K/相对 margin + 空结果降级）
+        struct SemanticChannelOutcome {
+            status: SemanticQueryStatus,
+            /// photo_id -> (cosine_sim, 1-based rank in semantic channel)
+            scores: HashMap<i64, (f32, usize)>,
+            model_id: String,
+            model_version: i64,
+            min_sim: f32,
+            relative_margin: f32,
+            top_k: usize,
+            high_sim: f32,
+            used: bool,
+            low_confidence: bool,
+            low_confidence_reason: Option<String>,
+            /// 全库语义诊断用查询向量（仅在空结果诊断时按需使用）
+            query_vec: Option<Vec<f32>>,
+        }
+
+        let sem_outcome = if let Some(kw) = semantic_text {
+            match semantic {
+                None => SemanticChannelOutcome {
+                    status: SemanticQueryStatus::ModelMissing,
+                    scores: HashMap::new(),
+                    model_id: String::new(),
+                    model_version: 0,
+                    min_sim: DEFAULT_MIN_SIMILARITY,
+                    relative_margin: DEFAULT_RELATIVE_MARGIN,
+                    top_k: DEFAULT_SEMANTIC_TOP_K,
+                    high_sim: DEFAULT_HIGH_SIMILARITY,
+                    used: false,
+                    low_confidence: false,
+                    low_confidence_reason: None,
+                    query_vec: None,
+                },
+                Some(coord) => {
+                    let settings = load_semantic_settings(pool).await;
+                    if !settings.enabled {
+                        SemanticChannelOutcome {
+                            status: SemanticQueryStatus::Disabled,
+                            scores: HashMap::new(),
+                            model_id: coord.active_model_id(),
+                            model_version: coord.active_model_version(),
+                            min_sim: settings.min_similarity,
+                            relative_margin: settings.relative_margin,
+                            top_k: settings.top_k,
+                            high_sim: settings.high_similarity,
+                            used: false,
+                            low_confidence: false,
+                            low_confidence_reason: None,
+                            query_vec: None,
+                        }
+                    } else {
+                        let resolution = coord.model_resolution();
+                        match resolution.state {
+                            ModelReadyState::Missing => SemanticChannelOutcome {
+                                status: SemanticQueryStatus::ModelMissing,
+                                scores: HashMap::new(),
+                                model_id: coord.active_model_id(),
+                                model_version: coord.active_model_version(),
+                                min_sim: settings.min_similarity,
+                                relative_margin: settings.relative_margin,
+                                top_k: settings.top_k,
+                                high_sim: settings.high_similarity,
+                                used: false,
+                                low_confidence: false,
+                                low_confidence_reason: None,
+                                query_vec: None,
+                            },
+                            ModelReadyState::Corrupted => SemanticChannelOutcome {
+                                status: SemanticQueryStatus::ModelCorrupted {
+                                    reason: resolution
+                                        .error
+                                        .unwrap_or_else(|| "模型文件缺失或损坏".into()),
+                                },
+                                scores: HashMap::new(),
+                                model_id: coord.active_model_id(),
+                                model_version: coord.active_model_version(),
+                                min_sim: settings.min_similarity,
+                                relative_margin: settings.relative_margin,
+                                top_k: settings.top_k,
+                                high_sim: settings.high_similarity,
+                                used: false,
+                                low_confidence: false,
+                                low_confidence_reason: None,
+                                query_vec: None,
+                            },
+                            ModelReadyState::Ready => match coord.get_or_create_encoder() {
+                                Err(e) => SemanticChannelOutcome {
+                                    status: SemanticQueryStatus::Error {
+                                        message: format!("{e:#}"),
+                                    },
+                                    scores: HashMap::new(),
+                                    model_id: coord.active_model_id(),
+                                    model_version: coord.active_model_version(),
+                                    min_sim: settings.min_similarity,
+                                    relative_margin: settings.relative_margin,
+                                    top_k: settings.top_k,
+                                    high_sim: settings.high_similarity,
+                                    used: false,
+                                    low_confidence: false,
+                                    low_confidence_reason: None,
+                                    query_vec: None,
+                                },
+                                Ok(encoder) => {
+                                    let model_id = encoder.model_id().to_string();
+                                    let model_version = encoder.model_version();
+                                    let dim = encoder.dim();
+
+                                    let load_res = coord
+                                        .vector_index()
+                                        .ensure_loaded(pool, &model_id, model_version, dim)
+                                        .await;
+
+                                    let total_ok: usize = sqlx::query_scalar::<_, i64>(
+                                        "SELECT COUNT(*) FROM photos WHERE decode_status = 'ok'",
+                                    )
+                                    .fetch_one(pool)
+                                    .await
+                                    .unwrap_or(0)
+                                    .max(0)
+                                        as usize;
+
+                                    match load_res {
+                                        Err(e) => SemanticChannelOutcome {
+                                            status: SemanticQueryStatus::Error {
+                                                message: format!("加载向量缓存失败: {e:#}"),
+                                            },
+                                            scores: HashMap::new(),
+                                            model_id,
+                                            model_version,
+                                            min_sim: settings.min_similarity,
+                                            relative_margin: settings.relative_margin,
+                                            top_k: settings.top_k,
+                                            high_sim: settings.high_similarity,
+                                            used: false,
+                                            low_confidence: false,
+                                            low_confidence_reason: None,
+                                            query_vec: None,
+                                        },
+                                        Ok(0) => SemanticChannelOutcome {
+                                            status: SemanticQueryStatus::NotIndexed {
+                                                total: total_ok,
+                                            },
+                                            scores: HashMap::new(),
+                                            model_id,
+                                            model_version,
+                                            min_sim: settings.min_similarity,
+                                            relative_margin: settings.relative_margin,
+                                            top_k: settings.top_k,
+                                            high_sim: settings.high_similarity,
+                                            used: false,
+                                            low_confidence: false,
+                                            low_confidence_reason: None,
+                                            query_vec: None,
+                                        },
+                                        Ok(indexed_count) => {
+                                            let status = if total_ok > 0 && indexed_count >= total_ok {
+                                                SemanticQueryStatus::Used {
+                                                    model_id: model_id.clone(),
+                                                    indexed: indexed_count,
+                                                    total: total_ok,
+                                                }
+                                            } else {
+                                                SemanticQueryStatus::PartialIndexed {
+                                                    model_id: model_id.clone(),
+                                                    indexed: indexed_count,
+                                                    total: total_ok,
+                                                }
+                                            };
+
+                                            if hard_filter_empty {
+                                                // 仍按需编码查询向量以供空结果放宽诊断统计全库语义命中数
+                                                let kw_owned = kw.to_string();
+                                                let enc_clone = encoder.clone();
+                                                let qvec = tokio::task::spawn_blocking(move || {
+                                                    enc_clone.encode_text(&kw_owned)
+                                                })
+                                                .await
+                                                .ok()
+                                                .and_then(|r| r.ok());
+                                                SemanticChannelOutcome {
+                                                    status,
+                                                    scores: HashMap::new(),
+                                                    model_id,
+                                                    model_version,
+                                                    min_sim: settings.min_similarity,
+                                                    relative_margin: settings.relative_margin,
+                                                    top_k: settings.top_k,
+                                                    high_sim: settings.high_similarity,
+                                                    used: true,
+                                                    low_confidence: false,
+                                                    low_confidence_reason: None,
+                                                    query_vec: qvec,
+                                                }
+                                            } else {
+                                                let kw_owned = kw.to_string();
+                                                let enc_clone = encoder.clone();
+                                                let encode_res = tokio::task::spawn_blocking(move || {
+                                                    enc_clone.encode_text(&kw_owned)
+                                                })
+                                                .await;
+
+                                                match encode_res {
+                                                    Ok(Ok(qvec)) => {
+                                                        let raw_scored = coord
+                                                            .vector_index()
+                                                            .score_candidates(
+                                                                &model_id,
+                                                                model_version,
+                                                                &qvec,
+                                                                structured_ids.as_ref(),
+                                                            );
+                                                        let policy = SemanticSelectionPolicy {
+                                                            min_similarity: settings.min_similarity,
+                                                            relative_margin: settings.relative_margin,
+                                                            top_k: settings.top_k,
+                                                            fallback_top_k: LOW_CONFIDENCE_FALLBACK_K,
+                                                            low_confidence_best_sim:
+                                                                DEFAULT_LOW_CONFIDENCE_BEST_SIM,
+                                                            has_structured_filter: !filters.is_empty(),
+                                                            has_keyword_hits,
+                                                        };
+                                                        let selection = select_semantic_candidates(
+                                                            raw_scored,
+                                                            &policy,
+                                                        );
+                                                        let scores: HashMap<i64, (f32, usize)> =
+                                                            selection
+                                                                .hits
+                                                                .into_iter()
+                                                                .enumerate()
+                                                                .map(|(idx, (pid, sim))| {
+                                                                    (pid, (sim, idx + 1))
+                                                                })
+                                                                .collect();
+                                                        SemanticChannelOutcome {
+                                                            status,
+                                                            scores,
+                                                            model_id,
+                                                            model_version,
+                                                            min_sim: settings.min_similarity,
+                                                            relative_margin: settings.relative_margin,
+                                                            top_k: settings.top_k,
+                                                            high_sim: settings.high_similarity,
+                                                            used: true,
+                                                            low_confidence: selection.low_confidence,
+                                                            low_confidence_reason: selection
+                                                                .low_confidence_reason,
+                                                            query_vec: Some(qvec),
+                                                        }
+                                                    }
+                                                    Ok(Err(e)) => {
+                                                        tracing::warn!(
+                                                            "语义文本编码失败（自动降级关键词检索）: {e:#}"
+                                                        );
+                                                        SemanticChannelOutcome {
+                                                            status: SemanticQueryStatus::Error {
+                                                                message: format!("{e:#}"),
+                                                            },
+                                                            scores: HashMap::new(),
+                                                            model_id,
+                                                            model_version,
+                                                            min_sim: settings.min_similarity,
+                                                            relative_margin: settings.relative_margin,
+                                                            top_k: settings.top_k,
+                                                            high_sim: settings.high_similarity,
+                                                            used: false,
+                                                            low_confidence: false,
+                                                            low_confidence_reason: None,
+                                                            query_vec: None,
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        tracing::warn!(
+                                                            "语义文本编码线程异常（自动降级关键词检索）: {e}"
+                                                        );
+                                                        SemanticChannelOutcome {
+                                                            status: SemanticQueryStatus::Error {
+                                                                message: format!("编码线程异常: {e}"),
+                                                            },
+                                                            scores: HashMap::new(),
+                                                            model_id,
+                                                            model_version,
+                                                            min_sim: settings.min_similarity,
+                                                            relative_margin: settings.relative_margin,
+                                                            top_k: settings.top_k,
+                                                            high_sim: settings.high_similarity,
+                                                            used: false,
+                                                            low_confidence: false,
+                                                            low_confidence_reason: None,
+                                                            query_vec: None,
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        } else {
+            SemanticChannelOutcome {
+                status: SemanticQueryStatus::NotNeeded,
+                scores: HashMap::new(),
+                model_id: String::new(),
+                model_version: 0,
+                min_sim: DEFAULT_MIN_SIMILARITY,
+                relative_margin: DEFAULT_RELATIVE_MARGIN,
+                top_k: DEFAULT_SEMANTIC_TOP_K,
+                high_sim: DEFAULT_HIGH_SIMILARITY,
+                used: false,
+                low_confidence: false,
+                low_confidence_reason: None,
+                query_vec: None,
+            }
         };
 
-        let total = candidate_scores.len();
+        let semantic_status = sem_outcome.status.clone();
+        let semantic_low_confidence = sem_outcome.low_confidence;
+        let semantic_low_confidence_reason = sem_outcome.low_confidence_reason.clone();
 
-        // 5. 若结果为空，执行逐条件诊断与一键放宽建议
-        if total == 0 {
-            let (facet_counts, relax_hints) =
-                diagnose_empty_result(pool, filters, semantic_text, self.force_like_fallback)
+        // 5. 阶段 3：混合融合打分（Hard Filter 交集 + 语义/关键词并集 + 精确手打标签加权）
+        struct CandidateEntry {
+            final_score: f32,
+            semantic_cos: Option<f32>,
+            semantic_rank: Option<usize>,
+            keyword_hit: bool,
+        }
+
+        let exact_tag_ids: HashSet<i64> = if let Some(kw) = semantic_text {
+            if sem_outcome.used && !hard_filter_empty {
+                fetch_exact_tag_photo_ids(pool, kw)
                     .await
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+            } else {
+                HashSet::new()
+            }
+        } else {
+            HashSet::new()
+        };
+
+        let mut candidates: HashMap<i64, CandidateEntry> = HashMap::new();
+        if semantic_text.is_some() {
+            // 关键词命中（若存在结构化过滤则先取交集）
+            if let Some(kw_map) = &keyword_scores {
+                for (&pid, &lex) in kw_map {
+                    if let Some(s_ids) = &structured_ids {
+                        if !s_ids.contains(&pid) {
+                            continue;
+                        }
+                    }
+                    let score = if sem_outcome.used {
+                        let bonus = if exact_tag_ids.contains(&pid) { 0.25 } else { 0.0 };
+                        0.28 * lex.clamp(0.0, 1.0) + bonus
+                    } else {
+                        lex
+                    };
+                    candidates.insert(
+                        pid,
+                        CandidateEntry {
+                            final_score: score,
+                            semantic_cos: None,
+                            semantic_rank: None,
+                            keyword_hit: true,
+                        },
+                    );
+                }
+            }
+
+            // 语义命中（score_candidates 已在 structured_ids 内预过滤）
+            if sem_outcome.used {
+                let denom = (sem_outcome.high_sim - sem_outcome.min_sim).max(0.05);
+                for (&pid, &(cos_sim, rank)) in &sem_outcome.scores {
+                    let norm_sem = ((cos_sim - sem_outcome.min_sim) / denom).clamp(0.0, 1.0);
+                    let bonus = if exact_tag_ids.contains(&pid) { 0.25 } else { 0.0 };
+                    candidates
+                        .entry(pid)
+                        .and_modify(|e| {
+                            let lex = keyword_scores
+                                .as_ref()
+                                .and_then(|m| m.get(&pid).copied())
+                                .unwrap_or(0.0)
+                                .clamp(0.0, 1.0);
+                            e.final_score = 0.72 * norm_sem + 0.28 * lex + bonus;
+                            e.semantic_cos = Some(cos_sim);
+                            e.semantic_rank = Some(rank);
+                        })
+                        .or_insert_with(|| CandidateEntry {
+                            final_score: 0.72 * norm_sem + bonus,
+                            semantic_cos: Some(cos_sim),
+                            semantic_rank: Some(rank),
+                            keyword_hit: false,
+                        });
+                }
+            }
+        } else if let Some(s_ids) = &structured_ids {
+            for &pid in s_ids {
+                candidates.insert(
+                    pid,
+                    CandidateEntry {
+                        final_score: 1.0,
+                        semantic_cos: None,
+                        semantic_rank: None,
+                        keyword_hit: false,
+                    },
+                );
+            }
+        }
+
+        let total = candidates.len();
+
+        // 6. 若结果为空，执行逐条件诊断与一键放宽建议
+        if total == 0 {
+            // 若开启了语义通道且有编码好的查询向量，把全库语义命中集也纳入诊断
+            let full_sem_ids: Option<HashSet<i64>> = match (semantic, sem_outcome.query_vec.as_ref())
+            {
+                (Some(coord), Some(qvec)) if sem_outcome.used => {
+                    let full_raw = coord.vector_index().score_candidates(
+                        &sem_outcome.model_id,
+                        sem_outcome.model_version,
+                        qvec,
+                        None,
+                    );
+                    let diag_policy = SemanticSelectionPolicy {
+                        min_similarity: sem_outcome.min_sim,
+                        relative_margin: sem_outcome.relative_margin,
+                        top_k: sem_outcome.top_k,
+                        fallback_top_k: LOW_CONFIDENCE_FALLBACK_K,
+                        low_confidence_best_sim: DEFAULT_LOW_CONFIDENCE_BEST_SIM,
+                        has_structured_filter: false,
+                        has_keyword_hits: false,
+                    };
+                    let full_sel = select_semantic_candidates(full_raw, &diag_policy);
+                    Some(full_sel.hits.into_iter().map(|(pid, _)| pid).collect())
+                }
+                _ => None,
+            };
+
+            let (facet_counts, relax_hints) = diagnose_empty_result(
+                pool,
+                filters,
+                semantic_text,
+                self.force_like_fallback,
+                full_sem_ids.as_ref(),
+            )
+            .await
+            .unwrap_or_default();
             return Ok(SearchResponse {
                 parsed,
                 items: Vec::new(),
@@ -203,13 +670,15 @@ impl SearchEngine {
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 fts_enabled,
                 semantic_status,
+                semantic_low_confidence: false,
+                semantic_low_confidence_reason: None,
                 facet_counts,
                 relax_hints,
             });
         }
 
-        // 6. 拉取照片摘要并排序分页
-        let ids_vec: Vec<i64> = candidate_scores.keys().copied().collect();
+        // 7. 拉取照片摘要并排序分页
+        let ids_vec: Vec<i64> = candidates.keys().copied().collect();
         let summaries = fetch_photo_summaries_by_ids(pool, &ids_vec).await?;
 
         // 若有合影条件，查询每张图的实际人脸数用于可追溯原因
@@ -219,39 +688,62 @@ impl SearchEngine {
             HashMap::new()
         };
 
-        let mut hits: Vec<SearchHit> = summaries
+        let mut scored_hits: Vec<(SearchHit, f32)> = summaries
             .into_iter()
             .map(|photo| {
-                let score = candidate_scores.get(&photo.id).copied().unwrap_or(1.0);
+                let entry = candidates.get(&photo.id);
+                let score = entry.map(|e| e.final_score).unwrap_or(1.0);
+                let sem_cos = entry.and_then(|e| e.semantic_cos);
+                let sem_rank = entry.and_then(|e| e.semantic_rank);
+                let kw_hit = entry.map(|e| e.keyword_hit).unwrap_or(false);
+                let sem_reason_info = sem_cos.map(|c| {
+                    let conf = classify_semantic_confidence(c, semantic_low_confidence);
+                    SemanticReasonInfo {
+                        score: c,
+                        model_id: sem_outcome.model_id.as_str(),
+                        model_version: sem_outcome.model_version,
+                        confidence: conf,
+                        low_confidence: semantic_low_confidence,
+                        rank: sem_rank,
+                    }
+                });
                 let reasons = build_match_reasons(
                     filters,
-                    semantic_text,
+                    if kw_hit { semantic_text } else { None },
                     &keyword_channel,
+                    sem_reason_info,
                     face_counts.get(&photo.id).copied(),
                 );
-                SearchHit {
-                    photo,
-                    score,
-                    match_reasons: reasons,
-                }
+                (
+                    SearchHit {
+                        photo,
+                        score,
+                        match_reasons: reasons,
+                    },
+                    sem_cos.unwrap_or(-1.0),
+                )
             })
             .collect();
 
-        // 排序
+        // 排序（相关度优先时：融合分降序 → 原始余弦相似度降序 → 拍摄时间降序）
         match req.sort {
             SearchSort::Relevance if semantic_text.is_some() => {
-                hits.sort_by(|a, b| {
-                    b.score
-                        .partial_cmp(&a.score)
+                scored_hits.sort_by(|a, b| {
+                    b.0.score
+                        .partial_cmp(&a.0.score)
                         .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| compare_taken_desc(&a.photo, &b.photo))
+                        .then_with(|| {
+                            b.1.partial_cmp(&a.1)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .then_with(|| compare_taken_desc(&a.0.photo, &b.0.photo))
                 });
             }
             SearchSort::TakenAsc => {
-                hits.sort_by(|a, b| compare_taken_asc(&a.photo, &b.photo));
+                scored_hits.sort_by(|a, b| compare_taken_asc(&a.0.photo, &b.0.photo));
             }
             SearchSort::Relevance | SearchSort::TakenDesc => {
-                hits.sort_by(|a, b| compare_taken_desc(&a.photo, &b.photo));
+                scored_hits.sort_by(|a, b| compare_taken_desc(&a.0.photo, &b.0.photo));
             }
         }
 
@@ -261,7 +753,12 @@ impl SearchEngine {
             .limit
             .unwrap_or(DEFAULT_SEARCH_LIMIT)
             .clamp(1, MAX_SEARCH_LIMIT) as usize;
-        let paged: Vec<SearchHit> = hits.into_iter().skip(offset).take(limit).collect();
+        let paged: Vec<SearchHit> = scored_hits
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(h, _)| h)
+            .collect();
 
         Ok(SearchResponse {
             parsed,
@@ -270,6 +767,8 @@ impl SearchEngine {
             elapsed_ms: started.elapsed().as_millis() as u64,
             fts_enabled,
             semantic_status,
+            semantic_low_confidence,
+            semantic_low_confidence_reason,
             facet_counts: Vec::new(),
             relax_hints: Vec::new(),
         })
@@ -294,10 +793,20 @@ fn compare_taken_asc(a: &PhotoSummary, b: &PhotoSummary) -> std::cmp::Ordering {
     }
 }
 
+struct SemanticReasonInfo<'a> {
+    score: f32,
+    model_id: &'a str,
+    model_version: i64,
+    confidence: SemanticConfidence,
+    low_confidence: bool,
+    rank: Option<usize>,
+}
+
 fn build_match_reasons(
     filters: &StructuredFilters,
-    semantic_text: Option<&str>,
+    keyword_text: Option<&str>,
     keyword_channel: &str,
+    semantic_match: Option<SemanticReasonInfo<'_>>,
     face_count: Option<i64>,
 ) -> Vec<MatchReason> {
     let mut reasons = Vec::new();
@@ -342,13 +851,43 @@ fn build_match_reasons(
             label: cam.label.clone(),
         });
     }
-    if let Some(kw) = semantic_text {
+    if let Some(info) = semantic_match {
+        reasons.push(MatchReason::Semantic {
+            score: info.score,
+            model_id: info.model_id.to_string(),
+            model_version: info.model_version,
+            confidence: info.confidence,
+            low_confidence: info.low_confidence,
+            rank: info.rank,
+        });
+    }
+    if let Some(kw) = keyword_text {
         reasons.push(MatchReason::KeywordMatch {
             query: kw.to_string(),
             channel: keyword_channel.to_string(),
         });
     }
     reasons
+}
+
+async fn fetch_exact_tag_photo_ids(
+    pool: &SqlitePool,
+    keyword: &str,
+) -> anyhow::Result<HashSet<i64>> {
+    let lower = keyword.trim().to_lowercase();
+    if lower.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows = sqlx::query(
+        r#"SELECT DISTINCT pt.photo_id
+           FROM photo_tags pt
+           INNER JOIN tags t ON t.id = pt.tag_id
+           WHERE LOWER(t.name) = ?1"#,
+    )
+    .bind(lower)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.get::<i64, _>("photo_id")).collect())
 }
 
 /// 将 `StructuredFilters` 编译为参数化 WHERE 子句并返回全部匹配 photo_id
@@ -514,14 +1053,19 @@ async fn diagnose_empty_result(
     filters: &StructuredFilters,
     semantic_text: Option<&str>,
     force_like_fallback: bool,
+    full_semantic_ids: Option<&HashSet<i64>>,
 ) -> anyhow::Result<(Vec<FacetCount>, Vec<RelaxHint>)> {
     let mut facets: Vec<FacetCount> = Vec::new();
     let mut hints: Vec<RelaxHint> = Vec::new();
 
-    // 预计算关键词命中集（若有）
+    // 预计算关键词 + 语义并集命中集（若有）
     let kw_ids: Option<HashSet<i64>> = if let Some(kw) = semantic_text {
         let (map, _) = fts::search_keywords(pool, kw, force_like_fallback).await?;
-        Some(map.into_keys().collect())
+        let mut set: HashSet<i64> = map.into_keys().collect();
+        if let Some(sem_ids) = full_semantic_ids {
+            set.extend(sem_ids.iter().copied());
+        }
+        Some(set)
     } else {
         None
     };

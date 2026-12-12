@@ -290,5 +290,27 @@ describe("sorting, timeline grouping, and match reason formatting", () => {
     expect(
       formatMatchReason({ kind: "keyword_match", query: "火锅", channel: "fts5" }),
     ).toContain("FTS5");
+    expect(
+      formatMatchReason({
+        kind: "semantic",
+        score: 0.512,
+        model_id: "cn-clip-rn50",
+        model_version: 1,
+        confidence: "high",
+        low_confidence: false,
+        rank: 1,
+      }),
+    ).toBe("画面语义：高匹配（最接近 #1 · 余弦 0.512 · cn-clip-rn50 v1）");
+    expect(
+      formatMatchReason({
+        kind: "semantic",
+        score: 0.43,
+        model_id: "cn-clip-rn50",
+        model_version: 1,
+        confidence: "low",
+        low_confidence: true,
+        rank: 2,
+      }),
+    ).toBe("画面语义：低匹配·近似候选（最接近 #2 · 余弦 0.430 · cn-clip-rn50 v1）");
   });
 });

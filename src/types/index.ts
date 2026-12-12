@@ -302,6 +302,8 @@ export interface SearchRequest {
   record_history?: boolean;
 }
 
+export type SemanticConfidence = "high" | "medium" | "low";
+
 export type MatchReason =
   | { kind: "date_match"; label: string }
   | { kind: "place_match"; label: string }
@@ -311,7 +313,16 @@ export type MatchReason =
   | { kind: "favorite_match" }
   | { kind: "orientation_match"; label: string }
   | { kind: "camera_match"; label: string }
-  | { kind: "keyword_match"; query: string; channel: string };
+  | { kind: "keyword_match"; query: string; channel: string }
+  | {
+      kind: "semantic";
+      score: number;
+      model_id: string;
+      model_version?: number;
+      confidence?: SemanticConfidence;
+      low_confidence?: boolean;
+      rank?: number | null;
+    };
 
 export interface SearchHit {
   photo: PhotoSummary;
@@ -321,8 +332,87 @@ export interface SearchHit {
 
 export type SemanticQueryStatus =
   | { status: "not_needed" }
+  | { status: "used"; model_id: string; indexed: number; total: number }
+  | { status: "partial_indexed"; model_id: string; indexed: number; total: number }
+  | { status: "not_indexed"; total: number }
   | { status: "model_missing" }
-  | { status: "disabled" };
+  | { status: "model_corrupted"; reason: string }
+  | { status: "disabled" }
+  | { status: "error"; message: string };
+
+export interface SemanticIndexStats {
+  photo_total: number;
+  photo_indexed: number;
+  photo_pending: number;
+  photo_failed: number;
+  photo_skipped: number;
+  embedding_count: number;
+}
+
+export type SemanticIndexPhase =
+  | "idle"
+  | "downloading"
+  | "loading"
+  | "indexing"
+  | "paused"
+  | "done"
+  | "cancelled"
+  | "error";
+
+export interface SemanticIndexProgress {
+  phase: SemanticIndexPhase | string;
+  total: number;
+  done: number;
+  indexed: number;
+  failed: number;
+  skipped: number;
+  current: string;
+  download_file: string | null;
+  download_received: number;
+  download_total: number;
+  message: string | null;
+}
+
+export interface SemanticIndexReport {
+  status: "done" | "paused" | "cancelled" | "error" | string;
+  indexed: number;
+  failed: number;
+  skipped: number;
+  total_indexed_in_db: number;
+  elapsed_ms: number;
+  error: string | null;
+}
+
+export interface SemanticIndexStatus {
+  running: boolean;
+  paused: boolean;
+  enabled: boolean;
+  auto_index_on_import: boolean;
+  min_similarity: number;
+  relative_margin?: number;
+  top_k?: number;
+  model_id: string;
+  model_version: number;
+  models_state: "ready" | "missing" | "corrupted" | string;
+  models_ready: boolean;
+  model_source: string | null;
+  model_dir: string;
+  model_error: string | null;
+  model_help: string;
+  download_url_configured: boolean;
+  download_base_url: string | null;
+  progress: SemanticIndexProgress;
+  stats: SemanticIndexStats;
+}
+
+export interface SemanticSettingsPatch {
+  enabled?: boolean;
+  auto_index_on_import?: boolean;
+  min_similarity?: number;
+  relative_margin?: number;
+  top_k?: number;
+  download_base_url?: string;
+}
 
 export interface FacetCount {
   kind: string;
@@ -347,6 +437,8 @@ export interface SearchResponse {
   elapsed_ms: number;
   fts_enabled: boolean;
   semantic_status: SemanticQueryStatus;
+  semantic_low_confidence?: boolean;
+  semantic_low_confidence_reason?: string | null;
   facet_counts: FacetCount[];
   relax_hints: RelaxHint[];
 }

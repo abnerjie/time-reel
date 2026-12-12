@@ -1563,5 +1563,18 @@ export function formatMatchReason(reason: MatchReason): string {
       return `相机设备：${reason.label}`;
     case "keyword_match":
       return `关键词命中「${reason.query}」（${reason.channel === "fts5" ? "FTS5" : "子串检索"}）`;
+    case "semantic": {
+      const lowConf = Boolean(reason.low_confidence);
+      const tier = lowConf
+        ? "low"
+        : (reason.confidence ??
+          (reason.score >= 0.5 ? "high" : reason.score >= 0.465 ? "medium" : "low"));
+      const tierLabel = tier === "high" ? "高匹配" : tier === "medium" ? "中匹配" : "低匹配";
+      const approxTag = lowConf ? "·近似候选" : "";
+      const rankPart =
+        reason.rank != null && reason.rank >= 1 ? `最接近 #${reason.rank} · ` : "";
+      const ver = reason.model_version ? ` v${reason.model_version}` : "";
+      return `画面语义：${tierLabel}${approxTag}（${rankPart}余弦 ${reason.score.toFixed(3)} · ${reason.model_id}${ver}）`;
+    }
   }
 }

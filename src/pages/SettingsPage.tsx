@@ -1,4 +1,5 @@
 import clsx from "clsx";
+import { SemanticIndexCard } from "@/components/SemanticIndexCard";
 import { useLibrary } from "@/stores/library";
 import {
   extractErrorMessage,
@@ -149,6 +150,8 @@ export function SettingsPage() {
             {autoTagging ? "分类中…" : "重新自动分类"}
           </button>
         </section>
+
+        <SemanticIndexCard variant="full" />
 
         <section aria-label="已导入的照片文件夹" className="space-y-3">
           <div className="flex items-center justify-between">
