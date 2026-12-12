@@ -29,6 +29,7 @@ pub async fn init(db_path: &Path) -> anyhow::Result<SqlitePool> {
         .await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
     reconcile_geocode_cache_and_tags(&pool).await?;
+    crate::search::init_search_storage(&pool).await;
     Ok(pool)
 }
 

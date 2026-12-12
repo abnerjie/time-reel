@@ -12,6 +12,7 @@ mod heic;
 mod models;
 mod ops;
 mod scanner;
+mod search;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -163,6 +164,13 @@ fn main() {
             commands::rename_person,
             commands::merge_people,
             commands::add_tag_to_person_photos,
+            commands::parse_search_query,
+            commands::search_photos,
+            commands::get_search_suggestions,
+            commands::list_search_history,
+            commands::list_person_aliases,
+            commands::upsert_person_alias,
+            commands::delete_person_alias,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Time Reel");

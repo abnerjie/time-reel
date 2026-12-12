@@ -1,9 +1,10 @@
 import { useEffect, useState, type FormEvent } from "react";
 import clsx from "clsx";
-import type { PhotoDetail, TagWithCount } from "@/types";
+import type { MatchReason, PhotoDetail, TagWithCount } from "@/types";
 import { getPhoto, tagsForPhoto } from "@/services/api";
 import { useLibrary } from "@/stores/library";
 import { extractErrorMessage } from "@/utils/importFeedback";
+import { formatMatchReason } from "@/utils/search";
 import { isLongTagName, tagChipClass, tagDotClass } from "@/utils/tags";
 
 function fmtTime(unixSec: number | null): string {
@@ -27,9 +28,11 @@ function Row({ label, value }: { label: string; value: string | null | undefined
 export function InfoPanel({
   photoId,
   refreshKey,
+  matchReasons,
 }: {
   photoId: number | null;
   refreshKey?: string;
+  matchReasons?: MatchReason[];
 }) {
   const tagsRevision = useLibrary((s) => s.tagsRevision);
   const addTagToPhotos = useLibrary((s) => s.addTagToPhotos);
@@ -110,6 +113,28 @@ export function InfoPanel({
         {detail?.file_name ?? "…"}
       </h3>
       <p className="mb-4 text-xs text-gold/80">{fmtTime(detail?.taken_at ?? null)}</p>
+
+      {/* 搜索命中依据（仅在搜索页单选照片时展示，满足可追溯约束） */}
+      {matchReasons && matchReasons.length > 0 && (
+        <section
+          aria-label="搜索命中依据"
+          className="mb-4 border-b border-[var(--border)] pb-4"
+        >
+          <p className="mb-2 text-[10px] uppercase tracking-widest text-gold/80">
+            搜索命中依据
+          </p>
+          <ul className="space-y-1">
+            {matchReasons.map((reason, idx) => (
+              <li
+                key={`${reason.kind}-${idx}`}
+                className="rounded border border-gold/25 bg-gold/[0.08] px-2 py-1 text-[11px] text-moon"
+              >
+                {formatMatchReason(reason)}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       {/* 标签区 */}
       <section aria-label="照片标签" className="mb-4 border-b border-[var(--border)] pb-4">

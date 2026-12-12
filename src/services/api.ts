@@ -13,12 +13,17 @@ import type {
   FaceScanStatus,
   LibraryFolder,
   LibraryStats,
+  ParsedSearchQuery,
+  PersonAlias,
   PersonSummary,
   PhotoDetail,
   PhotoSummary,
   PlacesOverview,
   ScanProgress,
   ScanResult,
+  SearchRequest,
+  SearchResponse,
+  SearchSuggestions,
   TagWithCount,
   ThumbComplete,
   TransferPreflight,
@@ -224,6 +229,40 @@ export function addTagToPersonPhotos(
 
 export function getLibraryPath(): Promise<string | null> {
   return invoke("get_library_path");
+}
+
+// ───────────────────────── 智能搜索（Phase S1） ─────────────────────────
+
+export function parseSearchQuery(query: string): Promise<ParsedSearchQuery> {
+  return invoke("parse_search_query", { query });
+}
+
+export function searchPhotos(req: SearchRequest): Promise<SearchResponse> {
+  return invoke("search_photos", { req });
+}
+
+export function getSearchSuggestions(): Promise<SearchSuggestions> {
+  return invoke("get_search_suggestions");
+}
+
+export function listSearchHistory(limit = 10): Promise<string[]> {
+  return invoke("list_search_history", { limit });
+}
+
+export function listPersonAliases(): Promise<PersonAlias[]> {
+  return invoke("list_person_aliases");
+}
+
+export function upsertPersonAlias(
+  alias: string,
+  personId: number,
+  isSelf = false,
+): Promise<void> {
+  return invoke("upsert_person_alias", { alias, personId, isSelf });
+}
+
+export function deletePersonAlias(alias: string): Promise<void> {
+  return invoke("delete_person_alias", { alias });
 }
 
 export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {

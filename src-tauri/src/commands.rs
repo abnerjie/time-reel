@@ -23,6 +23,10 @@ use crate::models::{
 };
 use crate::ops;
 use crate::scanner;
+use crate::search::{
+    self, ParsedSearchQuery, PersonAlias, SearchEngine, SearchRequest, SearchResponse,
+    SearchSuggestions,
+};
 use crate::AppState;
 
 pub struct ScanLock(pub Arc<AtomicBool>);
@@ -120,8 +124,13 @@ pub(crate) fn spawn_background_auto_tag(
             tracing::info!("检测到新导入合并请求，继续补跑一轮增量自动分类");
         }
 
-        // 先释放运行锁，再向前端广播完成事件
+        // 先释放运行锁，再刷新搜索 FTS 索引并向前端广播完成事件
         drop(guard);
+        if merged_report.is_some() {
+            if let Err(e) = search::sync_photos_fts(&pool, None).await {
+                tracing::warn!("后台自动分类后刷新 FTS 索引失败（不影响导入）: {e:#}");
+            }
+        }
         let _ = app.emit(
             "autotag://complete",
             AutoTagCompleteEvent {
@@ -1121,6 +1130,9 @@ pub async fn trash_photos(
         db::delete_photos_by_ids(&state.pool, &removed_ids)
             .await
             .map_err(|e| format!("清理数据库照片索引失败：{e}"))?;
+        if let Err(e) = search::delete_photos_from_fts(&state.pool, &removed_ids).await {
+            tracing::warn!("删除照片后清理 FTS 索引失败（不影响删除）: {e:#}");
+        }
     }
 
     // 3. 仅在 DB 删除成功后，清理 thumbs 目录内的对应缩略图与预览图文件
@@ -1178,9 +1190,13 @@ pub async fn add_tag_to_photos(
     name: String,
     state: State<'_, AppState>,
 ) -> Result<TagWithCount, String> {
-    db::add_tag_to_photos(&state.pool, &photo_ids, &name)
+    let res = db::add_tag_to_photos(&state.pool, &photo_ids, &name)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Err(e) = search::sync_photos_fts(&state.pool, Some(&photo_ids)).await {
+        tracing::warn!("标签变更后刷新 FTS 索引失败（不影响打标）: {e:#}");
+    }
+    Ok(res)
 }
 
 /// 从一组照片移除指定标签
@@ -1192,7 +1208,11 @@ pub async fn remove_tag_from_photos(
 ) -> Result<(), String> {
     db::remove_tag_from_photos(&state.pool, &photo_ids, tag_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Err(e) = search::sync_photos_fts(&state.pool, Some(&photo_ids)).await {
+        tracing::warn!("移除标签后刷新 FTS 索引失败（不影响移除）: {e:#}");
+    }
+    Ok(())
 }
 
 /// 重命名标签
@@ -1204,7 +1224,11 @@ pub async fn rename_tag(
 ) -> Result<(), String> {
     db::rename_tag(&state.pool, tag_id, &new_name)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Err(e) = search::sync_photos_fts(&state.pool, None).await {
+        tracing::warn!("重命名标签后刷新 FTS 索引失败（不影响重命名）: {e:#}");
+    }
+    Ok(())
 }
 
 /// 删除标签（同时清理照片-标签关联）
@@ -1212,7 +1236,11 @@ pub async fn rename_tag(
 pub async fn delete_tag(tag_id: i64, state: State<'_, AppState>) -> Result<(), String> {
     db::delete_tag(&state.pool, tag_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Err(e) = search::sync_photos_fts(&state.pool, None).await {
+        tracing::warn!("删除标签后刷新 FTS 索引失败（不影响删除）: {e:#}");
+    }
+    Ok(())
 }
 
 /// 查询单张照片的标签列表
@@ -1257,6 +1285,9 @@ pub async fn auto_tag_library(
     drop(guard);
     match &res {
         Ok(report) => {
+            if let Err(e) = search::sync_photos_fts(&state.pool, None).await {
+                tracing::warn!("自动分类后刷新 FTS 索引失败（不影响分类结果）: {e:#}");
+            }
             let _ = app.emit(
                 "autotag://complete",
                 AutoTagCompleteEvent {
@@ -1413,6 +1444,9 @@ pub async fn rename_person(
     face_db::rename_person(&state.pool, person_id, &name)
         .await
         .map_err(|e| e.to_string())?;
+    if let Err(e) = search::sync_photos_fts(&state.pool, None).await {
+        tracing::warn!("人物改名后刷新 FTS 索引失败（不影响改名）: {e:#}");
+    }
     face_db::get_person(&state.pool, person_id)
         .await
         .map_err(|e| e.to_string())
@@ -1427,7 +1461,11 @@ pub async fn merge_people(
 ) -> Result<(), String> {
     face_db::merge_people(&state.pool, source_id, target_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Err(e) = search::sync_photos_fts(&state.pool, None).await {
+        tracing::warn!("合并人物后刷新 FTS 索引失败（不影响合并）: {e:#}");
+    }
+    Ok(())
 }
 
 /// 给某人物的一批照片打标签；`photo_ids` 为空表示该人物的全部照片。只允许操作属于该人物的照片
@@ -1455,7 +1493,92 @@ pub async fn add_tag_to_person_photos(
         }
         valid
     };
-    db::add_tag_to_photos(&state.pool, &ids, &name)
+    let res = db::add_tag_to_photos(&state.pool, &ids, &name)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Err(e) = search::sync_photos_fts(&state.pool, Some(&ids)).await {
+        tracing::warn!("人物照片打标后刷新 FTS 索引失败（不影响打标）: {e:#}");
+    }
+    Ok(res)
+}
+
+// ───────────────────────── 智能搜索（Phase S1：结构化 + FTS5/LIKE） ─────────────────────────
+
+/// 解析自然语言搜索词为结构化条件与残余关键词（供顶栏实时预览与筛选芯片初始化）
+#[tauri::command]
+pub async fn parse_search_query(
+    query: String,
+    state: State<'_, AppState>,
+) -> Result<ParsedSearchQuery, String> {
+    let engine = SearchEngine::new();
+    engine
+        .parse_query(&state.pool, &query)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 执行智能搜索（支持原始自然语言或用户编辑筛选芯片后的结构化条件）
+#[tauri::command]
+pub async fn search_photos(
+    req: SearchRequest,
+    state: State<'_, AppState>,
+) -> Result<SearchResponse, String> {
+    let engine = SearchEngine::new();
+    engine
+        .search(&state.pool, &req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 获取顶栏搜索联想数据（最近搜索、高频地点/人物/标签/相机）
+#[tauri::command]
+pub async fn get_search_suggestions(
+    state: State<'_, AppState>,
+) -> Result<SearchSuggestions, String> {
+    search::get_search_suggestions(&state.pool)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 获取最近搜索历史
+#[tauri::command]
+pub async fn list_search_history(
+    limit: i64,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    search::list_search_history(&state.pool, limit)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 列出已绑定的人物称谓别名
+#[tauri::command]
+pub async fn list_person_aliases(state: State<'_, AppState>) -> Result<Vec<PersonAlias>, String> {
+    search::list_person_aliases(&state.pool)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 绑定或更新人物称谓别名（如将「老婆」绑定到指定人物）
+#[tauri::command]
+pub async fn upsert_person_alias(
+    alias: String,
+    person_id: i64,
+    is_self: bool,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    search::upsert_person_alias(&state.pool, &alias, person_id, is_self)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 删除人物称谓别名
+#[tauri::command]
+pub async fn delete_person_alias(
+    alias: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    search::delete_person_alias(&state.pool, &alias)
         .await
         .map_err(|e| e.to_string())
 }

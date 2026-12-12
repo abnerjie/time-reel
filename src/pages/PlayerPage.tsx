@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { useLibrary } from "@/stores/library";
 import { getPhoto, thumbUrl } from "@/services/api";
 import type { PhotoDetail } from "@/types";
+
+interface PlayerLocationState {
+  photoIds?: number[];
+}
 
 /** 全屏照片播放器：大图展示、键盘左右切换与自动放映控制 */
 export function PlayerPage() {
@@ -10,16 +14,29 @@ export function PlayerPage() {
   const photoId = Number(id);
   const photos = useLibrary((s) => s.photos);
   const navigate = useNavigate();
+  const location = useLocation();
 
   const [detail, setDetail] = useState<PhotoDetail | null>(null);
   const [playing, setPlaying] = useState(false);
 
+  const locationState = location.state as PlayerLocationState | null;
+  const scopedIds = useMemo(() => {
+    const passed = locationState?.photoIds;
+    if (Array.isArray(passed) && passed.length > 0 && passed.includes(photoId)) {
+      return passed;
+    }
+    return photos.map((p) => p.id);
+  }, [locationState?.photoIds, photoId, photos]);
+
   const index = useMemo(
-    () => photos.findIndex((p) => p.id === photoId),
-    [photos, photoId],
+    () => scopedIds.findIndex((pid) => pid === photoId),
+    [scopedIds, photoId],
   );
 
-  const currentSummary = index >= 0 ? photos[index] : undefined;
+  const currentSummary = useMemo(
+    () => photos.find((p) => p.id === photoId),
+    [photos, photoId],
+  );
   const currentThumbPath = currentSummary?.thumb_path ?? null;
 
   useEffect(() => {
@@ -34,11 +51,15 @@ export function PlayerPage() {
 
   const go = useCallback(
     (delta: number) => {
-      if (photos.length === 0) return;
-      const next = (index + delta + photos.length) % photos.length;
-      navigate(`/player/${photos[next].id}`, { replace: true });
+      if (scopedIds.length === 0) return;
+      const base = index >= 0 ? index : 0;
+      const next = (base + delta + scopedIds.length) % scopedIds.length;
+      navigate(`/player/${scopedIds[next]}`, {
+        replace: true,
+        state: locationState ?? undefined,
+      });
     },
-    [index, photos, navigate],
+    [index, scopedIds, navigate, locationState],
   );
 
   /** 自动播放 */
@@ -78,7 +99,7 @@ export function PlayerPage() {
         <div className="text-center">
           <p className="truncate text-sm text-moon">{detail?.file_name ?? "…"}</p>
           <p className="font-mono text-[10px] text-gold/70">
-            {index + 1} / {photos.length}
+            {index >= 0 ? index + 1 : 0} / {scopedIds.length}
           </p>
         </div>
         <button

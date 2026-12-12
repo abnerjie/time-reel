@@ -1,0 +1,22 @@
+[package]
+name = "time-reel-search-verify"
+version = "0.1.0"
+edition = "2021"
+description = "Independent Linux verification crate for src-tauri/src/search (zero tauri dependency)"
+
+[workspace]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio-rustls",
+  "sqlite",
+  "chrono",
+  "migrate",
+  "macros",
+] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+anyhow = "1"
+tracing = "0.1"

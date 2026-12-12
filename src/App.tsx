@@ -13,6 +13,7 @@ import { PlacesPage } from "@/pages/PlacesPage";
 import { PeoplePage } from "@/pages/PeoplePage";
 import { CollectionsPage } from "@/pages/CollectionsPage";
 import { SettingsPage } from "@/pages/SettingsPage";
+import { SearchPage } from "@/pages/SearchPage";
 
 /** 带侧栏/顶栏的应用壳（布局路由，内容经 Outlet 渲染） */
 function ShellLayout() {
@@ -80,6 +81,7 @@ export default function App() {
           <Route path="/people" element={<PeoplePage />} />
           <Route path="/collections" element={<CollectionsPage />} />
           <Route path="/favorites" element={<FavoritesPage />} />
+          <Route path="/search" element={<SearchPage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />

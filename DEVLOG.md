@@ -5,6 +5,35 @@
 
 ---
 
+## 2026-12-12 · 智能搜索 S1：结构化搜索上线（零模型依赖）
+
+### 做了什么
+
+- 迁移 `0006_search.sql`：`photo_embeddings`（Phase S2 才写向量）、`semantic_scans`、`person_aliases`、`search_history`，全部 `IF NOT EXISTS` 幂等、外键 `ON DELETE CASCADE`
+- `src-tauri/src/search/`：`QueryParser` trait + `RuleQueryParser`（时间含相对时间/季节、地点用 `geocode_cache`+`地点:*` 动态词典、人物用 `people`+`person_aliases`、相机/方向/收藏/标签、残余词）、`SearchEngine`（SQL 组合 + FTS5 trigram + 空结果逐条件诊断）、`fts.rs`（启动时按 `PRAGMA compile_options` 决定建不建 `photos_fts`，无 FTS5 自动降级 LIKE）
+- 前端：顶栏搜索框启用（`Ctrl+K` / `/` 聚焦、实时槽位预览、联想下拉），新增 `/search` 页（可删改的筛选芯片、未绑定称谓一键绑定、网格↔时间轴切换、点进全屏）
+- 增量同步：打标签/删标签/改名、回收站删除、自动分类合并后都刷新 FTS；搜索历史只保留最近 50 条
+
+### 为什么这么定
+
+- 查询理解走规则+本库词典（用户拍板路线①）：地名/人物/标签的真实全集就在库里，比通用小模型准、零幻觉、<1ms；长句交给后续 CLIP 语义通道
+- 地名匹配走 `geocode_cache.state/city/district` 展开，所以搜「广东」能命中「深圳市·南山区」的照片；繁简归一让搜「澳门」命中 `地点:澳門`
+
+### 怎么验证的
+
+- Linux 独立验证 crate `src-tauri/search-verify`（直接编译真实 `models.rs` + `search/`，不依赖 tauri）：`cargo test` 8 passed（20 组中文解析、`0001..0006` 迁移、0006 重复执行、FTS5/LIKE 降级、SQL 组合、空结果诊断、真实库冒烟）
+- Windows 构建机真实 crate：`cargo test` 52 passed / 0 failed（原 45 + 新增 7）
+- 前端：`npm run build:web` 退出码 0；`vitest` 10 文件 96 条通过（新增 `utils/search.test.ts` 24 条）
+- 真实库 919 张对账（fixture `tr-919.db`，与直接 SQL 完全一致）：2026年=916、深圳=44、香港=283、澳门=40（繁体标签）、广东=265（省→市展开）、佳能=1
+
+### 遗留与风险
+
+- **解析器有两份实现**：Rust `search/parser.rs` 是权威，前端 `utils/search.ts` 复制了一份用于「输入即预览」的本地解析。两边各有用例但会漂移，后续要么加差分测试（同一批查询比对两端结构化输出），要么改成防抖调后端 `parse_search_query`
+- 语义通道（「猫」「火锅」「海边日落」）尚未接入，Phase S2.0 冒烟门禁进行中
+- `rename_tag` 时整表重建 FTS；万张以上要改成按 tag 关联局部刷新
+
+---
+
 ## 2026-12-12 · 智能搜索技术方案设计（不改业务代码）
 
 ### 做了什么

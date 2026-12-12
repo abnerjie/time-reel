@@ -1,15 +1,35 @@
-import { Link } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import clsx from "clsx";
 import { useLibrary } from "@/stores/library";
+import * as api from "@/services/api";
+import type { SearchSuggestions } from "@/types";
 import { formatProgressPercent, formatScanFeedback } from "@/utils/importFeedback";
+import {
+  buildFilterChips,
+  buildPreviewDictionary,
+  previewParseSearchQuery,
+} from "@/utils/search";
 
 interface TopBarProps {
   onImport: () => void;
   onRescan: () => void;
 }
 
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return (
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    target.isContentEditable
+  );
+}
+
 export function TopBar({ onImport, onRescan }: TopBarProps) {
   const stats = useLibrary((s) => s.stats);
+  const tags = useLibrary((s) => s.tags);
   const scanning = useLibrary((s) => s.scanning);
   const progress = useLibrary((s) => s.progress);
   const thumbMaintenance = useLibrary((s) => s.thumbMaintenance);
@@ -20,6 +40,114 @@ export function TopBar({ onImport, onRescan }: TopBarProps) {
   const scanError = useLibrary((s) => s.scanError);
   const opFeedback = useLibrary((s) => s.opFeedback);
   const clearFeedback = useLibrary((s) => s.clearFeedback);
+
+  const navigate = useNavigate();
+  const location = useLocation();
+  const inputRef = useRef<HTMLInputElement>(null);
+  const dropdownRef = useRef<HTMLDivElement>(null);
+
+  const [queryText, setQueryText] = useState("");
+  const [open, setOpen] = useState(false);
+  const [suggestions, setSuggestions] = useState<SearchSuggestions | null>(null);
+
+  // 路由处于 /search?q=... 时自动同步顶栏输入框文本
+  useEffect(() => {
+    if (location.pathname === "/search") {
+      const params = new URLSearchParams(location.search);
+      const q = params.get("q") ?? "";
+      setQueryText(q);
+    }
+  }, [location.pathname, location.search]);
+
+  const loadSuggestions = useCallback(() => {
+    api
+      .getSearchSuggestions()
+      .then((s) => setSuggestions(s))
+      .catch(() => {
+        // 联想读取失败静默降级，不影响搜索提交与照片浏览
+      });
+  }, []);
+
+  // 全局快捷键 Ctrl+K / ⌘+K / '/' 聚焦搜索框
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        inputRef.current?.focus();
+        inputRef.current?.select();
+        setOpen(true);
+        loadSuggestions();
+        return;
+      }
+      if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditableElement(e.target)) {
+        e.preventDefault();
+        inputRef.current?.focus();
+        setOpen(true);
+        loadSuggestions();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [loadSuggestions]);
+
+  // 点击搜索框外区域收起下拉
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [open]);
+
+  const previewDict = useMemo(
+    () =>
+      buildPreviewDictionary({
+        tags,
+        places: suggestions?.places,
+        people: suggestions?.people,
+        cameras: suggestions?.cameras,
+      }),
+    [tags, suggestions],
+  );
+
+  const previewParsed = useMemo(
+    () => previewParseSearchQuery(queryText, previewDict),
+    [queryText, previewDict],
+  );
+
+  const previewChips = useMemo(
+    () => buildFilterChips(previewParsed.filters, previewParsed.semantic_text),
+    [previewParsed],
+  );
+
+  const submitQuery = useCallback(
+    (raw: string) => {
+      const trimmed = raw.trim();
+      setOpen(false);
+      if (!trimmed) {
+        navigate("/search");
+        return;
+      }
+      setQueryText(trimmed);
+      navigate(`/search?q=${encodeURIComponent(trimmed)}`);
+    },
+    [navigate],
+  );
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    submitQuery(queryText);
+  };
+
+  const appendToken = (token: string) => {
+    const cur = queryText.trim();
+    const next = cur ? `${cur} ${token}` : token;
+    setQueryText(next);
+    inputRef.current?.focus();
+  };
 
   const activeProgress = scanning ? progress : thumbMaintenance;
   const percent = formatProgressPercent(activeProgress);
@@ -36,14 +164,213 @@ export function TopBar({ onImport, onRescan }: TopBarProps) {
       : feedback?.text;
   const hasAnyFolder = folders.length > 0 || Boolean(libraryPath);
 
+  const hasDropdownContent =
+    previewChips.length > 0 ||
+    previewParsed.unresolved_aliases.length > 0 ||
+    (suggestions &&
+      (suggestions.history.length > 0 ||
+        suggestions.places.length > 0 ||
+        suggestions.people.length > 0 ||
+        suggestions.tags.length > 0 ||
+        suggestions.cameras.length > 0));
+
   return (
-    <header className="flex h-14 shrink-0 items-center gap-3 border-b border-[var(--border)] px-6">
-      <div className="relative max-w-md flex-1">
-        <input
-          disabled
-          placeholder="搜索记忆…（Phase 3 开放）"
-          className="w-full cursor-not-allowed rounded-full border border-[var(--border)] bg-white/[0.03] px-4 py-1.5 text-sm text-moon placeholder:text-moon-muted/50"
-        />
+    <header className="relative z-30 flex h-14 shrink-0 items-center gap-3 border-b border-[var(--border)] px-6">
+      <div ref={dropdownRef} className="relative max-w-lg flex-1">
+        <form onSubmit={handleSubmit} className="relative flex items-center">
+          <span
+            className="pointer-events-none absolute left-3.5 text-xs text-moon-muted/70"
+            aria-hidden="true"
+          >
+            ⌕
+          </span>
+          <input
+            ref={inputRef}
+            type="text"
+            value={queryText}
+            onChange={(e) => {
+              setQueryText(e.target.value);
+              if (!open) setOpen(true);
+            }}
+            onFocus={() => {
+              setOpen(true);
+              loadSuggestions();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                if (open) {
+                  setOpen(false);
+                } else if (queryText) {
+                  setQueryText("");
+                } else {
+                  inputRef.current?.blur();
+                }
+              }
+            }}
+            placeholder="搜索记忆：如「2026年 深圳」「香港」「佳能 横向」…（Ctrl+K）"
+            aria-label="搜索记忆"
+            className="w-full rounded-full border border-[var(--border)] bg-white/[0.04] py-1.5 pl-9 pr-16 text-sm text-moon placeholder:text-moon-muted/55 transition-colors focus:border-gold/60 focus:bg-white/[0.06] focus:outline-none"
+          />
+          {queryText && (
+            <button
+              type="button"
+              onClick={() => {
+                setQueryText("");
+                inputRef.current?.focus();
+              }}
+              aria-label="清空搜索词"
+              className="absolute right-12 rounded-full px-1.5 py-0.5 text-xs text-moon-muted hover:text-moon"
+            >
+              ✕
+            </button>
+          )}
+          <button
+            type="submit"
+            aria-label="执行搜索"
+            className="absolute right-1.5 rounded-full bg-gold/15 px-2.5 py-1 text-[11px] font-medium text-gold transition-colors hover:bg-gold/25"
+          >
+            搜索
+          </button>
+        </form>
+
+        {/* 轻量实时预览与联想下拉 */}
+        {open && hasDropdownContent && (
+          <div
+            role="listbox"
+            aria-label="搜索建议与条件预览"
+            className="absolute left-0 right-0 top-full mt-2 max-h-[70vh] overflow-y-auto rounded-xl border border-[var(--border)] bg-ink-navy/95 p-3 shadow-2xl backdrop-blur-md"
+          >
+            {/* 实时槽位预览 */}
+            {(previewChips.length > 0 || previewParsed.unresolved_aliases.length > 0) && (
+              <div className="mb-3 border-b border-[var(--border)] pb-2.5">
+                <p className="mb-1.5 text-[10px] uppercase tracking-widest text-moon-muted/70">
+                  识别到的筛选条件（按回车搜索）
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {previewChips.map((chip) => (
+                    <span
+                      key={chip.id}
+                      className={clsx(
+                        "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px]",
+                        chip.tone === "gold" && "border-gold/40 bg-gold/15 text-gold",
+                        chip.tone === "warning" &&
+                          "border-amber-400/40 bg-amber-500/15 text-amber-200",
+                        chip.tone === "accent" &&
+                          "border-sky-400/35 bg-sky-500/10 text-sky-200",
+                        chip.tone === "default" &&
+                          "border-white/15 bg-white/[0.06] text-moon",
+                      )}
+                    >
+                      <span aria-hidden="true">{chip.icon}</span>
+                      <span>{chip.label}</span>
+                    </span>
+                  ))}
+                  {previewParsed.unresolved_aliases.map((alias) => (
+                    <span
+                      key={`alias:${alias}`}
+                      className="inline-flex items-center gap-1 rounded-full border border-gold/45 bg-gold/15 px-2.5 py-0.5 text-[11px] text-gold"
+                    >
+                      ◌ 「{alias}」待绑定人物
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* 最近搜索历史 */}
+            {suggestions && suggestions.history.length > 0 && (
+              <div className="mb-2.5">
+                <p className="mb-1 text-[10px] uppercase tracking-widest text-moon-muted/70">
+                  最近搜索
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {suggestions.history.map((item) => (
+                    <button
+                      key={item}
+                      type="button"
+                      onClick={() => submitQuery(item)}
+                      className="rounded-full border border-[var(--border)] bg-white/[0.03] px-2.5 py-1 text-xs text-moon-muted transition-colors hover:border-gold/50 hover:text-gold"
+                    >
+                      ◷ {item}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* 高频地点 */}
+            {suggestions && suggestions.places.length > 0 && (
+              <div className="mb-2.5">
+                <p className="mb-1 text-[10px] uppercase tracking-widest text-moon-muted/70">
+                  常去地点
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {suggestions.places.map((pl) => (
+                    <button
+                      key={pl}
+                      type="button"
+                      onClick={() => appendToken(pl)}
+                      className="rounded-full border border-[var(--border)] bg-white/[0.03] px-2.5 py-0.5 text-xs text-moon-muted transition-colors hover:border-gold/50 hover:text-moon"
+                    >
+                      ◇ {pl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* 人物与手打标签 */}
+            {suggestions && suggestions.people.length > 0 && (
+              <div className="mb-2.5">
+                <p className="mb-1 text-[10px] uppercase tracking-widest text-moon-muted/70">
+                  人物
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {suggestions.people.map((person) => (
+                    <button
+                      key={person.person_id}
+                      type="button"
+                      onClick={() => appendToken(person.display_name)}
+                      className="rounded-full border border-[var(--border)] bg-white/[0.03] px-2.5 py-0.5 text-xs text-moon-muted transition-colors hover:border-gold/50 hover:text-moon"
+                    >
+                      ◌ {person.display_name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {suggestions && (suggestions.tags.length > 0 || suggestions.cameras.length > 0) && (
+              <div>
+                <p className="mb-1 text-[10px] uppercase tracking-widest text-moon-muted/70">
+                  标签与设备
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {suggestions.tags.map((tag) => (
+                    <button
+                      key={tag.tag_id}
+                      type="button"
+                      onClick={() => appendToken(tag.name)}
+                      className="rounded-full border border-[var(--border)] bg-white/[0.03] px-2.5 py-0.5 text-xs text-moon-muted transition-colors hover:border-gold/50 hover:text-moon"
+                    >
+                      # {tag.name}
+                    </button>
+                  ))}
+                  {suggestions.cameras.map((cam) => (
+                    <button
+                      key={cam}
+                      type="button"
+                      onClick={() => appendToken(cam)}
+                      className="rounded-full border border-[var(--border)] bg-white/[0.03] px-2.5 py-0.5 text-xs text-moon-muted transition-colors hover:border-gold/50 hover:text-moon"
+                    >
+                      ◈ {cam}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="min-w-0 flex-1" />

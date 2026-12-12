@@ -36,3 +36,6 @@ Thumbs.db
 # 发布产物（只保留使用说明，二进制不入库）
 发布-Windows/*.exe
 发布-Windows/*.dll
+
+# 搜索验证 crate 的构建产物
+src-tauri/search-verify/target/

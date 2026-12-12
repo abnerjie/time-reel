@@ -231,3 +231,138 @@ export interface FaceScanStatus {
   model_dir: string;
   model_help: string;
 }
+
+// ───────────────────────── 智能搜索（Phase S1） ─────────────────────────
+
+export interface DateRangeFilter {
+  start: number;
+  end: number;
+  label: string;
+}
+
+export interface PlaceFilter {
+  term: string;
+  matched_tag_names: string[];
+  known_in_library: boolean;
+}
+
+export interface PersonFilter {
+  person_id: number;
+  display_name: string;
+  matched_alias?: string | null;
+}
+
+export interface TagFilter {
+  tag_id: number;
+  name: string;
+}
+
+export interface CameraFilter {
+  query: string;
+  label: string;
+}
+
+export interface StructuredFilters {
+  date_range?: DateRangeFilter | null;
+  places: PlaceFilter[];
+  people: PersonFilter[];
+  min_faces?: number | null;
+  tags: TagFilter[];
+  orientation?: "landscape" | "portrait" | string | null;
+  is_favorite?: boolean | null;
+  camera?: CameraFilter | null;
+}
+
+export interface ParseSpan {
+  text: string;
+  start: number;
+  end: number;
+  kind: string;
+  rule_id: string;
+}
+
+export interface ParsedSearchQuery {
+  raw_query: string;
+  normalized_query: string;
+  filters: StructuredFilters;
+  semantic_text?: string | null;
+  unresolved_aliases: string[];
+  spans: ParseSpan[];
+}
+
+export type SearchSort = "relevance" | "taken_desc" | "taken_asc";
+
+export interface SearchRequest {
+  query: string;
+  filters?: StructuredFilters | null;
+  semantic_text?: string | null;
+  sort?: SearchSort;
+  offset?: number;
+  limit?: number;
+  record_history?: boolean;
+}
+
+export type MatchReason =
+  | { kind: "date_match"; label: string }
+  | { kind: "place_match"; label: string }
+  | { kind: "person_match"; name: string }
+  | { kind: "group_photo_match"; face_count: number }
+  | { kind: "tag_match"; name: string }
+  | { kind: "favorite_match" }
+  | { kind: "orientation_match"; label: string }
+  | { kind: "camera_match"; label: string }
+  | { kind: "keyword_match"; query: string; channel: string };
+
+export interface SearchHit {
+  photo: PhotoSummary;
+  score: number;
+  match_reasons: MatchReason[];
+}
+
+export type SemanticQueryStatus =
+  | { status: "not_needed" }
+  | { status: "model_missing" }
+  | { status: "disabled" };
+
+export interface FacetCount {
+  kind: string;
+  key: string;
+  label: string;
+  individual_count: number;
+  without_count: number;
+}
+
+export interface RelaxHint {
+  kind: string;
+  key: string;
+  label: string;
+  relaxed_count: number;
+  suggestion: string;
+}
+
+export interface SearchResponse {
+  parsed: ParsedSearchQuery;
+  items: SearchHit[];
+  total: number;
+  elapsed_ms: number;
+  fts_enabled: boolean;
+  semantic_status: SemanticQueryStatus;
+  facet_counts: FacetCount[];
+  relax_hints: RelaxHint[];
+}
+
+export interface PersonAlias {
+  alias: string;
+  person_id: number;
+  person_display_name: string;
+  is_self: boolean;
+  created_at: number;
+}
+
+export interface SearchSuggestions {
+  history: string[];
+  places: string[];
+  people: PersonFilter[];
+  tags: TagFilter[];
+  cameras: string[];
+}
