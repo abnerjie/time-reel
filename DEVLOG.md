@@ -5,6 +5,35 @@
 
 ---
 
+## 2026-12-12 · 智能搜索 S2.0 冒烟门禁：`tract-onnx 0.23` 跑通 Chinese-CLIP RN50
+
+### 做了什么
+
+- 在仓库外 `/home/nan/agent-handoff/fixtures/clip/` 拉取官方 Apache-2.0 权重 `OFA-Sys/chinese-clip-rn50`（`clip_cn_rn50.pt`，294.03 MiB，sha256 `b196ee3e...`），编写可复现导出脚本 `tools/clip-smoke/scripts/export_and_ref.py`，实测导出 opset 11–14 静态双塔 ONNX（视觉 `[1,3,224,224]`、文本 `[1,52]`）及 FP16 权重存储、INT8 QDQ（per-tensor / per-channel）、INT8 Dynamic 变体
+- 新建独立 Rust 冒烟 crate `tools/clip-smoke/`（锁定 `tract-onnx = "=0.23.11"`，零 tauri / 零 C++ DLL 依赖），内置纯 Rust 中文 BERT WordPiece 分词器与 `image` CatmullRom 预处理，对 24 张真实照片缓存图与 3 条中文查询（「猫」「火锅」「海边日落」）完成实测并与 PyTorch 参考向量逐项对账
+- 产出完整门禁报告：[docs/search-s2-smoke.md](docs/search-s2-smoke.md)
+
+### 为什么这么定
+
+- **门禁判定通过**：纯 Rust `tract-onnx 0.23.11` 完整支持 opset 14 的 `OFA-Sys/Chinese-CLIP RN50` 双塔静态图，**无需引入 `onnxruntime` / `ort` / `candle`**
+- 视觉塔在 PyTorch 2.14 下 opset 11–13 因 `AttentionPool2d` 调用 `aten::scaled_dot_product_attention` 无法导出，**opset 14 零修改一次导出成功**（183 节点）；文本塔 opset 11–14 均可用
+- 实测证伪「INT8 在 tract 上又快又小」假设：`tract-onnx 0.23.11` 虽兼容 `DequantizeLinear` / `DynamicQuantizeLinear+MatMulInteger`，但 INT8 推理速度与 FP32 持平甚至更慢（图像 139–155 ms、文本 26–41 ms），且视觉精度掉到 0.735（per-tensor）~ 0.985（per-channel）；而 **FP32 静态图**（293.7 MiB）与 **FP16 权重存储 + Gather 后置 Cast**（147.0 MiB）均达到近乎零损精度
+
+### 怎么验证的
+
+- `tools/clip-smoke/target/release/clip-smoke` 实测（Ubuntu i7-12700H）：
+  - **FP32 opset 14**：加载 213.5 ms（视）+ 135.3 ms（文）；24/24 张图全绿，单图推理中位 141.2 ms（最大 150.4 ms），4 线程并行全链路 **21.54 张/秒（46.4 ms/张）**；3 条文本中位 **19.9 ms**；同输入张量 vs PyTorch 图像/文本余弦全部 **`1.000000`**（max_abs_diff ≤ `3e-6`），纯 Rust 端到端图像余弦最小 `0.999773`、均值 `0.999916`；双塔 VmHWM 502.7 MiB（单视觉塔 337.9 MiB / 4 线程 396.5 MiB）
+  - **FP16 权重存储（Gather 后置 Cast）**：双塔总仅 147.0 MiB，双塔 VmHWM 295.2 MiB（单文本塔 164.1 MiB），同张量图像余弦 `0.999994–0.999996`、文本 `1.000000`，单图 154.5 ms / 文本 27.1 ms
+  - 640px 缩略图（`_t2.jpg`）预处理仅 3.1–5.4 ms（vs 2048px 预览图 30–40 ms），与 2048px 向量余弦均值 `0.998795`
+  - 建库耗时外推（4 线程 FP32）：919 张 ~45 秒、1 万张 ~8.2 分钟、10 万张 ~1.36 小时
+
+### 遗留与风险
+
+- 本轮仅做 S2.0 门禁验证，未动 `src-tauri/Cargo.toml` 与正式搜索业务代码
+- 进入 S2.1 前需确认分发档位：采用标准 **FP32 静态图**（294 MiB，4 线程建库最快且并发内存更低）还是 **FP16 权重存储**（147 MiB，首次下载与单文本塔常驻内存减半）；此外导出后的 ONNX 文件需确定国内可访问的托管分发地址与 BLAKE3 校验清单
+
+---
+
 ## 2026-12-12 · 智能搜索 S1：结构化搜索上线（零模型依赖）
 
 ### 做了什么
