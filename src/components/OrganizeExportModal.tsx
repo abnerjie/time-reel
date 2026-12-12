@@ -4,11 +4,13 @@ import * as api from "@/services/api";
 import { useLibrary } from "@/stores/library";
 import { extractErrorMessage } from "@/utils/importFeedback";
 import {
+  buildOrganizeMixRuleHint,
   formatByteSize,
   formatConflictPolicyLabel,
   formatConflictPreviewText,
   formatOrganizeReportFeedback,
   formatPreviewStats,
+  getOrganizeTemplatePresets,
   ORGANIZE_PLACEHOLDERS,
   ORGANIZE_TEMPLATE_PRESETS,
   renderOrganizeTemplatePreview,
@@ -32,6 +34,10 @@ export interface OrganizeExportModalProps {
   sourceLabel: string;
   /** 用于实时模板样例预览的字段 */
   templateSample?: OrganizeTemplateSample;
+  /** 本次导出涉及的分类维度名称（如 ["地点", "人物", "时间"]），用于渲染混选归类规则提示 */
+  selectedCategories?: string[];
+  /** 本次导出勾选的条目数（用于同维度多选时提示去重落盘规则） */
+  selectedItemCount?: number;
   onClose: () => void;
 }
 
@@ -48,6 +54,8 @@ export function OrganizeExportModal({
   source,
   sourceLabel,
   templateSample,
+  selectedCategories,
+  selectedItemCount,
   onClose,
 }: OrganizeExportModalProps) {
   const refreshLibrary = useLibrary((s) => s.refresh);
@@ -125,13 +133,27 @@ export function OrganizeExportModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, running, previewLoading, onClose]);
 
+  const templatePresets = useMemo(
+    () => getOrganizeTemplatePresets(templateSample),
+    [templateSample],
+  );
+
+  const mixRuleHint = useMemo(
+    () =>
+      buildOrganizeMixRuleHint({
+        categories: selectedCategories,
+        selectedItemCount,
+      }),
+    [selectedCategories, selectedItemCount],
+  );
+
   const activeTemplate = useMemo(() => {
     if (presetId === "custom") return customTemplate;
     return (
-      ORGANIZE_TEMPLATE_PRESETS.find((p) => p.id === presetId)?.template ??
-      ORGANIZE_TEMPLATE_PRESETS[0].template
+      templatePresets.find((p) => p.id === presetId)?.template ??
+      templatePresets[0].template
     );
-  }, [presetId, customTemplate]);
+  }, [presetId, customTemplate, templatePresets]);
 
   const templateCheck = useMemo(
     () => validateOrganizeTemplate(activeTemplate),
@@ -458,7 +480,7 @@ export function OrganizeExportModal({
               <section>
                 <span className="block text-xs font-medium text-moon">目录结构模板</span>
                 <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {ORGANIZE_TEMPLATE_PRESETS.map((preset) => {
+                  {templatePresets.map((preset) => {
                     const active = presetId === preset.id;
                     return (
                       <button
@@ -480,7 +502,12 @@ export function OrganizeExportModal({
                           <span className="text-xs font-medium text-moon">{preset.label}</span>
                           <span className="font-mono text-[11px] text-gold">{preset.template}</span>
                         </div>
-                        <p className="mt-1 text-[11px] text-moon-muted/85">{preset.hint}</p>
+                        <p
+                          className="mt-1 truncate text-[11px] text-moon-muted/85"
+                          title={preset.hint}
+                        >
+                          {preset.hint}
+                        </p>
                       </button>
                     );
                   })}
@@ -552,6 +579,29 @@ export function OrganizeExportModal({
                     <p className="text-red-300">{templateCheck.error}</p>
                   )}
                 </div>
+
+                {/* 混选 / 多选归类规则提示 */}
+                {mixRuleHint && (
+                  <div
+                    role="note"
+                    className={clsx(
+                      "mt-2.5 rounded-lg border px-3.5 py-2.5 text-[11px] leading-relaxed",
+                      mixRuleHint.kind === "cross_dimension"
+                        ? "border-amber-400/45 bg-amber-500/10 text-amber-100"
+                        : "border-gold/30 bg-gold/[0.06] text-moon-muted",
+                    )}
+                  >
+                    <p
+                      className={clsx(
+                        "font-medium",
+                        mixRuleHint.kind === "cross_dimension" ? "text-amber-200" : "text-moon",
+                      )}
+                    >
+                      {mixRuleHint.title}
+                    </p>
+                    <p className="mt-1">{mixRuleHint.description}</p>
+                  </div>
+                )}
               </section>
 
               {/* 4. 文件名冲突策略 */}
@@ -638,6 +688,12 @@ export function OrganizeExportModal({
                   目标：{preview.target_root} · 模板：{preview.template} · 冲突策略：
                   {formatConflictPolicyLabel(preview.conflict_policy)}
                 </p>
+                {mixRuleHint && mixRuleHint.kind === "cross_dimension" && (
+                  <p className="mt-1.5 text-[11px] text-amber-200/90">
+                    混选规则：每张照片仅落入 1 个主分类目录（当前优先级：
+                    {mixRuleHint.orderedCategories.join(" > ")}），不会重复写入多个目录。
+                  </p>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">

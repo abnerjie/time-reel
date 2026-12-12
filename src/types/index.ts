@@ -478,6 +478,14 @@ export type OrganizeSource =
   | {
       kind: "person_id";
       person_id: number;
+    }
+  | {
+      kind: "person_ids";
+      person_ids: number[];
+    }
+  | {
+      kind: "time_buckets";
+      buckets: string[];
     };
 
 export interface OrganizeRequest {

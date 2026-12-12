@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import clsx from "clsx";
 import * as api from "@/services/api";
 import { thumbUrl } from "@/services/api";
 import { useLibrary } from "@/stores/library";
@@ -8,14 +9,17 @@ import { OrganizeExportModal } from "@/components/OrganizeExportModal";
 import { extractErrorMessage } from "@/utils/importFeedback";
 import { formatPlaceDateSpan } from "@/utils/places";
 import {
+  buildPeopleExportSelection,
   findSelectedPerson,
   formatFaceScanProgress,
   getFaceScanError,
   getPersonAvatarFallback,
   isFaceScanRunning,
   resolvePeopleEmptyState,
+  selectExportablePersonIds,
   sortPeople,
   summarizePeopleHeader,
+  togglePersonSelection,
 } from "@/utils/people";
 import type { FaceScanStatus, PersonSummary, PhotoSummary } from "@/types";
 
@@ -94,18 +98,22 @@ function PeopleSkeletonGrid() {
 
 function PersonCard({
   person,
+  checked,
   editing,
   savingRename,
   renameError,
+  onToggleCheck,
   onSelect,
   onStartRename,
   onCancelRename,
   onCommitRename,
 }: {
   person: PersonSummary;
+  checked: boolean;
   editing: boolean;
   savingRename: boolean;
   renameError: string | null;
+  onToggleCheck: (personId: number) => void;
   onSelect: (personId: number) => void;
   onStartRename: (person: PersonSummary) => void;
   onCancelRename: () => void;
@@ -113,6 +121,7 @@ function PersonCard({
 }) {
   const [draft, setDraft] = useState(person.is_named ? (person.name ?? "") : "");
   const inputRef = useRef<HTMLInputElement>(null);
+  const canCheck = person.photo_count > 0;
 
   useEffect(() => {
     if (editing) {
@@ -142,19 +151,53 @@ function PersonCard({
           handleCardActivate();
         }
       }}
-      className="group relative flex cursor-pointer flex-col items-center rounded-xl border border-[var(--border)] bg-white/[0.04] px-4 py-5 text-center transition-all duration-200 ease-cinema hover:border-gold/50 hover:bg-white/[0.07] hover:shadow-[0_14px_36px_rgba(0,0,0,0.4)] focus:outline-none focus:ring-2 focus:ring-gold/60"
+      className={clsx(
+        "group relative flex cursor-pointer flex-col items-center rounded-xl border px-4 py-5 text-center transition-all duration-200 ease-cinema focus:outline-none focus:ring-2 focus:ring-gold/60",
+        checked
+          ? "border-gold/75 bg-gold/12 shadow-[0_0_0_1px_rgba(212,175,122,0.25),0_14px_36px_rgba(0,0,0,0.4)]"
+          : "border-[var(--border)] bg-white/[0.04] hover:border-gold/50 hover:bg-white/[0.07] hover:shadow-[0_14px_36px_rgba(0,0,0,0.4)]",
+      )}
     >
       {!editing && (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onStartRename(person);
-          }}
-          className="absolute right-2.5 top-2.5 rounded-full border border-[var(--border)] bg-ink/85 px-2.5 py-0.5 text-[11px] text-moon-muted opacity-0 backdrop-blur-sm transition-all hover:border-gold/50 hover:text-gold focus:opacity-100 group-hover:opacity-100"
-        >
-          重命名
-        </button>
+        <>
+          <label
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
+            title={
+              canCheck
+                ? checked
+                  ? `取消选择「${person.display_name}」`
+                  : `勾选「${person.display_name}」用于整理导出`
+                : "该人物暂无可导出照片"
+            }
+            className={clsx(
+              "absolute left-2.5 top-2.5 z-10 flex h-6 w-6 items-center justify-center rounded-md border backdrop-blur-sm transition-all",
+              checked
+                ? "border-gold/80 bg-ink/90 opacity-100"
+                : "border-[var(--border)] bg-ink/75 opacity-80 hover:border-gold/60 hover:opacity-100",
+              canCheck ? "cursor-pointer" : "cursor-not-allowed opacity-35",
+            )}
+          >
+            <input
+              type="checkbox"
+              disabled={!canCheck}
+              checked={checked}
+              onChange={() => onToggleCheck(person.id)}
+              aria-label={`选择人物 ${person.display_name}`}
+              className="h-3.5 w-3.5 cursor-pointer accent-[#d4af7a] disabled:cursor-not-allowed"
+            />
+          </label>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onStartRename(person);
+            }}
+            className="absolute right-2.5 top-2.5 rounded-full border border-[var(--border)] bg-ink/85 px-2.5 py-0.5 text-[11px] text-moon-muted opacity-0 backdrop-blur-sm transition-all hover:border-gold/50 hover:text-gold focus:opacity-100 group-hover:opacity-100"
+          >
+            重命名
+          </button>
+        </>
       )}
 
       <PersonAvatar
@@ -270,6 +313,10 @@ export function PeoplePage() {
   const [detailError, setDetailError] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
 
+  // 列表层多选导出状态
+  const [checkedPersonIds, setCheckedPersonIds] = useState<number[]>([]);
+  const [batchExportOpen, setBatchExportOpen] = useState(false);
+
   const refreshPeople = useCallback(async () => {
     const list = await api.listPeople();
     setPeople(sortPeople(list));
@@ -354,6 +401,59 @@ export function PeoplePage() {
     }
     return null;
   }, [fetchedSelectedPerson, people, personParam, selectedPersonId]);
+
+  const exportablePersonIds = useMemo(
+    () => selectExportablePersonIds(people, false),
+    [people],
+  );
+  const exportableNamedPersonIds = useMemo(
+    () => selectExportablePersonIds(people, true),
+    [people],
+  );
+
+  // 人物列表刷新时自动剔除已不存在或无照片的已选人物 ID
+  useEffect(() => {
+    const valid = new Set(exportablePersonIds);
+    setCheckedPersonIds((prev) => {
+      const next = prev.filter((id) => valid.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [exportablePersonIds]);
+
+  const checkedPersonSet = useMemo(
+    () => new Set(checkedPersonIds),
+    [checkedPersonIds],
+  );
+  const allPeopleSelected =
+    exportablePersonIds.length > 0 &&
+    exportablePersonIds.every((id) => checkedPersonSet.has(id));
+
+  const peopleExportSelection = useMemo(
+    () => buildPeopleExportSelection(people, checkedPersonIds),
+    [people, checkedPersonIds],
+  );
+
+  const handleTogglePersonCheck = useCallback((personId: number) => {
+    setCheckedPersonIds((prev) => togglePersonSelection(prev, personId));
+  }, []);
+
+  const handleToggleSelectAllPeople = useCallback(() => {
+    setCheckedPersonIds((prev) => {
+      const prevSet = new Set(prev);
+      const isAll =
+        exportablePersonIds.length > 0 &&
+        exportablePersonIds.every((id) => prevSet.has(id));
+      return isAll ? [] : [...exportablePersonIds];
+    });
+  }, [exportablePersonIds]);
+
+  const handleSelectNamedPeople = useCallback(() => {
+    setCheckedPersonIds([...exportableNamedPersonIds]);
+  }, [exportableNamedPersonIds]);
+
+  const handleClearPeopleSelection = useCallback(() => {
+    setCheckedPersonIds([]);
+  }, []);
 
   // 直接打开 ?person=ID 时，如果列表里还没找到，单独拉一次 get_person
   useEffect(() => {
@@ -725,6 +825,8 @@ export function PeoplePage() {
             tag: selectedPerson ? selectedPerson.display_name : `人物#${selectedPersonId}`,
             person: selectedPerson ? selectedPerson.display_name : `人物#${selectedPersonId}`,
           }}
+          selectedCategories={["人物"]}
+          selectedItemCount={1}
           onClose={() => setExportOpen(false)}
         />
       </div>
@@ -753,6 +855,20 @@ export function PeoplePage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {exportablePersonIds.length > 0 && (
+            <button
+              type="button"
+              onClick={handleToggleSelectAllPeople}
+              className={clsx(
+                "shrink-0 rounded-full border px-3.5 py-1.5 text-xs transition-colors",
+                allPeopleSelected
+                  ? "border-gold/55 bg-gold/15 text-gold hover:bg-gold/25"
+                  : "border-[var(--border)] bg-white/[0.03] text-moon-muted hover:border-gold/45 hover:text-gold",
+              )}
+            >
+              {allPeopleSelected ? "取消全选人物" : "全选人物"}
+            </button>
+          )}
           {scanRunning && progressInfo ? (
             <>
               <div className="flex min-w-[200px] flex-col gap-1.5 rounded-lg border border-[var(--border)] bg-white/[0.04] px-3 py-1.5">
@@ -800,6 +916,57 @@ export function PeoplePage() {
           )}
         </div>
       </header>
+
+      {/* 列表层多选人物时的吸顶批量导出操作栏 */}
+      {peopleExportSelection && (
+        <div
+          role="toolbar"
+          aria-label="人物整理导出操作栏"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-gold/25 bg-ink-navy/95 px-6 py-2.5 shadow-[0_8px_30px_rgba(0,0,0,0.45)] backdrop-blur-md"
+        >
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-gold/15 px-2.5 py-0.5 font-medium text-gold">
+              已选 <span className="font-mono">{peopleExportSelection.personIds.length}</span> 位人物
+            </span>
+            {peopleExportSelection.hasUnnamed && (
+              <span className="text-[11px] text-moon-muted">
+                未命名人物将按「未命名 N」创建目录
+              </span>
+            )}
+            {exportableNamedPersonIds.length > 0 &&
+              exportableNamedPersonIds.length < exportablePersonIds.length && (
+                <button
+                  type="button"
+                  onClick={handleSelectNamedPeople}
+                  className="px-1.5 py-0.5 text-moon-muted transition-colors hover:text-gold"
+                >
+                  仅选已命名 ({exportableNamedPersonIds.length})
+                </button>
+              )}
+            <button
+              type="button"
+              onClick={handleToggleSelectAllPeople}
+              className="px-1.5 py-0.5 text-moon-muted transition-colors hover:text-gold"
+            >
+              {allPeopleSelected ? "取消全选" : "全选全部"}
+            </button>
+            <button
+              type="button"
+              onClick={handleClearPeopleSelection}
+              className="px-1.5 py-0.5 text-moon-muted transition-colors hover:text-moon"
+            >
+              取消选择
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBatchExportOpen(true)}
+            className="rounded-md bg-gold px-3.5 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-[#e3c08e]"
+          >
+            ✦ 整理导出…
+          </button>
+        </div>
+      )}
 
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
         {initialLoading && scanStatus === null ? (
@@ -908,9 +1075,11 @@ export function PeoplePage() {
                   <PersonCard
                     key={person.id}
                     person={person}
+                    checked={checkedPersonSet.has(person.id)}
                     editing={renamingId === person.id}
                     savingRename={savingRename}
                     renameError={renamingId === person.id ? renameError : null}
+                    onToggleCheck={handleTogglePersonCheck}
                     onSelect={openPerson}
                     onStartRename={handleStartRename}
                     onCancelRename={handleCancelRename}
@@ -922,6 +1091,16 @@ export function PeoplePage() {
           </div>
         )}
       </div>
+
+      <OrganizeExportModal
+        open={batchExportOpen && Boolean(peopleExportSelection)}
+        source={peopleExportSelection?.source ?? null}
+        sourceLabel={peopleExportSelection?.sourceLabel ?? ""}
+        templateSample={peopleExportSelection?.templateSample}
+        selectedCategories={["人物"]}
+        selectedItemCount={peopleExportSelection?.personIds.length ?? 0}
+        onClose={() => setBatchExportOpen(false)}
+      />
     </div>
   );
 }

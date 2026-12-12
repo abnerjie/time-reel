@@ -13,6 +13,24 @@ export interface OrganizeTemplatePreset {
   hint: string;
 }
 
+/** 后端主分类优先级顺序（与 `src-tauri/src/organize.rs` 的 `category_priority` 严格一致） */
+export const ORGANIZE_CATEGORY_PRIORITY: readonly string[] = [
+  "我的标签",
+  "场景",
+  "地点",
+  "人物",
+  "相机",
+  "镜头",
+  "方向",
+  "其他自动标签",
+  "时间",
+] as const;
+
+export function getOrganizeCategoryPriority(category: string): number {
+  const idx = ORGANIZE_CATEGORY_PRIORITY.indexOf(category.trim());
+  return idx === -1 ? ORGANIZE_CATEGORY_PRIORITY.length : idx;
+}
+
 /** 精选目录结构模板（与后端 `src-tauri/src/organize.rs` 占位符完全对齐） */
 export const ORGANIZE_TEMPLATE_PRESETS: readonly OrganizeTemplatePreset[] = [
   {
@@ -173,6 +191,104 @@ export function renderOrganizeTemplatePreview(
     });
 
   return `${segments.join("/")}/${data.fileName}`;
+}
+
+/** 渲染相对目录（不含文件名），供预设模板示例实时展示 */
+export function renderOrganizeDirPreview(
+  template: string,
+  sample?: OrganizeTemplateSample,
+): string {
+  const full = renderOrganizeTemplatePreview(template, sample);
+  if (!full) return "";
+  const idx = full.lastIndexOf("/");
+  return idx >= 0 ? `${full.slice(0, idx)}/` : "";
+}
+
+/** 根据当前选中维度的样例动态生成模板预设提示（避免写死示例文案） */
+export function getOrganizeTemplatePresets(
+  sample?: OrganizeTemplateSample,
+): OrganizeTemplatePreset[] {
+  return ORGANIZE_TEMPLATE_PRESETS.map((preset) => {
+    const dir = renderOrganizeDirPreview(preset.template, sample);
+    return {
+      ...preset,
+      hint: dir ? `如 ${dir}` : preset.hint,
+    };
+  });
+}
+
+export interface OrganizeMixRuleHint {
+  kind: "same_dimension_multi" | "cross_dimension";
+  /** 按后端主分类优先级排序后的已选维度名称 */
+  orderedCategories: string[];
+  title: string;
+  description: string;
+}
+
+/**
+ * 构造跨维度混选 / 同维度多选的归类规则提示文案。
+ * 与后端 `resolve_primary_category_and_tag` 规则完全一致：每张照片只落单一目录，不重复复制。
+ */
+export function buildOrganizeMixRuleHint(params: {
+  categories?: readonly string[];
+  selectedItemCount?: number;
+}): OrganizeMixRuleHint | null {
+  const rawCategories = params.categories ?? [];
+  const uniqueCategories: string[] = [];
+  const seen = new Set<string>();
+  for (const cat of rawCategories) {
+    const trimmed = cat.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    uniqueCategories.push(trimmed);
+  }
+
+  if (uniqueCategories.length === 0) return null;
+
+  const orderedCategories = [...uniqueCategories].sort((a, b) => {
+    const diff = getOrganizeCategoryPriority(a) - getOrganizeCategoryPriority(b);
+    return diff !== 0 ? diff : a.localeCompare(b, "zh-CN");
+  });
+
+  if (orderedCategories.length >= 2) {
+    const priorityChain = orderedCategories.join(" > ");
+    return {
+      kind: "cross_dimension",
+      orderedCategories,
+      title: "混选归类规则：每张照片只会落入 1 个主分类目录",
+      description: `当前同时选择了「${orderedCategories.join("、")}」共 ${orderedCategories.length} 个维度。为避免重复复制并保证移动模式一致，同一张照片若同时命中多个已选维度，将按主分类优先级（${priorityChain}）归入优先级最高的目录，不会同时进入多个文件夹。如需在分类目录下再按拍摄时间细分，可选用 <分类>/<标签>/<年>-<月>/ 模板。`,
+    };
+  }
+
+  const count = params.selectedItemCount ?? 0;
+  if (count < 2) return null;
+
+  const onlyCat = orderedCategories[0];
+  let description: string;
+  switch (onlyCat) {
+    case "地点":
+      description =
+        "多选地点时，各地区照片将分别落入「地点/<地名>/」；每张照片只导出一次，若同时命中多个地点标签，将按勾选顺序归入首个匹配目录。";
+      break;
+    case "人物":
+      description =
+        "多选人物时，各人物照片将分别落入「人物/<姓名>/」；若同一张合照同时包含多位已选人物，每张照片仅导出一次，按勾选顺序归入首个匹配人物目录。";
+      break;
+    case "时间":
+      description =
+        "多选时间分组时，各年月照片将分别落入对应目录（如「时间/2026-08/」）；若同时选中整年与该年下的具体月份，照片会优先归入更具体的月份目录，不会重复导出。";
+      break;
+    default:
+      description = `当前在「${onlyCat}」下选择了 ${count} 项，每张照片仅导出一次；若单张照片同时命中多项，将按勾选顺序归入首个匹配目录。`;
+      break;
+  }
+
+  return {
+    kind: "same_dimension_multi",
+    orderedCategories,
+    title: `多选归类说明：每张照片仅导出 1 份（${onlyCat}）`,
+    description,
+  };
 }
 
 /** 格式化字节数为人类可读文本 */

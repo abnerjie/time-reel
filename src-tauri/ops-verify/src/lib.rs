@@ -771,4 +771,455 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn dimensions_time_place_person_and_mixed_priority_export() {
+        use std::collections::HashMap;
+        use chrono::{Local, TimeZone};
+
+        let base = temp_dir("dimensions");
+        let src_dir = base.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let ts_2026_08 = Local
+            .with_ymd_and_hms(2026, 8, 15, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let ts_2025_12 = Local
+            .with_ymd_and_hms(2025, 12, 20, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+
+        let f1 = src_dir.join("p1.jpg");
+        let f2 = src_dir.join("p2.jpg");
+        let f3 = src_dir.join("p3.jpg");
+        fs::write(&f1, b"P1").unwrap();
+        fs::write(&f2, b"P2").unwrap();
+        fs::write(&f3, b"P3").unwrap();
+
+        // 1. 时间维度：月桶 `2026-08` + 年桶 `年份:2025` + `unknown`
+        let dst_time = base.join("dst_time");
+        fs::create_dir_all(&dst_time).unwrap();
+        let time_photos = vec![
+            make_photo(1, &f1, Some(ts_2026_08), vec![]),
+            make_photo(2, &f2, Some(ts_2025_12), vec![]),
+            make_photo(3, &f3, None, vec![]),
+        ];
+        let time_ctx = OrganizeRenderContext {
+            preferred_time_buckets: vec!["2026-08".into(), "年份:2025".into(), "unknown".into()],
+            ..Default::default()
+        };
+        let time_plan = plan_organize_export(
+            &time_photos,
+            &time_ctx,
+            &dst_time,
+            &[src_dir.to_string_lossy().into_owned()],
+            OrganizeMode::Copy,
+            "<分类>/<标签>/",
+            ConflictPolicy::Rename,
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let time_rep = execute_organize_plan(
+            &time_plan,
+            &cancel,
+            ExecuteOptions::default(),
+            |_| {},
+            |_, _, _| Ok(()),
+        );
+        assert_eq!(time_rep.succeeded, 3);
+        assert!(dst_time.join("时间").join("2026-08").join("p1.jpg").exists());
+        assert!(dst_time.join("时间").join("2025").join("p2.jpg").exists());
+        assert!(dst_time.join("时间").join("未知时间").join("p3.jpg").exists());
+
+        // 同选整年标签与具体月标签时，月粒度优先
+        let photo_both_ym = make_photo(
+            10,
+            &f1,
+            Some(ts_2026_08),
+            vec![(100, "年份:2026", "auto"), (101, "2026-08", "auto")],
+        );
+        let ctx_ym = OrganizeRenderContext {
+            preferred_tag_ids: vec![100, 101],
+            ..Default::default()
+        };
+        assert_eq!(
+            render_relative_dir("<分类>/<标签>/", &photo_both_ym, &ctx_ym).unwrap(),
+            PathBuf::from("时间").join("2026-08")
+        );
+
+        // 2. 地点维度：多选地点各自落 `地点/<地名>/`
+        let dst_place = base.join("dst_place");
+        fs::create_dir_all(&dst_place).unwrap();
+        let place_photos = vec![
+            make_photo(1, &f1, Some(ts_2026_08), vec![(201, "地点:深圳市·南山区", "auto")]),
+            make_photo(2, &f2, Some(ts_2025_12), vec![(202, "地点:香港·香港島", "auto")]),
+        ];
+        let place_ctx = OrganizeRenderContext {
+            preferred_tag_ids: vec![201, 202],
+            ..Default::default()
+        };
+        let place_plan = plan_organize_export(
+            &place_photos,
+            &place_ctx,
+            &dst_place,
+            &[src_dir.to_string_lossy().into_owned()],
+            OrganizeMode::Copy,
+            "<分类>/<标签>/",
+            ConflictPolicy::Rename,
+        )
+        .unwrap();
+        let place_rep = execute_organize_plan(
+            &place_plan,
+            &cancel,
+            ExecuteOptions::default(),
+            |_| {},
+            |_, _, _| Ok(()),
+        );
+        assert_eq!(place_rep.succeeded, 2);
+        assert!(dst_place.join("地点").join("深圳市·南山区").join("p1.jpg").exists());
+        assert!(dst_place.join("地点").join("香港·香港島").join("p2.jpg").exists());
+
+        // 3. 人物维度：多选人物（含合照与未命名人物），每张照片仅落盘 1 次
+        let dst_people = base.join("dst_people");
+        fs::create_dir_all(&dst_people).unwrap();
+        let mut p_group = make_photo(1, &f1, Some(ts_2026_08), vec![]);
+        p_group.people = vec!["小明".into(), "小红".into()];
+        let mut p_unnamed = make_photo(2, &f2, Some(ts_2025_12), vec![]);
+        p_unnamed.people = vec![];
+        let mut photo_person_ids = HashMap::new();
+        photo_person_ids.insert(1, vec![10, 11]); // 合照同时包含人物 10 与 11
+        photo_person_ids.insert(2, vec![12]);
+        let people_ctx = OrganizeRenderContext {
+            preferred_people: vec![
+                (10, "小明".into()),
+                (11, "小红".into()),
+                (12, "未命名 1".into()),
+            ],
+            photo_person_ids,
+            ..Default::default()
+        };
+        let people_plan = plan_organize_export(
+            &[p_group, p_unnamed],
+            &people_ctx,
+            &dst_people,
+            &[src_dir.to_string_lossy().into_owned()],
+            OrganizeMode::Copy,
+            "<分类>/<标签>/",
+            ConflictPolicy::Rename,
+        )
+        .unwrap();
+        let people_rep = execute_organize_plan(
+            &people_plan,
+            &cancel,
+            ExecuteOptions::default(),
+            |_| {},
+            |_, _, _| Ok(()),
+        );
+        assert_eq!(people_rep.succeeded, 2);
+        assert!(dst_people.join("人物").join("小明").join("p1.jpg").exists());
+        assert!(!dst_people.join("人物").join("小红").join("p1.jpg").exists());
+        assert!(dst_people.join("人物").join("未命名 1").join("p2.jpg").exists());
+
+        // 4. 跨维度混选（地点 + 人物 + 时间）：按主分类优先级（地点 > 人物 > 时间）落单一目录
+        let dst_mixed = base.join("dst_mixed");
+        fs::create_dir_all(&dst_mixed).unwrap();
+        let mixed_photos = vec![
+            // 三者全命中 → 落 地点/深圳市·南山区/
+            make_photo(
+                1,
+                &f1,
+                Some(ts_2026_08),
+                vec![
+                    (301, "地点:深圳市·南山区", "auto"),
+                    (302, "人物:小明", "custom"),
+                    (303, "2026-08", "auto"),
+                ],
+            ),
+            // 命中 人物 + 时间 → 落 人物/小明/
+            make_photo(
+                2,
+                &f2,
+                Some(ts_2026_08),
+                vec![(302, "人物:小明", "custom"), (303, "2026-08", "auto")],
+            ),
+            // 仅命中 时间 → 落 时间/2026-08/
+            make_photo(3, &f3, Some(ts_2026_08), vec![(303, "2026-08", "auto")]),
+        ];
+        // 故意把时间放前面、地点放后面，验证仍严格走主分类优先级（而非输入顺序）
+        let mixed_ctx = OrganizeRenderContext {
+            preferred_tag_ids: vec![303, 302, 301],
+            ..Default::default()
+        };
+        let mixed_plan = plan_organize_export(
+            &mixed_photos,
+            &mixed_ctx,
+            &dst_mixed,
+            &[src_dir.to_string_lossy().into_owned()],
+            OrganizeMode::Copy,
+            "<分类>/<标签>/",
+            ConflictPolicy::Rename,
+        )
+        .unwrap();
+        assert_eq!(mixed_plan.preview.total_photos, 3);
+        assert_eq!(mixed_plan.preview.will_write_count, 3);
+        let mixed_rep = execute_organize_plan(
+            &mixed_plan,
+            &cancel,
+            ExecuteOptions::default(),
+            |_| {},
+            |_, _, _| Ok(()),
+        );
+        assert_eq!(mixed_rep.succeeded, 3);
+        assert!(dst_mixed.join("地点").join("深圳市·南山区").join("p1.jpg").exists());
+        assert!(!dst_mixed.join("人物").join("小明").join("p1.jpg").exists());
+        assert!(!dst_mixed.join("时间").join("2026-08").join("p1.jpg").exists());
+
+        assert!(dst_mixed.join("人物").join("小明").join("p2.jpg").exists());
+        assert!(!dst_mixed.join("时间").join("2026-08").join("p2.jpg").exists());
+
+        assert!(dst_mixed.join("时间").join("2026-08").join("p3.jpg").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn real_fixture_time_buckets_places_and_people_db_export() {
+        let fixture_db = Path::new("/home/nan/agent-handoff/fixtures/tr-919.db");
+        assert!(fixture_db.exists(), "缺少 fixture: {}", fixture_db.display());
+
+        let base = temp_dir("fixture-dims");
+        let work_db = base.join("tr-919-dims.db");
+        fs::copy(fixture_db, &work_db).unwrap();
+
+        let fake_lib = base.join("lib");
+        fs::create_dir_all(&fake_lib).unwrap();
+
+        let opts = SqliteConnectOptions::new()
+            .filename(&work_db)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+
+        sqlx::query("DELETE FROM library_folders").execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO library_folders (path, added_at, last_scanned_at, video_skipped) VALUES (?, 1, 1, 0)",
+        )
+        .bind(fake_lib.to_string_lossy().into_owned())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM user_settings WHERE key = 'library_path'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 给一个真实人物命名为「测试家人」，保留另一位为未命名
+        let top_people: Vec<i64> = sqlx::query_scalar(
+            r#"SELECT p.id FROM people p
+               INNER JOIN faces f ON f.person_id = p.id
+               INNER JOIN photos ph ON ph.id = f.photo_id
+               WHERE ph.decode_status = 'ok'
+               GROUP BY p.id
+               ORDER BY COUNT(DISTINCT f.photo_id) DESC, p.id ASC
+               LIMIT 2"#,
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(top_people.len(), 2);
+        let named_pid = top_people[0];
+        let unnamed_pid = top_people[1];
+        sqlx::query("UPDATE people SET name = '测试家人' WHERE id = ?")
+            .bind(named_pid)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 为两个地点、两个时间月、两个人物各自挑出若干照片写入真实临时文件
+        let hk_tag: i64 = sqlx::query_scalar("SELECT id FROM tags WHERE name = '地点:香港·香港島'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let sz_tag: i64 = sqlx::query_scalar("SELECT id FROM tags WHERE name = '地点:深圳市·南山区'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let dec_tag: i64 = sqlx::query_scalar("SELECT id FROM tags WHERE name = '2025-12'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        let hk_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT p.id FROM photos p JOIN photo_tags pt ON pt.photo_id = p.id WHERE pt.tag_id = ? AND p.decode_status = 'ok' LIMIT 2",
+        )
+        .bind(hk_tag)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let sz_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT p.id FROM photos p JOIN photo_tags pt ON pt.photo_id = p.id WHERE pt.tag_id = ? AND p.decode_status = 'ok' LIMIT 2",
+        )
+        .bind(sz_tag)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let dec_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT p.id FROM photos p JOIN photo_tags pt ON pt.photo_id = p.id WHERE pt.tag_id = ? AND p.decode_status = 'ok' LIMIT 2",
+        )
+        .bind(dec_tag)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let p_named_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT p.id FROM photos p JOIN faces f ON f.photo_id = p.id WHERE f.person_id = ? AND p.decode_status = 'ok' LIMIT 2",
+        )
+        .bind(named_pid)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let p_unnamed_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT p.id FROM photos p JOIN faces f ON f.photo_id = p.id WHERE f.person_id = ? AND p.decode_status = 'ok' AND p.id NOT IN (SELECT photo_id FROM faces WHERE person_id = ?) LIMIT 2",
+        )
+        .bind(unnamed_pid)
+        .bind(named_pid)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        let mut touched: Vec<i64> = Vec::new();
+        touched.extend(&hk_ids);
+        touched.extend(&sz_ids);
+        touched.extend(&dec_ids);
+        touched.extend(&p_named_ids);
+        touched.extend(&p_unnamed_ids);
+        touched.sort_unstable();
+        touched.dedup();
+
+        for &pid in &touched {
+            let fname = format!("photo_{pid}.jpg");
+            let fpath = fake_lib.join(&fname);
+            let data = format!("DATA-{pid}").into_bytes();
+            fs::write(&fpath, &data).unwrap();
+            sqlx::query("UPDATE photos SET file_path = ?, file_name = ?, file_size = ? WHERE id = ?")
+                .bind(fpath.to_string_lossy().into_owned())
+                .bind(&fname)
+                .bind(data.len() as i64)
+                .bind(pid)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        let cancel = AtomicBool::new(false);
+
+        // A. TimeBuckets 从 DB 按 `2025-12` 导出
+        let dst_time = base.join("out_time");
+        fs::create_dir_all(&dst_time).unwrap();
+        let time_req = OrganizeRequest {
+            source: OrganizeSource::TimeBuckets {
+                buckets: vec!["2025-12".into()],
+            },
+            target_root: dst_time.to_string_lossy().into_owned(),
+            mode: OrganizeMode::Copy,
+            template: "<分类>/<标签>/".into(),
+            conflict_policy: ConflictPolicy::Rename,
+        };
+        let time_plan = build_organize_plan_from_db(&pool, &time_req).await.unwrap();
+        let time_rep = execute_organize_plan(
+            &time_plan,
+            &cancel,
+            ExecuteOptions::default(),
+            |_| {},
+            |_, _, _| Ok(()),
+        );
+        assert!(time_rep.succeeded >= dec_ids.len());
+        for &pid in &dec_ids {
+            assert!(dst_time
+                .join("时间")
+                .join("2025-12")
+                .join(format!("photo_{pid}.jpg"))
+                .exists());
+        }
+
+        // B. TagIds 多选两个地点
+        let dst_places = base.join("out_places");
+        fs::create_dir_all(&dst_places).unwrap();
+        let place_req = OrganizeRequest {
+            source: OrganizeSource::TagIds {
+                tag_ids: vec![hk_tag, sz_tag],
+            },
+            target_root: dst_places.to_string_lossy().into_owned(),
+            mode: OrganizeMode::Copy,
+            template: "<分类>/<标签>/".into(),
+            conflict_policy: ConflictPolicy::Rename,
+        };
+        let place_plan = build_organize_plan_from_db(&pool, &place_req).await.unwrap();
+        let place_rep = execute_organize_plan(
+            &place_plan,
+            &cancel,
+            ExecuteOptions::default(),
+            |_| {},
+            |_, _, _| Ok(()),
+        );
+        assert!(place_rep.succeeded >= hk_ids.len() + sz_ids.len());
+        for &pid in &hk_ids {
+            assert!(dst_places
+                .join("地点")
+                .join("香港·香港島")
+                .join(format!("photo_{pid}.jpg"))
+                .exists());
+        }
+        for &pid in &sz_ids {
+            assert!(dst_places
+                .join("地点")
+                .join("深圳市·南山区")
+                .join(format!("photo_{pid}.jpg"))
+                .exists());
+        }
+
+        // C. PersonIds 多选已命名 + 未命名人物
+        let dst_people = base.join("out_people");
+        fs::create_dir_all(&dst_people).unwrap();
+        let people_req = OrganizeRequest {
+            source: OrganizeSource::PersonIds {
+                person_ids: vec![named_pid, unnamed_pid],
+            },
+            target_root: dst_people.to_string_lossy().into_owned(),
+            mode: OrganizeMode::Copy,
+            template: "<分类>/<标签>/".into(),
+            conflict_policy: ConflictPolicy::Rename,
+        };
+        let people_plan = build_organize_plan_from_db(&pool, &people_req).await.unwrap();
+        let people_rep = execute_organize_plan(
+            &people_plan,
+            &cancel,
+            ExecuteOptions::default(),
+            |_| {},
+            |_, _, _| Ok(()),
+        );
+        assert!(people_rep.succeeded >= p_named_ids.len() + p_unnamed_ids.len());
+        for &pid in &p_named_ids {
+            assert!(dst_people
+                .join("人物")
+                .join("测试家人")
+                .join(format!("photo_{pid}.jpg"))
+                .exists());
+        }
+        for &pid in &p_unnamed_ids {
+            assert!(dst_people
+                .join("人物")
+                .join("未命名 1")
+                .join(format!("photo_{pid}.jpg"))
+                .exists());
+        }
+
+        pool.close().await;
+        let _ = fs::remove_dir_all(&base);
+    }
 }

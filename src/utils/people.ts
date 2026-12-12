@@ -1,4 +1,5 @@
-import type { FaceScanStatus, PersonSummary } from "@/types";
+import type { FaceScanStatus, OrganizeSource, PersonSummary } from "@/types";
+import type { OrganizeTemplateSample } from "@/utils/organize";
 
 const ACTIVE_PHASES = new Set(["downloading", "loading", "scanning", "clustering"]);
 
@@ -170,4 +171,87 @@ export function findSelectedPerson(
   const id = Number(personIdParam);
   if (!Number.isInteger(id) || id <= 0) return null;
   return people.find((p) => p.id === id) ?? null;
+}
+
+/** 切换单个人物的勾选状态（纯函数） */
+export function togglePersonSelection(
+  selectedPersonIds: readonly number[],
+  personId: number,
+): number[] {
+  if (selectedPersonIds.includes(personId)) {
+    return selectedPersonIds.filter((id) => id !== personId);
+  }
+  return [...selectedPersonIds, personId];
+}
+
+/** 获取全部可导出的人物 ID（仅包含 photo_count > 0 的人物；可选只选已命名人物） */
+export function selectExportablePersonIds(
+  people: readonly PersonSummary[],
+  namedOnly = false,
+): number[] {
+  return people
+    .filter((p) => p.photo_count > 0 && (!namedOnly || p.is_named))
+    .map((p) => p.id);
+}
+
+export interface PeopleExportSelection {
+  selectedPeople: PersonSummary[];
+  personIds: number[];
+  hasUnnamed: boolean;
+  estimatedPhotoCount: number;
+  source: OrganizeSource;
+  sourceLabel: string;
+  templateSample: OrganizeTemplateSample;
+}
+
+/** 根据已勾选人物构造整理导出上下文与动态模板样例；无有效人物时返回 null */
+export function buildPeopleExportSelection(
+  people: readonly PersonSummary[],
+  selectedPersonIds: readonly number[],
+): PeopleExportSelection | null {
+  if (people.length === 0 || selectedPersonIds.length === 0) return null;
+
+  const lookup = new Map<number, PersonSummary>();
+  for (const p of people) {
+    if (p.photo_count > 0) lookup.set(p.id, p);
+  }
+
+  const seen = new Set<number>();
+  const selectedPeople: PersonSummary[] = [];
+  for (const id of selectedPersonIds) {
+    if (seen.has(id)) continue;
+    const person = lookup.get(id);
+    if (!person) continue;
+    seen.add(id);
+    selectedPeople.push(person);
+  }
+
+  if (selectedPeople.length === 0) return null;
+
+  const personIds = selectedPeople.map((p) => p.id);
+  const hasUnnamed = selectedPeople.some((p) => !p.is_named);
+  const estimatedPhotoCount = selectedPeople.reduce((sum, p) => sum + p.photo_count, 0);
+  const names = selectedPeople
+    .slice(0, 3)
+    .map((p) => p.display_name)
+    .join("、");
+  const more = selectedPeople.length > 3 ? ` 等 ${selectedPeople.length} 位人物` : "";
+  const sourceLabel = `来自人物 · 已选「${names}」${more}（约 ${estimatedPhotoCount} 张，合照去重张数以预览为准）`;
+
+  const first = selectedPeople[0];
+  const templateSample: OrganizeTemplateSample = {
+    category: "人物",
+    tag: first.display_name,
+    person: first.display_name,
+  };
+
+  return {
+    selectedPeople,
+    personIds,
+    hasUnnamed,
+    estimatedPhotoCount,
+    source: { kind: "person_ids", person_ids: personIds },
+    sourceLabel,
+    templateSample,
+  };
 }

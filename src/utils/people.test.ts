@@ -1,14 +1,17 @@
 import { describe, expect, it } from "vitest";
 import type { FaceScanStatus, PersonSummary } from "@/types";
 import {
+  buildPeopleExportSelection,
   findSelectedPerson,
   formatFaceScanProgress,
   getFaceScanError,
   getPersonAvatarFallback,
   isFaceScanRunning,
   resolvePeopleEmptyState,
+  selectExportablePersonIds,
   sortPeople,
   summarizePeopleHeader,
+  togglePersonSelection,
 } from "./people";
 
 function makeStatus(overrides: {
@@ -263,5 +266,49 @@ describe("sortPeople / getPersonAvatarFallback / summarizePeopleHeader / findSel
     expect(findSelectedPerson(list, "99")).toBeNull();
     expect(findSelectedPerson(list, "abc")).toBeNull();
     expect(findSelectedPerson(list, null)).toBeNull();
+  });
+});
+
+describe("people multi-select export helpers", () => {
+  const peopleList: PersonSummary[] = [
+    makePerson({ id: 1, name: "小明", display_name: "小明", is_named: true, photo_count: 15 }),
+    makePerson({ id: 2, name: "小红", display_name: "小红", is_named: true, photo_count: 8 }),
+    makePerson({ id: 3, name: null, display_name: "未命名 1", is_named: false, photo_count: 20 }),
+    makePerson({ id: 4, name: "空人物", display_name: "空人物", is_named: true, photo_count: 0 }),
+  ];
+
+  it("支持多选切换与区分已命名/全部可导出人物", () => {
+    let selected = togglePersonSelection([], 1);
+    selected = togglePersonSelection(selected, 3);
+    expect(selected).toEqual([1, 3]);
+    selected = togglePersonSelection(selected, 1);
+    expect(selected).toEqual([3]);
+
+    expect(selectExportablePersonIds(peopleList, false)).toEqual([1, 2, 3]);
+    expect(selectExportablePersonIds(peopleList, true)).toEqual([1, 2]);
+  });
+
+  it("构造 PersonIds 导出来源、未命名标记与动态模板样例，并屏蔽空导出", () => {
+    const sel = buildPeopleExportSelection(peopleList, [1, 3, 4]);
+    expect(sel).not.toBeNull();
+    expect(sel?.personIds).toEqual([1, 3]);
+    expect(sel?.hasUnnamed).toBe(true);
+    expect(sel?.source).toEqual({ kind: "person_ids", person_ids: [1, 3] });
+    expect(sel?.templateSample).toEqual({
+      category: "人物",
+      tag: "小明",
+      person: "小明",
+    });
+
+    const singleUnnamed = buildPeopleExportSelection(peopleList, [3]);
+    expect(singleUnnamed?.templateSample).toEqual({
+      category: "人物",
+      tag: "未命名 1",
+      person: "未命名 1",
+    });
+
+    expect(buildPeopleExportSelection(peopleList, [])).toBeNull();
+    expect(buildPeopleExportSelection(peopleList, [4])).toBeNull();
+    expect(buildPeopleExportSelection([], [1])).toBeNull();
   });
 });

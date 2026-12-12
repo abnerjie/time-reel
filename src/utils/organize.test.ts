@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildOrganizeMixRuleHint,
   formatByteSize,
   formatConflictPreviewText,
   formatOrganizeReportFeedback,
   formatPreviewStats,
+  getOrganizeTemplatePresets,
+  renderOrganizeDirPreview,
   renderOrganizeTemplatePreview,
   validateOrganizeTemplate,
 } from "@/utils/organize";
@@ -158,5 +161,72 @@ describe("organize preview & conflict formatting", () => {
     const failFb = formatOrganizeReportFeedback(failReport);
     expect(failFb.kind).toBe("error");
     expect(failFb.details?.[0]).toContain("a.jpg：权限不足");
+  });
+});
+
+describe("dynamic template presets & mixed dimension rule hints", () => {
+  it("adapts preset hints to selected place / person / time dimension", () => {
+    const placePresets = getOrganizeTemplatePresets({
+      category: "地点",
+      tag: "深圳市·南山区",
+      place: "深圳市·南山区",
+      year: "2026",
+      month: "08",
+    });
+    expect(placePresets[0].hint).toBe("如 地点/深圳市·南山区/");
+    expect(placePresets[2].hint).toBe("如 地点/深圳市·南山区/2026-08/");
+
+    const personPresets = getOrganizeTemplatePresets({
+      category: "人物",
+      tag: "小明",
+      person: "小明",
+    });
+    expect(personPresets[0].hint).toBe("如 人物/小明/");
+
+    const timePresets = getOrganizeTemplatePresets({
+      category: "时间",
+      tag: "2026-05",
+      year: "2026",
+      month: "05",
+    });
+    expect(timePresets[0].hint).toBe("如 时间/2026-05/");
+    expect(timePresets[1].hint).toBe("如 2026/05/");
+    expect(renderOrganizeDirPreview("<分类>/<标签>/", { category: "时间", tag: "2026" })).toBe(
+      "时间/2026/",
+    );
+  });
+
+  it("produces cross-dimension priority hint when mixing place + person + time", () => {
+    const hint = buildOrganizeMixRuleHint({
+      categories: ["时间", "人物", "地点", "时间"],
+      selectedItemCount: 3,
+    });
+    expect(hint).not.toBeNull();
+    expect(hint?.kind).toBe("cross_dimension");
+    expect(hint?.orderedCategories).toEqual(["地点", "人物", "时间"]);
+    expect(hint?.title).toContain("1 个主分类目录");
+    expect(hint?.description).toContain("地点 > 人物 > 时间");
+    expect(hint?.description).toContain("不会同时进入多个文件夹");
+  });
+
+  it("produces single-dimension multi-select hint and returns null for single item or empty", () => {
+    const peopleHint = buildOrganizeMixRuleHint({
+      categories: ["人物"],
+      selectedItemCount: 2,
+    });
+    expect(peopleHint?.kind).toBe("same_dimension_multi");
+    expect(peopleHint?.description).toContain("合照");
+
+    const timeHint = buildOrganizeMixRuleHint({
+      categories: ["时间"],
+      selectedItemCount: 3,
+    });
+    expect(timeHint?.kind).toBe("same_dimension_multi");
+    expect(timeHint?.description).toContain("时间/2026-08/");
+
+    expect(
+      buildOrganizeMixRuleHint({ categories: ["地点"], selectedItemCount: 1 }),
+    ).toBeNull();
+    expect(buildOrganizeMixRuleHint({ categories: [], selectedItemCount: 0 })).toBeNull();
   });
 });

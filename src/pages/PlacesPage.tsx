@@ -1,75 +1,128 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import clsx from "clsx";
 import * as api from "@/services/api";
 import { thumbUrl } from "@/services/api";
 import { useLibrary } from "@/stores/library";
 import { PhotoGrid } from "@/components/PhotoGrid";
 import { OrganizeExportModal } from "@/components/OrganizeExportModal";
 import { extractErrorMessage, formatAutoTagFeedback } from "@/utils/importFeedback";
-import { findSelectedPlace, formatPlaceDateSpan } from "@/utils/places";
+import {
+  buildPlaceDisplaySections,
+  buildPlacesExportSelection,
+  findSelectedPlace,
+  formatPlaceDateSpan,
+  listExportablePlaceTagIds,
+  togglePlaceGroupSelection,
+  togglePlaceSelection,
+} from "@/utils/places";
 import type { PhotoSummary, PlaceSummary, PlacesOverview } from "@/types";
 
 const PLACE_PHOTOS_PAGE_SIZE = 200;
 
 function PlaceCard({
   place,
+  checked,
+  onToggleCheck,
   onSelect,
 }: {
   place: PlaceSummary;
+  checked: boolean;
+  onToggleCheck: (tagId: number) => void;
   onSelect: (tagId: number) => void;
 }) {
   const coverSrc = thumbUrl(place.cover_thumb_path);
   const dateSpan = formatPlaceDateSpan(place.earliest_taken_at, place.latest_taken_at);
   const title = place.is_fallback ? "未解析地点（有坐标）" : place.name;
+  const canCheck = place.photo_count > 0;
 
   return (
-    <button
-      type="button"
-      onClick={() => onSelect(place.tag_id)}
-      aria-label={`${title}，共 ${place.photo_count} 张照片`}
-      className="group flex flex-col overflow-hidden rounded-lg border border-[var(--border)] bg-ink-navy/50 text-left transition-all duration-200 ease-cinema hover:border-gold/50 hover:bg-ink-navy/80 hover:shadow-[0_14px_40px_rgba(0,0,0,0.45)] focus:outline-none focus:ring-2 focus:ring-gold/60"
+    <div
+      className={clsx(
+        "group relative flex flex-col overflow-hidden rounded-lg border text-left transition-all duration-200 ease-cinema focus-within:ring-2 focus-within:ring-gold/60",
+        checked
+          ? "border-gold/75 bg-gold/12 shadow-[0_0_0_1px_rgba(212,175,122,0.25),0_14px_40px_rgba(0,0,0,0.45)]"
+          : "border-[var(--border)] bg-ink-navy/50 hover:border-gold/50 hover:bg-ink-navy/80 hover:shadow-[0_14px_40px_rgba(0,0,0,0.45)]",
+      )}
     >
-      <div className="relative aspect-[4/3] w-full overflow-hidden bg-black/50">
-        {coverSrc ? (
-          <img
-            src={coverSrc}
-            alt={title}
-            loading="lazy"
-            draggable={false}
-            className="h-full w-full object-cover transition-transform duration-500 ease-cinema group-hover:scale-[1.04]"
-          />
-        ) : (
-          <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 bg-gradient-to-br from-ink-navy via-ink to-black text-moon-muted/50">
-            <span className="text-3xl" aria-hidden="true">
-              ◇
-            </span>
-            <span className="text-[11px]">暂无封面缩略图</span>
-          </div>
+      <label
+        onClick={(e) => e.stopPropagation()}
+        title={
+          canCheck
+            ? checked
+              ? `取消选择「${title}」`
+              : `勾选「${title}」用于整理导出`
+            : "该地点暂无可导出照片"
+        }
+        className={clsx(
+          "absolute left-2.5 top-2.5 z-10 flex h-6 w-6 items-center justify-center rounded-md border backdrop-blur-sm transition-all",
+          checked
+            ? "border-gold/80 bg-ink/90 opacity-100"
+            : "border-white/20 bg-black/55 opacity-85 hover:border-gold/60 hover:opacity-100",
+          canCheck ? "cursor-pointer" : "cursor-not-allowed opacity-35",
         )}
-        <div
-          className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-black/75 via-black/25 to-transparent"
-          aria-hidden="true"
+      >
+        <input
+          type="checkbox"
+          disabled={!canCheck}
+          checked={checked}
+          onChange={() => onToggleCheck(place.tag_id)}
+          aria-label={`选择地点 ${title}`}
+          className="h-3.5 w-3.5 cursor-pointer accent-[#d4af7a] disabled:cursor-not-allowed"
         />
-        <span className="absolute right-2.5 top-2.5 rounded-full border border-white/10 bg-black/60 px-2.5 py-0.5 font-mono text-[11px] tabular-nums text-gold backdrop-blur-sm">
-          {place.photo_count} 张
-        </span>
-      </div>
+      </label>
 
-      <div className="flex flex-1 flex-col justify-between px-4 py-3">
-        <h3
-          className="truncate font-serif text-base tracking-wide text-moon transition-colors group-hover:text-gold"
-          title={title}
-        >
-          {title}
-        </h3>
-        <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-moon-muted">
-          <span className="shrink-0 font-mono tabular-nums">
-            {place.photo_count} 张照片
+      <button
+        type="button"
+        onClick={() => onSelect(place.tag_id)}
+        aria-label={`${title}，共 ${place.photo_count} 张照片`}
+        className="flex flex-1 flex-col text-left focus:outline-none"
+      >
+        <div className="relative aspect-[4/3] w-full overflow-hidden bg-black/50">
+          {coverSrc ? (
+            <img
+              src={coverSrc}
+              alt={title}
+              loading="lazy"
+              draggable={false}
+              className="h-full w-full object-cover transition-transform duration-500 ease-cinema group-hover:scale-[1.04]"
+            />
+          ) : (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 bg-gradient-to-br from-ink-navy via-ink to-black text-moon-muted/50">
+              <span className="text-3xl" aria-hidden="true">
+                ◇
+              </span>
+              <span className="text-[11px]">暂无封面缩略图</span>
+            </div>
+          )}
+          <div
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-black/75 via-black/25 to-transparent"
+            aria-hidden="true"
+          />
+          <span className="absolute right-2.5 top-2.5 rounded-full border border-white/10 bg-black/60 px-2.5 py-0.5 font-mono text-[11px] tabular-nums text-gold backdrop-blur-sm">
+            {place.photo_count} 张
           </span>
-          {dateSpan && <span className="truncate text-moon-muted/75">{dateSpan}</span>}
         </div>
-      </div>
-    </button>
+
+        <div className="flex flex-1 flex-col justify-between px-4 py-3">
+          <h3
+            className={clsx(
+              "truncate font-serif text-base tracking-wide transition-colors group-hover:text-gold",
+              checked ? "text-gold" : "text-moon",
+            )}
+            title={title}
+          >
+            {title}
+          </h3>
+          <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-moon-muted">
+            <span className="shrink-0 font-mono tabular-nums">
+              {place.photo_count} 张照片
+            </span>
+            {dateSpan && <span className="truncate text-moon-muted/75">{dateSpan}</span>}
+          </div>
+        </div>
+      </button>
+    </div>
   );
 }
 
@@ -106,6 +159,10 @@ export function PlacesPage() {
   const [detailHasMore, setDetailHasMore] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
 
+  // 列表层多选导出状态
+  const [checkedPlaceTagIds, setCheckedPlaceTagIds] = useState<number[]>([]);
+  const [batchExportOpen, setBatchExportOpen] = useState(false);
+
   // 拉取地点聚合总览（标签变化、导入或删除照片时自动刷新）
   useEffect(() => {
     let alive = true;
@@ -134,6 +191,52 @@ export function PlacesPage() {
     () => findSelectedPlace(overview, tagParam),
     [overview, tagParam],
   );
+
+  // 地点列表变化时自动清理已失效或无照片的选中项
+  const exportablePlaceTagIds = useMemo(
+    () => listExportablePlaceTagIds(overview),
+    [overview],
+  );
+  useEffect(() => {
+    const valid = new Set(exportablePlaceTagIds);
+    setCheckedPlaceTagIds((prev) => {
+      const next = prev.filter((id) => valid.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [exportablePlaceTagIds]);
+
+  const checkedPlaceSet = useMemo(
+    () => new Set(checkedPlaceTagIds),
+    [checkedPlaceTagIds],
+  );
+
+  const placeExportSelection = useMemo(
+    () => buildPlacesExportSelection(overview, checkedPlaceTagIds),
+    [overview, checkedPlaceTagIds],
+  );
+
+  const placeSections = useMemo(
+    () => buildPlaceDisplaySections(overview?.places ?? []),
+    [overview],
+  );
+
+  const handleTogglePlaceCheck = useCallback((tagId: number) => {
+    setCheckedPlaceTagIds((prev) => togglePlaceSelection(prev, tagId));
+  }, []);
+
+  const handleToggleRegionCheck = useCallback((groupTagIds: number[]) => {
+    setCheckedPlaceTagIds((prev) => togglePlaceGroupSelection(prev, groupTagIds));
+  }, []);
+
+  const handleToggleSelectAllPlaces = useCallback(() => {
+    setCheckedPlaceTagIds((prev) =>
+      togglePlaceGroupSelection(prev, exportablePlaceTagIds),
+    );
+  }, [exportablePlaceTagIds]);
+
+  const handleClearPlaceSelection = useCallback(() => {
+    setCheckedPlaceTagIds([]);
+  }, []);
 
   // 选中地点后按 tag_id 加载照片（与标签筛选共用同一底层查询，确保张数与照片完全一致）
   useEffect(() => {
@@ -336,7 +439,13 @@ export function PlacesPage() {
           open={exportOpen}
           source={{ kind: "tag_ids", tag_ids: [selectedTagId] }}
           sourceLabel={`来自地点「${placeTitle}」 · 共 ${selectedPlace ? selectedPlace.photo_count : livePlacePhotos.length} 张照片`}
-          templateSample={{ category: "地点", tag: placeTitle, place: placeTitle }}
+          templateSample={{
+            category: "地点",
+            tag: selectedPlace ? (selectedPlace.is_fallback ? "有坐标" : selectedPlace.name) : placeTitle,
+            place: selectedPlace ? (selectedPlace.is_fallback ? "有坐标" : selectedPlace.name) : placeTitle,
+          }}
+          selectedCategories={["地点"]}
+          selectedItemCount={1}
           onClose={() => setExportOpen(false)}
         />
       </div>
@@ -378,13 +487,70 @@ export function PlacesPage() {
           </p>
         </div>
 
-        {autoTagging && (
-          <div className="flex items-center gap-2 rounded-full border border-gold/30 bg-gold/10 px-3 py-1 text-xs text-gold">
-            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-gold" />
-            <span>正在后台自动分类并解析地点…</span>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2.5">
+          {exportablePlaceTagIds.length > 0 && (
+            <button
+              type="button"
+              onClick={handleToggleSelectAllPlaces}
+              className={clsx(
+                "shrink-0 rounded-full border px-3.5 py-1.5 text-xs transition-colors",
+                exportablePlaceTagIds.every((id) => checkedPlaceSet.has(id))
+                  ? "border-gold/55 bg-gold/15 text-gold hover:bg-gold/25"
+                  : "border-[var(--border)] bg-white/[0.03] text-moon-muted hover:border-gold/45 hover:text-gold",
+              )}
+            >
+              {exportablePlaceTagIds.every((id) => checkedPlaceSet.has(id))
+                ? "取消全选全部"
+                : "全选全部地点"}
+            </button>
+          )}
+          {autoTagging && (
+            <div className="flex items-center gap-2 rounded-full border border-gold/30 bg-gold/10 px-3 py-1 text-xs text-gold">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-gold" />
+              <span>正在后台自动分类并解析地点…</span>
+            </div>
+          )}
+        </div>
       </header>
+
+      {/* 列表层多选地点时的吸顶批量导出操作栏 */}
+      {placeExportSelection && (
+        <div
+          role="toolbar"
+          aria-label="地点整理导出操作栏"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-gold/25 bg-ink-navy/95 px-6 py-2.5 shadow-[0_8px_30px_rgba(0,0,0,0.45)] backdrop-blur-md"
+        >
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-gold/15 px-2.5 py-0.5 font-medium text-gold">
+              已选 <span className="font-mono">{placeExportSelection.tagIds.length}</span> 个地点 · 约{" "}
+              <span className="font-mono">{placeExportSelection.estimatedPhotoCount}</span> 张
+            </span>
+            <button
+              type="button"
+              onClick={handleToggleSelectAllPlaces}
+              className="px-1.5 py-0.5 text-moon-muted transition-colors hover:text-gold"
+            >
+              {exportablePlaceTagIds.every((id) => checkedPlaceSet.has(id))
+                ? "取消全选"
+                : "全选全部"}
+            </button>
+            <button
+              type="button"
+              onClick={handleClearPlaceSelection}
+              className="px-1.5 py-0.5 text-moon-muted transition-colors hover:text-moon"
+            >
+              取消选择
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBatchExportOpen(true)}
+            className="rounded-md bg-gold px-3.5 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-[#e3c08e]"
+          >
+            ✦ 整理导出…
+          </button>
+        </div>
+      )}
 
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
         {loading && overview === null ? (
@@ -465,19 +631,75 @@ export function PlacesPage() {
           </div>
         ) : (
           <div className="space-y-8">
-            {places.length > 0 && (
-              <section aria-label="已解析地点">
-                <div className="grid grid-cols-[repeat(auto-fill,minmax(230px,1fr))] gap-5">
-                  {places.map((place) => (
-                    <PlaceCard
-                      key={place.tag_id}
-                      place={place}
-                      onSelect={openPlace}
-                    />
-                  ))}
-                </div>
-              </section>
-            )}
+            {placeSections.map((section) => {
+              const sectionTagIds = section.places
+                .filter((p) => p.photo_count > 0)
+                .map((p) => p.tag_id);
+              const selectedInSection = sectionTagIds.filter((id) =>
+                checkedPlaceSet.has(id),
+              ).length;
+              const allSectionSelected =
+                sectionTagIds.length > 0 && selectedInSection === sectionTagIds.length;
+              const selectLabel =
+                section.id === "__all__"
+                  ? allSectionSelected
+                    ? "取消全选全部"
+                    : "全选全部"
+                  : section.id === "__other__"
+                    ? allSectionSelected
+                      ? "取消全选本组"
+                      : "全选本组"
+                    : allSectionSelected
+                      ? `取消全选${section.region}`
+                      : `全选${section.region}`;
+
+              return (
+                <section key={section.id} aria-label={section.region}>
+                  <div className="mb-3.5 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-baseline gap-2.5">
+                      <h3 className="font-serif text-lg text-moon">{section.region}</h3>
+                      <span className="text-xs text-moon-muted">
+                        {section.places.length} 个地点 ·{" "}
+                        <span className="font-mono text-gold/90">
+                          {section.totalPhotoCount}
+                        </span>{" "}
+                        张
+                      </span>
+                      {selectedInSection > 0 && (
+                        <span className="font-mono text-[11px] text-gold">
+                          已选 {selectedInSection} / {sectionTagIds.length}
+                        </span>
+                      )}
+                    </div>
+                    {sectionTagIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleToggleRegionCheck(sectionTagIds)}
+                        className={clsx(
+                          "rounded-full border px-3 py-1 text-[11px] transition-colors",
+                          allSectionSelected
+                            ? "border-gold/55 bg-gold/15 text-gold hover:bg-gold/25"
+                            : "border-[var(--border)] bg-white/[0.03] text-moon-muted hover:border-gold/45 hover:text-gold",
+                        )}
+                      >
+                        {selectLabel}
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-[repeat(auto-fill,minmax(230px,1fr))] gap-5">
+                    {section.places.map((place) => (
+                      <PlaceCard
+                        key={place.tag_id}
+                        place={place}
+                        checked={checkedPlaceSet.has(place.tag_id)}
+                        onToggleCheck={handleTogglePlaceCheck}
+                        onSelect={openPlace}
+                      />
+                    ))}
+                  </div>
+                </section>
+              );
+            })}
 
             {fallback && (
               <section
@@ -505,13 +727,28 @@ export function PlacesPage() {
                   </button>
                 </div>
                 <div className="grid grid-cols-[repeat(auto-fill,minmax(230px,1fr))] gap-5">
-                  <PlaceCard place={fallback} onSelect={openPlace} />
+                  <PlaceCard
+                    place={fallback}
+                    checked={checkedPlaceSet.has(fallback.tag_id)}
+                    onToggleCheck={handleTogglePlaceCheck}
+                    onSelect={openPlace}
+                  />
                 </div>
               </section>
             )}
           </div>
         )}
       </div>
+
+      <OrganizeExportModal
+        open={batchExportOpen && Boolean(placeExportSelection)}
+        source={placeExportSelection?.source ?? null}
+        sourceLabel={placeExportSelection?.sourceLabel ?? ""}
+        templateSample={placeExportSelection?.templateSample}
+        selectedCategories={["地点"]}
+        selectedItemCount={placeExportSelection?.tagIds.length ?? 0}
+        onClose={() => setBatchExportOpen(false)}
+      />
     </div>
   );
 }

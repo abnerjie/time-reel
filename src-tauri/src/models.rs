@@ -321,13 +321,21 @@ pub enum OrganizeSource {
         #[serde(default)]
         context_label: Option<String>,
     },
-    /// 按选中的标签 ID 集合整理导出（来自「智能分类」多选或「地点」详情）
+    /// 按选中的标签 ID 集合整理导出（来自「智能分类」多选或「地点」单选/多选）
     TagIds {
         tag_ids: Vec<i64>,
     },
-    /// 按单个人物 ID 整理导出（来自「人物」详情）
+    /// 按单个人物 ID 整理导出（来自「人物」详情，保留兼容）
     PersonId {
         person_id: i64,
+    },
+    /// 按多个人物 ID 整理导出（来自「人物」列表多选）
+    PersonIds {
+        person_ids: Vec<i64>,
+    },
+    /// 按时间分组桶整理导出（来自「时间轴」多选：支持 `YYYY-MM`、`年份:YYYY`/`YYYY`、`unknown`）
+    TimeBuckets {
+        buckets: Vec<String>,
     },
 }
 

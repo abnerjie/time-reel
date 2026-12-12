@@ -3,9 +3,14 @@ import type { PhotoSummary } from "@/types";
 import {
   UNKNOWN_GROUP_KEY,
   UNKNOWN_GROUP_LABEL,
+  buildTimelineExportSelection,
+  getTimelineYearSelectionState,
   groupPhotosByMonth,
   groupTimelineByYear,
   resolveSelectedGroupKey,
+  selectAllTimelineKeys,
+  toggleTimelineMonthSelection,
+  toggleTimelineYearSelection,
   type TimelineGroup,
 } from "./timeline";
 
@@ -246,5 +251,90 @@ describe("groupTimelineByYear", () => {
       { year: 2025, keys: ["2025-08"], totalCount: 1 },
       { year: null, keys: [UNKNOWN_GROUP_KEY], totalCount: 2 },
     ]);
+  });
+});
+
+describe("timeline export selection helpers", () => {
+  const groups = groupPhotosByMonth([
+    makePhoto(1, localSec(2026, 12, 1)),
+    makePhoto(2, localSec(2026, 11, 15)),
+    makePhoto(3, localSec(2026, 11, 2)),
+    makePhoto(4, localSec(2025, 8, 9)),
+    makePhoto(5, null),
+  ]);
+  const sections = groupTimelineByYear(groups);
+
+  it("支持单月勾选、整年勾选/半选状态与全选计算", () => {
+    let selected: string[] = [];
+    selected = toggleTimelineMonthSelection(selected, "2026-12");
+    expect(selected).toEqual(["2026-12"]);
+    expect(getTimelineYearSelectionState(selected, sections[0])).toBe("partial");
+
+    // 点击整年复选框：补全该年剩余月份
+    selected = toggleTimelineYearSelection(selected, sections[0]);
+    expect(selected).toEqual(["2026-12", "2026-11"]);
+    expect(getTimelineYearSelectionState(selected, sections[0])).toBe("all");
+
+    // 再次点击整年复选框：取消该年全部月份
+    selected = toggleTimelineYearSelection(selected, sections[0]);
+    expect(selected).toEqual([]);
+    expect(getTimelineYearSelectionState(selected, sections[0])).toBe("none");
+
+    expect(selectAllTimelineKeys(groups)).toEqual([
+      "2026-12",
+      "2026-11",
+      "2025-08",
+      UNKNOWN_GROUP_KEY,
+    ]);
+  });
+
+  it("按月 / 整年合并两种粒度生成 TimeBuckets 与动态模板样例", () => {
+    // 单月选择
+    const single = buildTimelineExportSelection(groups, ["2026-11"], "month");
+    expect(single?.source).toEqual({ kind: "time_buckets", buckets: ["2026-11"] });
+    expect(single?.totalPhotoCount).toBe(2);
+    expect(single?.canAggregateByYear).toBe(false);
+    expect(single?.templateSample).toEqual({
+      category: "时间",
+      tag: "2026-11",
+      year: "2026",
+      month: "11",
+    });
+
+    // 整年全选（2026 下 2 个月）+ 未知时间
+    const fullYearByMonth = buildTimelineExportSelection(
+      groups,
+      ["2026-12", "2026-11", UNKNOWN_GROUP_KEY],
+      "month",
+    );
+    expect(fullYearByMonth?.canAggregateByYear).toBe(true);
+    expect(fullYearByMonth?.buckets).toEqual(["2026-12", "2026-11", UNKNOWN_GROUP_KEY]);
+    expect(fullYearByMonth?.totalPhotoCount).toBe(4);
+
+    const fullYearMerged = buildTimelineExportSelection(
+      groups,
+      ["2026-12", "2026-11", UNKNOWN_GROUP_KEY],
+      "year",
+    );
+    expect(fullYearMerged?.buckets).toEqual(["年份:2026", UNKNOWN_GROUP_KEY]);
+    expect(fullYearMerged?.templateSample).toEqual({
+      category: "时间",
+      tag: "2026",
+      year: "2026",
+      month: "12",
+    });
+
+    // 仅选未知时间
+    const unknownOnly = buildTimelineExportSelection(groups, [UNKNOWN_GROUP_KEY], "month");
+    expect(unknownOnly?.templateSample).toEqual({
+      category: "时间",
+      tag: UNKNOWN_GROUP_LABEL,
+      year: "",
+      month: "",
+    });
+
+    // 空选择或无照片不产生空导出
+    expect(buildTimelineExportSelection(groups, [])).toBeNull();
+    expect(buildTimelineExportSelection([], ["2026-11"])).toBeNull();
   });
 });

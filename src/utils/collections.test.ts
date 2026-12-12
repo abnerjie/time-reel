@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildCollectionsExportSelection,
   classifyTag,
   collectionTagLabel,
+  collectionTagTemplateLabel,
   countCollectionTags,
   filterCollectionGroups,
   groupCollectionTags,
@@ -116,5 +118,63 @@ describe("filterCollectionGroups / countCollectionTags / collectionTagLabel", ()
     expect(collectionTagLabel({ name: "相机:Apple" })).toBe("Apple");
     expect(collectionTagLabel({ name: "横向" })).toBe("横向");
     expect(collectionTagLabel({ name: "相机:" })).toBe("相机:");
+    expect(collectionTagLabel({ name: "地点:深圳市·南山区" })).toBe("深圳市·南山区");
+    expect(collectionTagLabel({ name: "人物:小明" })).toBe("小明");
+    expect(collectionTagLabel({ name: "年份:2026" })).toBe("2026 年");
+    expect(collectionTagTemplateLabel({ name: "年份:2026" })).toBe("2026");
+  });
+});
+
+describe("groupCollectionTags (includeAllDimensions) & buildCollectionsExportSelection", () => {
+  it("开启 includeAllDimensions 后把 地点 / 人物 / 时间 独立成组，绝不混入其他自动标签", () => {
+    const groups = groupCollectionTags(REAL_TAGS, { includeAllDimensions: true });
+    expect(groups.map((g) => g.id)).toEqual([
+      "place",
+      "person",
+      "time",
+      "camera",
+      "orientation",
+      "lens",
+      "scene",
+    ]);
+    expect(groups.map((g) => g.title).slice(0, 3)).toEqual(["地点", "人物", "时间"]);
+    expect(groups.find((g) => g.id === "other")).toBeUndefined();
+
+    // 时间组内：年份在前（倒序），年月在后（倒序）
+    const timeGroup = groups.find((g) => g.id === "time");
+    expect(timeGroup?.tags.map((t) => t.name)).toEqual([
+      "年份:2026",
+      "年份:2025",
+      "2026-11",
+      "2026-08",
+    ]);
+  });
+
+  it("跨维度混选时按主分类优先级计算 templateSample 与维度列表", () => {
+    const groups = groupCollectionTags(REAL_TAGS, { includeAllDimensions: true });
+    const timeTag = REAL_TAGS.find((t) => t.name === "2026-08")!;
+    const personTag = REAL_TAGS.find((t) => t.name === "人物:小明")!;
+    const placeTag = REAL_TAGS.find((t) => t.name === "地点:深圳市·南山区")!;
+
+    // 故意把时间排最前、地点排最后，样例应按主分类优先级选「地点」
+    const sel = buildCollectionsExportSelection(groups, [timeTag.id, personTag.id, placeTag.id]);
+    expect(sel).not.toBeNull();
+    expect(sel?.source).toEqual({
+      kind: "tag_ids",
+      tag_ids: [timeTag.id, personTag.id, placeTag.id],
+    });
+    expect(sel?.categories).toEqual(["时间", "人物", "地点"]);
+    expect(sel?.templateSample).toEqual({
+      category: "地点",
+      tag: "深圳市·南山区",
+      place: "深圳市·南山区",
+      person: "小明",
+      year: "2026",
+      month: "08",
+    });
+
+    // 空选择或无效 ID 返回 null
+    expect(buildCollectionsExportSelection(groups, [])).toBeNull();
+    expect(buildCollectionsExportSelection(groups, [999999])).toBeNull();
   });
 });

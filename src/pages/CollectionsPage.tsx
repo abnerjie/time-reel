@@ -5,12 +5,13 @@ import { useLibrary } from "@/stores/library";
 import { OrganizeExportModal } from "@/components/OrganizeExportModal";
 import { extractErrorMessage, formatAutoTagFeedback } from "@/utils/importFeedback";
 import {
+  buildCollectionsExportSelection,
   collectionTagLabel,
   countCollectionTags,
   filterCollectionGroups,
   groupCollectionTags,
 } from "@/utils/collections";
-import type { OrganizeSource, TagWithCount } from "@/types";
+import type { TagWithCount } from "@/types";
 
 function CollectionTagChip({
   tag,
@@ -181,7 +182,7 @@ function CollectionTagChip({
   );
 }
 
-/** 「智能分类」页：按相机 / 方向 / 镜头 / 场景等分组展示非时间、非地点的标签，点击筛出对应照片 */
+/** 「智能分类」页：按地点 / 人物 / 时间 / 相机 / 方向 / 镜头 / 场景等分组展示标签，支持多选混选导出与筛选 */
 export function CollectionsPage() {
   const tags = useLibrary((s) => s.tags);
   const activeTagIds = useLibrary((s) => s.activeTagIds);
@@ -199,16 +200,20 @@ export function CollectionsPage() {
 
   const navigate = useNavigate();
   const [query, setQuery] = useState("");
+  const [showAllDimensions, setShowAllDimensions] = useState(true);
   const [selectedTagIds, setSelectedTagIds] = useState<number[]>([]);
   const [exportOpen, setExportOpen] = useState(false);
 
-  const groups = useMemo(() => groupCollectionTags(tags), [tags]);
+  const groups = useMemo(
+    () => groupCollectionTags(tags, { includeAllDimensions: showAllDimensions }),
+    [tags, showAllDimensions],
+  );
   const visibleGroups = useMemo(() => filterCollectionGroups(groups, query), [groups, query]);
   const tagTotal = useMemo(() => countCollectionTags(groups), [groups]);
   const activeSet = useMemo(() => new Set(activeTagIds), [activeTagIds]);
   const totalPhotos = stats?.photo_count ?? photosCount;
 
-  // 标签列表变化（如删除标签）时自动剔除无效已选 ID
+  // 标签列表或维度开关变化时自动剔除无效已选 ID
   useEffect(() => {
     const validIds = new Set(groups.flatMap((g) => g.tags.map((t) => t.id)));
     setSelectedTagIds((prev) => {
@@ -219,17 +224,10 @@ export function CollectionsPage() {
 
   const selectedTagSet = useMemo(() => new Set(selectedTagIds), [selectedTagIds]);
 
-  const selectedTagsInfo = useMemo(() => {
-    const map = new Map<number, { tag: TagWithCount; groupTitle: string }>();
-    for (const g of groups) {
-      for (const t of g.tags) {
-        map.set(t.id, { tag: t, groupTitle: g.title });
-      }
-    }
-    return selectedTagIds
-      .map((id) => map.get(id))
-      .filter((x): x is { tag: TagWithCount; groupTitle: string } => Boolean(x));
-  }, [groups, selectedTagIds]);
+  const exportSelection = useMemo(
+    () => buildCollectionsExportSelection(groups, selectedTagIds),
+    [groups, selectedTagIds],
+  );
 
   const handleToggleTagCheck = useCallback((tagId: number) => {
     setSelectedTagIds((prev) =>
@@ -268,30 +266,6 @@ export function CollectionsPage() {
   const handleClearTagSelection = useCallback(() => {
     setSelectedTagIds([]);
   }, []);
-
-  const organizeSource = useMemo<OrganizeSource | null>(() => {
-    if (selectedTagIds.length === 0) return null;
-    return { kind: "tag_ids", tag_ids: selectedTagIds };
-  }, [selectedTagIds]);
-
-  const organizeSourceLabel = useMemo(() => {
-    if (selectedTagsInfo.length === 0) return "";
-    const names = selectedTagsInfo
-      .slice(0, 3)
-      .map((x) => collectionTagLabel(x.tag))
-      .join("、");
-    const more = selectedTagsInfo.length > 3 ? ` 等 ${selectedTagsInfo.length} 个分类标签` : "";
-    return `来自智能分类 · 已选「${names}」${more}（去重张数将在预览阶段精确统计）`;
-  }, [selectedTagsInfo]);
-
-  const organizeTemplateSample = useMemo(() => {
-    const first = selectedTagsInfo[0];
-    if (!first) return undefined;
-    return {
-      category: first.groupTitle,
-      tag: collectionTagLabel(first.tag),
-    };
-  }, [selectedTagsInfo]);
 
   const handleSelect = useCallback(
     (tag: TagWithCount) => {
@@ -355,10 +329,12 @@ export function CollectionsPage() {
               <>
                 共 <span className="font-mono text-gold">{tagTotal}</span> 个分类标签 ·{" "}
                 <span className="font-mono text-gold">{groups.length}</span> 个分组
-                （时间见「时间轴」，地点见「地点」）
+                {showAllDimensions
+                  ? "（已含地点 / 人物 / 时间，支持跨维度多选导出）"
+                  : "（已隐藏时间 / 地点 / 人物，可点击右侧切换显示全部维度）"}
               </>
             ) : (
-              "按相机、方向、镜头、场景等自动整理你的照片"
+              "按地点、人物、时间、相机、方向、镜头、场景等自动整理你的照片"
             )}
           </p>
         </div>
@@ -369,6 +345,22 @@ export function CollectionsPage() {
               <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-gold" />
               <span>正在自动分类…</span>
             </div>
+          )}
+          {tags.length > 0 && (
+            <button
+              type="button"
+              aria-pressed={showAllDimensions}
+              onClick={() => setShowAllDimensions((v) => !v)}
+              title="切换是否在智能分类页中一并展示「地点 / 人物 / 时间」分组"
+              className={clsx(
+                "shrink-0 rounded-full border px-3 py-1.5 text-xs transition-colors",
+                showAllDimensions
+                  ? "border-gold/55 bg-gold/15 text-gold hover:bg-gold/25"
+                  : "border-[var(--border)] bg-white/[0.03] text-moon-muted hover:border-gold/45 hover:text-gold",
+              )}
+            >
+              {showAllDimensions ? "✓ 显示全部维度" : "显示全部维度"}
+            </button>
           )}
           {activeTagIds.length > 0 && (
             <button
@@ -403,7 +395,7 @@ export function CollectionsPage() {
       </header>
 
       {/* 多选分类标签时的吸顶整理操作栏 */}
-      {selectedTagIds.length > 0 && (
+      {exportSelection && (
         <div
           role="toolbar"
           aria-label="分类整理导出操作栏"
@@ -411,8 +403,16 @@ export function CollectionsPage() {
         >
           <div className="flex flex-wrap items-center gap-2.5 text-xs">
             <span className="inline-flex items-center gap-1.5 rounded-full bg-gold/15 px-2.5 py-0.5 font-medium text-gold">
-              已选 <span className="font-mono">{selectedTagIds.length}</span> 个标签
+              已选 <span className="font-mono">{exportSelection.tagIds.length}</span> 个标签
             </span>
+            {exportSelection.categories.length >= 2 && (
+              <span
+                className="rounded-full border border-amber-400/35 bg-amber-500/12 px-2.5 py-0.5 text-[11px] text-amber-200"
+                title="一次导出里混选多个维度时，单张照片只按主分类优先级落入 1 个目录，不会重复复制"
+              >
+                跨维度混选（{exportSelection.categories.join(" + ")}）· 单张唯一落盘
+              </span>
+            )}
             <button
               type="button"
               onClick={handleSelectAllVisible}
@@ -554,10 +554,12 @@ export function CollectionsPage() {
       </div>
 
       <OrganizeExportModal
-        open={exportOpen}
-        source={organizeSource}
-        sourceLabel={organizeSourceLabel}
-        templateSample={organizeTemplateSample}
+        open={exportOpen && Boolean(exportSelection)}
+        source={exportSelection?.source ?? null}
+        sourceLabel={exportSelection?.sourceLabel ?? ""}
+        templateSample={exportSelection?.templateSample}
+        selectedCategories={exportSelection?.categories}
+        selectedItemCount={exportSelection?.tagIds.length}
         onClose={() => setExportOpen(false)}
       />
     </div>

@@ -440,12 +440,76 @@ pub struct OrganizePhotoRecord {
     pub people: Vec<String>,
 }
 
-/// 渲染上下文（来源选中的优先标签或特定地点/人物上下文）
+/// 渲染上下文（来源选中的优先标签、时间分组桶、人物多选或特定地点/人物上下文）
 #[derive(Debug, Clone, Default)]
 pub struct OrganizeRenderContext {
     pub preferred_tag_ids: Vec<i64>,
     pub context_category: Option<String>,
     pub context_label: Option<String>,
+    /// 按时间维度导出时选中的时间桶（支持 `YYYY-MM`、`年份:YYYY`/`YYYY`、`unknown`）
+    pub preferred_time_buckets: Vec<String>,
+    /// 按人物维度多选导出时的人物列表（按选择顺序排列：`(person_id, display_name)`）
+    pub preferred_people: Vec<(i64, String)>,
+    /// 照片 ID → 所属人物 ID 列表（配合 `preferred_people` 精确归类已命名/未命名人物）
+    pub photo_person_ids: HashMap<i64, Vec<i64>>,
+}
+
+/// 时间轴导出的时间分组桶
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedTimeBucket {
+    YearMonth(i32, u32),
+    Year(i32),
+    Unknown,
+}
+
+/// 解析时间桶字符串：`YYYY-MM`、`年份:YYYY`/`YYYY`、`unknown`/`未知时间`
+pub fn parse_time_bucket(raw: &str) -> Option<ParsedTimeBucket> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("unknown") || trimmed == "未知时间" {
+        return Some(ParsedTimeBucket::Unknown);
+    }
+    if is_year_month_tag(trimmed) {
+        let y = trimmed[..4].parse::<i32>().ok()?;
+        let m = trimmed[5..7].parse::<u32>().ok()?;
+        if (1..=12).contains(&m) {
+            return Some(ParsedTimeBucket::YearMonth(y, m));
+        }
+        return None;
+    }
+    let year_str = trimmed.strip_prefix("年份:").unwrap_or(trimmed);
+    if year_str.len() == 4 && year_str.chars().all(|c| c.is_ascii_digit()) {
+        let y = year_str.parse::<i32>().ok()?;
+        return Some(ParsedTimeBucket::Year(y));
+    }
+    None
+}
+
+fn time_bucket_canonical_key(bucket: &ParsedTimeBucket) -> String {
+    match bucket {
+        ParsedTimeBucket::YearMonth(y, m) => format!("{y:04}-{m:02}"),
+        ParsedTimeBucket::Year(y) => format!("年份:{y:04}"),
+        ParsedTimeBucket::Unknown => "unknown".into(),
+    }
+}
+
+fn photo_matches_time_bucket(taken_at: Option<i64>, bucket: &ParsedTimeBucket) -> Option<String> {
+    let local_ym = taken_at
+        .and_then(|ts| DateTime::from_timestamp(ts, 0))
+        .map(|utc| {
+            let local = utc.with_timezone(&Local);
+            (local.year(), local.month())
+        });
+    match (bucket, local_ym) {
+        (ParsedTimeBucket::Unknown, None) => Some("未知时间".into()),
+        (ParsedTimeBucket::YearMonth(y, m), Some((py, pm))) if *y == py && *m == pm => {
+            Some(format!("{y:04}-{m:02}"))
+        }
+        (ParsedTimeBucket::Year(y), Some((py, _))) if *y == py => Some(format!("{y:04}")),
+        _ => None,
+    }
 }
 
 fn is_year_tag(name: &str) -> bool {
@@ -513,31 +577,105 @@ fn category_priority(category: &str) -> u8 {
 }
 
 /// 为照片选出确定性的主 `(分类, 标签)` 对
+///
+/// 混选规则（单张照片只落一个目录，不重复复制）：
+/// 1. 优先从显式选中条件中匹配（标签、人物、时间桶）；若同一张照片同时命中多个维度，
+///    按 `category_priority`（我的标签 > 场景 > 地点 > 人物 > 相机 > 镜头 > 方向 > 其他自动标签 > 时间）
+///    选取优先级最高的单一分类；同属「时间」时更细粒度的 `YYYY-MM` 优先于整年 `年份:YYYY`；
+///    同优先级且同粒度时按选择顺序稳定归入首个命中项。
+/// 2. 其次采用明确页面上下文（如单个人物详情 / 搜索结果）。
+/// 3. 再从照片全部非时间标签中按分类优先级挑选。
+/// 4. 最后安全回退为 `("未分类", "未标签")`。
 pub fn resolve_primary_category_and_tag(
     photo: &OrganizePhotoRecord,
     ctx: &OrganizeRenderContext,
 ) -> (String, String) {
-    // 1. 优先从用户选中的标签中匹配（若命中多个，按用户在选择列表中的顺序/分类优先级稳定选择）
+    // 1. 收集来自所有显式选中维度的候选：(priority, specificity, order_idx, category, label)
+    let mut explicit_candidates: Vec<(u8, u8, usize, &'static str, String)> = Vec::new();
+    let mut order_cursor = 0usize;
+
     if !ctx.preferred_tag_ids.is_empty() {
-        let mut matched: Vec<(usize, &OrganizeTagInfo)> = Vec::new();
-        for (order_idx, &tid) in ctx.preferred_tag_ids.iter().enumerate() {
+        for &tid in &ctx.preferred_tag_ids {
             if let Some(tag) = photo.tags.iter().find(|t| t.id == tid) {
-                matched.push((order_idx, tag));
+                let (cat, label) = classify_tag_for_export(&tag.name, &tag.kind);
+                let specificity = if cat == "时间" && is_year_tag(tag.name.trim()) {
+                    1
+                } else {
+                    0
+                };
+                explicit_candidates.push((
+                    category_priority(cat),
+                    specificity,
+                    order_cursor,
+                    cat,
+                    label,
+                ));
             }
+            order_cursor += 1;
         }
-        if !matched.is_empty() {
-            matched.sort_by(|(idx_a, a), (idx_b, b)| {
-                let (cat_a, _) = classify_tag_for_export(&a.name, &a.kind);
-                let (cat_b, _) = classify_tag_for_export(&b.name, &b.kind);
-                category_priority(cat_a)
-                    .cmp(&category_priority(cat_b))
-                    .then_with(|| idx_a.cmp(idx_b))
-                    .then_with(|| a.name.cmp(&b.name))
-            });
-            let (_, best) = matched[0];
-            let (cat, label) = classify_tag_for_export(&best.name, &best.kind);
-            return (cat.to_string(), label);
+    }
+
+    if !ctx.preferred_people.is_empty() {
+        let photo_pids = ctx.photo_person_ids.get(&photo.id);
+        for (pid, display_name) in &ctx.preferred_people {
+            let trimmed = display_name.trim();
+            if trimmed.is_empty() {
+                order_cursor += 1;
+                continue;
+            }
+            let matched = if let Some(pids) = photo_pids {
+                pids.contains(pid)
+            } else {
+                // 兼容纯函数单测不填 photo_person_ids 时的名字匹配
+                photo.people.iter().any(|p| p.trim() == trimmed)
+                    || photo
+                        .tags
+                        .iter()
+                        .any(|t| t.name.trim().strip_prefix("人物:") == Some(trimmed))
+            };
+            if matched {
+                explicit_candidates.push((
+                    category_priority("人物"),
+                    0,
+                    order_cursor,
+                    "人物",
+                    trimmed.to_string(),
+                ));
+            }
+            order_cursor += 1;
         }
+    }
+
+    if !ctx.preferred_time_buckets.is_empty() {
+        for raw_bucket in &ctx.preferred_time_buckets {
+            if let Some(parsed) = parse_time_bucket(raw_bucket) {
+                if let Some(label) = photo_matches_time_bucket(photo.taken_at, &parsed) {
+                    let specificity = match parsed {
+                        ParsedTimeBucket::Year(_) => 1,
+                        ParsedTimeBucket::YearMonth(_, _) | ParsedTimeBucket::Unknown => 0,
+                    };
+                    explicit_candidates.push((
+                        category_priority("时间"),
+                        specificity,
+                        order_cursor,
+                        "时间",
+                        label,
+                    ));
+                }
+            }
+            order_cursor += 1;
+        }
+    }
+
+    if !explicit_candidates.is_empty() {
+        explicit_candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.4.cmp(&b.4))
+        });
+        let (_, _, _, cat, label) = &explicit_candidates[0];
+        return ((*cat).to_string(), label.clone());
     }
 
     // 2. 其次采用明确页面上下文（如人物详情 / 地点详情）
@@ -597,7 +735,18 @@ fn resolve_camera_label(photo: &OrganizePhotoRecord) -> String {
     "未知相机".into()
 }
 
-fn resolve_place_label(photo: &OrganizePhotoRecord) -> String {
+fn resolve_place_label(photo: &OrganizePhotoRecord, ctx: &OrganizeRenderContext) -> String {
+    // 若用户显式勾选了地点标签，优先返回命中的选中地点
+    for &tid in &ctx.preferred_tag_ids {
+        if let Some(t) = photo.tags.iter().find(|tag| tag.id == tid) {
+            if let Some(rest) = t.name.trim().strip_prefix("地点:") {
+                let trimmed = rest.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
     let mut fallback: Option<String> = None;
     for t in &photo.tags {
         if let Some(rest) = t.name.trim().strip_prefix("地点:") {
@@ -615,7 +764,44 @@ fn resolve_place_label(photo: &OrganizePhotoRecord) -> String {
     fallback.unwrap_or_else(|| "未知地点".into())
 }
 
-fn resolve_person_label(photo: &OrganizePhotoRecord) -> String {
+fn resolve_person_label(photo: &OrganizePhotoRecord, ctx: &OrganizeRenderContext) -> String {
+    // 若用户从人物页多选导出，优先返回命中的人物展示名（含未命名人物）
+    if !ctx.preferred_people.is_empty() {
+        let photo_pids = ctx.photo_person_ids.get(&photo.id);
+        for (pid, display_name) in &ctx.preferred_people {
+            let trimmed = display_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let matched = if let Some(pids) = photo_pids {
+                pids.contains(pid)
+            } else {
+                photo.people.iter().any(|p| p.trim() == trimmed)
+            };
+            if matched {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if ctx.context_category.as_deref().map(str::trim) == Some("人物") {
+        if let Some(label) = ctx
+            .context_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return label.to_string();
+        }
+    }
+    for &tid in &ctx.preferred_tag_ids {
+        if let Some(t) = photo.tags.iter().find(|tag| tag.id == tid) {
+            if let Some(rest) = t.name.trim().strip_prefix("人物:") {
+                if !rest.trim().is_empty() {
+                    return rest.trim().to_string();
+                }
+            }
+        }
+    }
     if let Some(first) = photo
         .people
         .iter()
@@ -790,8 +976,8 @@ pub fn render_relative_dir(
     let (category, tag_label) = resolve_primary_category_and_tag(photo, ctx);
     let (year, month, has_date) = resolve_year_month(photo.taken_at);
     let camera = resolve_camera_label(photo);
-    let place = resolve_place_label(photo);
-    let person = resolve_person_label(photo);
+    let place = resolve_place_label(photo, ctx);
+    let person = resolve_person_label(photo, ctx);
 
     let mut rel = PathBuf::new();
     for seg_tpl in raw_segments {
@@ -1804,6 +1990,40 @@ pub async fn load_library_folder_paths(pool: &SqlitePool) -> anyhow::Result<Vec<
     Ok(dirs)
 }
 
+/// 读取全部人物的稳定展示名（已命名用姓名，未命名按与「人物」页一致的排序编号「未命名 N」）
+async fn load_people_display_name_map(pool: &SqlitePool) -> anyhow::Result<HashMap<i64, String>> {
+    let rows = sqlx::query(
+        r#"SELECT p.id, p.name, COUNT(DISTINCT f.photo_id) AS photo_count
+           FROM people p
+           INNER JOIN faces f ON f.person_id = p.id
+           INNER JOIN photos ph ON ph.id = f.photo_id
+           GROUP BY p.id
+           ORDER BY (p.name IS NULL OR TRIM(p.name) = '') ASC, photo_count DESC, p.id ASC"#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut unnamed_seq = 0usize;
+    let mut map = HashMap::with_capacity(rows.len());
+    for r in rows {
+        let id: i64 = r.get("id");
+        let name: Option<String> = r.get("name");
+        let trimmed = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let display_name = if let Some(n) = trimmed {
+            n
+        } else {
+            unnamed_seq += 1;
+            format!("未命名 {unnamed_seq}")
+        };
+        map.insert(id, display_name);
+    }
+    Ok(map)
+}
+
 /// 按来源加载照片完整整理元数据（含标签、人物与渲染上下文）
 pub async fn load_organize_photos(
     pool: &SqlitePool,
@@ -1824,6 +2044,7 @@ pub async fn load_organize_photos(
                     preferred_tag_ids: preferred_tag_ids.clone(),
                     context_category: context_category.clone(),
                     context_label: context_label.clone(),
+                    ..Default::default()
                 },
             )
         }
@@ -1854,23 +2075,15 @@ pub async fn load_organize_photos(
                 ids,
                 OrganizeRenderContext {
                     preferred_tag_ids: clean_tags,
-                    context_category: None,
-                    context_label: None,
+                    ..Default::default()
                 },
             )
         }
         OrganizeSource::PersonId { person_id } => {
-            let person_name: Option<String> =
-                sqlx::query_scalar("SELECT name FROM people WHERE id = ?")
-                    .bind(person_id)
-                    .fetch_optional(pool)
-                    .await?
-                    .flatten();
-            let display_label = person_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
+            let name_map = load_people_display_name_map(pool).await.unwrap_or_default();
+            let display_label = name_map
+                .get(person_id)
+                .cloned()
                 .unwrap_or_else(|| format!("人物#{person_id}"));
 
             let ids: Vec<i64> = sqlx::query_scalar(
@@ -1887,9 +2100,116 @@ pub async fn load_organize_photos(
             (
                 ids,
                 OrganizeRenderContext {
-                    preferred_tag_ids: Vec::new(),
                     context_category: Some("人物".into()),
                     context_label: Some(display_label),
+                    ..Default::default()
+                },
+            )
+        }
+        OrganizeSource::PersonIds { person_ids } => {
+            let mut seen_people = HashSet::with_capacity(person_ids.len());
+            let clean_ids: Vec<i64> = person_ids
+                .iter()
+                .copied()
+                .filter(|id| *id > 0 && seen_people.insert(*id))
+                .collect();
+            if clean_ids.is_empty() {
+                return Ok((Vec::new(), OrganizeRenderContext::default()));
+            }
+            let name_map = load_people_display_name_map(pool).await.unwrap_or_default();
+            let preferred_people: Vec<(i64, String)> = clean_ids
+                .iter()
+                .map(|pid| {
+                    let label = name_map
+                        .get(pid)
+                        .cloned()
+                        .unwrap_or_else(|| format!("人物#{pid}"));
+                    (*pid, label)
+                })
+                .collect();
+
+            let placeholders = vec!["?"; clean_ids.len()].join(", ");
+            let id_sql = format!(
+                r#"SELECT DISTINCT p.id
+                   FROM photos p
+                   INNER JOIN faces f ON f.photo_id = p.id
+                   WHERE f.person_id IN ({placeholders})
+                   ORDER BY p.taken_at DESC NULLS LAST, p.id DESC"#
+            );
+            let mut iq = sqlx::query_scalar::<_, i64>(&id_sql);
+            for pid in &clean_ids {
+                iq = iq.bind(*pid);
+            }
+            let ids = iq.fetch_all(pool).await?;
+
+            let map_sql = format!(
+                r#"SELECT DISTINCT photo_id, person_id
+                   FROM faces
+                   WHERE person_id IN ({placeholders})"#
+            );
+            let mut mq = sqlx::query(&map_sql);
+            for pid in &clean_ids {
+                mq = mq.bind(*pid);
+            }
+            let map_rows = mq.fetch_all(pool).await?;
+            let mut photo_person_ids: HashMap<i64, Vec<i64>> = HashMap::new();
+            for r in map_rows {
+                let photo_id: i64 = r.get("photo_id");
+                let person_id: i64 = r.get("person_id");
+                photo_person_ids
+                    .entry(photo_id)
+                    .or_default()
+                    .push(person_id);
+            }
+
+            (
+                ids,
+                OrganizeRenderContext {
+                    preferred_people,
+                    photo_person_ids,
+                    ..Default::default()
+                },
+            )
+        }
+        OrganizeSource::TimeBuckets { buckets } => {
+            let mut seen_buckets = HashSet::with_capacity(buckets.len());
+            let mut parsed_buckets: Vec<ParsedTimeBucket> = Vec::new();
+            let mut canonical_buckets: Vec<String> = Vec::new();
+            for raw in buckets {
+                if let Some(parsed) = parse_time_bucket(raw) {
+                    let key = time_bucket_canonical_key(&parsed);
+                    if seen_buckets.insert(key.clone()) {
+                        parsed_buckets.push(parsed);
+                        canonical_buckets.push(key);
+                    }
+                }
+            }
+            if parsed_buckets.is_empty() {
+                return Ok((Vec::new(), OrganizeRenderContext::default()));
+            }
+
+            let rows = sqlx::query(
+                "SELECT id, taken_at FROM photos ORDER BY taken_at DESC NULLS LAST, id DESC",
+            )
+            .fetch_all(pool)
+            .await?;
+            let mut ids = Vec::new();
+            for r in rows {
+                let pid: i64 = r.get("id");
+                let taken_at: Option<i64> = r.get("taken_at");
+                if parsed_buckets
+                    .iter()
+                    .any(|b| photo_matches_time_bucket(taken_at, b).is_some())
+                {
+                    ids.push(pid);
+                }
+            }
+
+            (
+                ids,
+                OrganizeRenderContext {
+                    preferred_time_buckets: canonical_buckets,
+                    ..Default::default()
                 },
             )
         }

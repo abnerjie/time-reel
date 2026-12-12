@@ -1,4 +1,5 @@
-import type { PhotoSummary } from "@/types";
+import type { OrganizeSource, PhotoSummary } from "@/types";
+import type { OrganizeTemplateSample } from "@/utils/organize";
 
 export const UNKNOWN_GROUP_KEY = "unknown";
 export const UNKNOWN_GROUP_LABEL = "未知时间";
@@ -178,4 +179,168 @@ export function groupTimelineByYear(
     }
   }
   return sections;
+}
+
+export type TimelineExportGranularity = "month" | "year";
+export type TimelineYearSelectionState = "none" | "partial" | "all";
+
+/** 切换单个月份/未知时间分组的选中状态（纯函数，不修改入参） */
+export function toggleTimelineMonthSelection(
+  selectedKeys: readonly string[],
+  key: string,
+): string[] {
+  if (selectedKeys.includes(key)) {
+    return selectedKeys.filter((k) => k !== key);
+  }
+  return [...selectedKeys, key];
+}
+
+/** 计算某年份下各月份的勾选状态 */
+export function getTimelineYearSelectionState(
+  selectedKeys: readonly string[],
+  section: TimelineYearSection,
+): TimelineYearSelectionState {
+  const nonEmpty = section.months.filter((g) => g.photos.length > 0);
+  if (nonEmpty.length === 0) return "none";
+  const selectedSet = new Set(selectedKeys);
+  const count = nonEmpty.filter((g) => selectedSet.has(g.key)).length;
+  if (count === 0) return "none";
+  if (count === nonEmpty.length) return "all";
+  return "partial";
+}
+
+/** 一键勾选/取消勾选某个年份下的所有有照片月份（纯函数） */
+export function toggleTimelineYearSelection(
+  selectedKeys: readonly string[],
+  section: TimelineYearSection,
+): string[] {
+  const monthKeys = section.months.filter((g) => g.photos.length > 0).map((g) => g.key);
+  if (monthKeys.length === 0) return [...selectedKeys];
+  const prevSet = new Set(selectedKeys);
+  const allSelected = monthKeys.every((k) => prevSet.has(k));
+  if (allSelected) {
+    const drop = new Set(monthKeys);
+    return selectedKeys.filter((k) => !drop.has(k));
+  }
+  const next = [...selectedKeys];
+  for (const k of monthKeys) {
+    if (!prevSet.has(k)) next.push(k);
+  }
+  return next;
+}
+
+/** 选出所有包含照片的时间分组键 */
+export function selectAllTimelineKeys(groups: readonly TimelineGroup[]): string[] {
+  return groups.filter((g) => g.photos.length > 0).map((g) => g.key);
+}
+
+export interface TimelineExportSelection {
+  /** 实际参与导出的有效分组（按时间轴顺序） */
+  selectedGroups: TimelineGroup[];
+  /** 传给后端 `OrganizeSource::TimeBuckets` 的桶键（如 `2026-08`、`年份:2026`、`unknown`） */
+  buckets: string[];
+  /** 是否存在整年全选且含 ≥ 2 个月的情况（供 UI 显示「按月 / 按年」目录粒度切换） */
+  canAggregateByYear: boolean;
+  totalPhotoCount: number;
+  source: OrganizeSource;
+  sourceLabel: string;
+  templateSample: OrganizeTemplateSample;
+}
+
+/**
+ * 根据时间轴选中的月份键计算导出来源、桶键、来源说明与动态模板样例。
+ * - `granularity = "month"`：所有选中月份各自落 `时间/YYYY-MM/`（未知时间落 `时间/未知时间/`）；
+ * - `granularity = "year"`：若某年份下全部有照片月份均已选中，则折叠为 `年份:YYYY`（落 `时间/YYYY/`）。
+ * - 若没有任何有效照片，返回 `null`，避免触发空导出。
+ */
+export function buildTimelineExportSelection(
+  groups: readonly TimelineGroup[],
+  selectedKeys: readonly string[],
+  granularity: TimelineExportGranularity = "month",
+): TimelineExportSelection | null {
+  if (groups.length === 0 || selectedKeys.length === 0) return null;
+
+  const selectedSet = new Set(selectedKeys);
+  const selectedGroups = groups.filter((g) => g.photos.length > 0 && selectedSet.has(g.key));
+  if (selectedGroups.length === 0) return null;
+
+  const yearSections = groupTimelineByYear(groups);
+  const fullSelectedYears = new Set<number>();
+  let canAggregateByYear = false;
+
+  for (const sec of yearSections) {
+    if (sec.year === null) continue;
+    const nonEmpty = sec.months.filter((m) => m.photos.length > 0);
+    if (nonEmpty.length === 0) continue;
+    if (nonEmpty.every((m) => selectedSet.has(m.key))) {
+      fullSelectedYears.add(sec.year);
+      if (nonEmpty.length >= 2) {
+        canAggregateByYear = true;
+      }
+    }
+  }
+
+  const buckets: string[] = [];
+  const labelTokens: string[] = [];
+  const emittedYears = new Set<number>();
+
+  for (const group of selectedGroups) {
+    if (group.year !== null && granularity === "year" && fullSelectedYears.has(group.year)) {
+      if (!emittedYears.has(group.year)) {
+        emittedYears.add(group.year);
+        buckets.push(`年份:${group.year}`);
+        labelTokens.push(`${group.year} 年`);
+      }
+      continue;
+    }
+    buckets.push(group.key);
+    labelTokens.push(group.year === null ? UNKNOWN_GROUP_LABEL : group.key);
+  }
+
+  const totalPhotoCount = selectedGroups.reduce((sum, g) => sum + g.photos.length, 0);
+  const previewNames = labelTokens.slice(0, 3).join("、");
+  const moreSuffix = labelTokens.length > 3 ? ` 等 ${labelTokens.length} 个时间分组` : "";
+  const sourceLabel = `来自时间轴 · 已选「${previewNames}」${moreSuffix}（共 ${totalPhotoCount} 张照片）`;
+
+  const firstGroup = selectedGroups[0];
+  const firstBucket = buckets[0];
+  let templateSample: OrganizeTemplateSample;
+  if (firstBucket === UNKNOWN_GROUP_KEY || firstGroup.year === null) {
+    templateSample = {
+      category: "时间",
+      tag: UNKNOWN_GROUP_LABEL,
+      year: "",
+      month: "",
+    };
+  } else if (firstBucket.startsWith("年份:")) {
+    const yearStr = String(firstGroup.year);
+    const monthStr =
+      firstGroup.month !== null ? String(firstGroup.month).padStart(2, "0") : "01";
+    templateSample = {
+      category: "时间",
+      tag: yearStr,
+      year: yearStr,
+      month: monthStr,
+    };
+  } else {
+    const yearStr = String(firstGroup.year);
+    const monthStr =
+      firstGroup.month !== null ? String(firstGroup.month).padStart(2, "0") : "01";
+    templateSample = {
+      category: "时间",
+      tag: `${yearStr}-${monthStr}`,
+      year: yearStr,
+      month: monthStr,
+    };
+  }
+
+  return {
+    selectedGroups,
+    buckets,
+    canAggregateByYear,
+    totalPhotoCount,
+    source: { kind: "time_buckets", buckets },
+    sourceLabel,
+    templateSample,
+  };
 }
