@@ -67,7 +67,7 @@ export interface LibraryStats {
   latest_taken_at: number | null;
 }
 
-export type ConflictPolicy = "skip" | "rename";
+export type ConflictPolicy = "skip" | "overwrite" | "rename";
 
 export interface PhotoOpFailure {
   photo_id: number;
@@ -457,4 +457,104 @@ export interface SearchSuggestions {
   people: PersonFilter[];
   tags: TagFilter[];
   cameras: string[];
+}
+
+// ───────────────────────── 按智能分类整理导出（复制 / 移动） ─────────────────────────
+
+export type OrganizeMode = "copy" | "move";
+
+export type OrganizeSource =
+  | {
+      kind: "photo_ids";
+      ids: number[];
+      preferred_tag_ids?: number[];
+      context_category?: string | null;
+      context_label?: string | null;
+    }
+  | {
+      kind: "tag_ids";
+      tag_ids: number[];
+    }
+  | {
+      kind: "person_id";
+      person_id: number;
+    };
+
+export interface OrganizeRequest {
+  source: OrganizeSource;
+  target_root: string;
+  mode: OrganizeMode;
+  template: string;
+  conflict_policy: ConflictPolicy;
+}
+
+export interface OrganizeSkipBreakdown {
+  video: number;
+  decode_failed: number;
+  missing: number;
+  same_path: number;
+  conflict_skip: number;
+}
+
+export interface OrganizeFolderPreview {
+  relative_dir: string;
+  photo_count: number;
+  bytes: number;
+}
+
+export interface OrganizeItemPreview {
+  photo_id: number;
+  file_name: string;
+  relative_target: string;
+  action: "write" | "rename" | "overwrite" | "skip" | string;
+  conflict: boolean;
+  skip_reason?: string | null;
+  file_size: number;
+}
+
+export interface OrganizePreview {
+  target_root: string;
+  mode: OrganizeMode;
+  template: string;
+  conflict_policy: ConflictPolicy;
+  total_photos: number;
+  will_write_count: number;
+  will_rename_count: number;
+  will_overwrite_count: number;
+  conflict_count: number;
+  skipped_count: number;
+  skip_breakdown: OrganizeSkipBreakdown;
+  total_bytes: number;
+  folder_count: number;
+  folders: OrganizeFolderPreview[];
+  sample_items: OrganizeItemPreview[];
+}
+
+export interface OrganizeProgress {
+  phase: "idle" | "preparing" | "running" | "done" | "cancelled" | "error" | string;
+  mode: OrganizeMode;
+  total: number;
+  done: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  written_bytes: number;
+  current_file: string;
+  current_target: string;
+}
+
+export interface OrganizeExportReport {
+  status: "done" | "cancelled" | "error" | string;
+  mode: OrganizeMode;
+  target_root: string;
+  total: number;
+  succeeded: number;
+  renamed: number;
+  overwritten: number;
+  skipped: number;
+  failed: number;
+  written_bytes: number;
+  elapsed_ms: number;
+  failures: PhotoOpFailure[];
+  error?: string | null;
 }

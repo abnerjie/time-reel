@@ -1,7 +1,8 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import clsx from "clsx";
 import { useLibrary } from "@/stores/library";
+import { OrganizeExportModal } from "@/components/OrganizeExportModal";
 import { extractErrorMessage, formatAutoTagFeedback } from "@/utils/importFeedback";
 import {
   collectionTagLabel,
@@ -9,17 +10,21 @@ import {
   filterCollectionGroups,
   groupCollectionTags,
 } from "@/utils/collections";
-import type { TagWithCount } from "@/types";
+import type { OrganizeSource, TagWithCount } from "@/types";
 
 function CollectionTagChip({
   tag,
   active,
+  checked,
+  onToggleCheck,
   onSelect,
   onRename,
   onDelete,
 }: {
   tag: TagWithCount;
   active: boolean;
+  checked: boolean;
+  onToggleCheck: (tagId: number) => void;
   onSelect: (tag: TagWithCount) => void;
   onRename: (tag: TagWithCount, newName: string) => Promise<void>;
   onDelete: (tag: TagWithCount) => Promise<void>;
@@ -109,23 +114,38 @@ function CollectionTagChip({
     <div
       className={clsx(
         "group relative flex items-stretch rounded-lg border transition-all duration-200 ease-cinema focus-within:ring-2 focus-within:ring-gold/60",
-        active
-          ? "border-gold/50 bg-gold/15"
-          : "border-[var(--border)] bg-ink-navy/50 hover:border-gold/50 hover:bg-ink-navy/80",
+        checked
+          ? "border-gold/75 bg-gold/15 shadow-[0_0_0_1px_rgba(212,175,122,0.25)]"
+          : active
+            ? "border-gold/50 bg-gold/10"
+            : "border-[var(--border)] bg-ink-navy/50 hover:border-gold/50 hover:bg-ink-navy/80",
       )}
     >
+      <label
+        className="flex shrink-0 cursor-pointer items-center pl-3 pr-1"
+        onClick={(e) => e.stopPropagation()}
+        title={checked ? `取消选择「${label}」` : `勾选「${label}」用于整理导出`}
+      >
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={() => onToggleCheck(tag.id)}
+          aria-label={`选择标签 ${tag.name}`}
+          className="h-3.5 w-3.5 cursor-pointer accent-[#d4af7a]"
+        />
+      </label>
       <button
         type="button"
         onClick={() => onSelect(tag)}
         aria-pressed={active}
         aria-label={`${tag.name}，共 ${tag.photo_count} 张照片`}
         title={`${tag.name} · 点击查看 ${tag.photo_count} 张照片`}
-        className="flex min-w-0 flex-1 items-center justify-between gap-3 rounded-lg px-4 py-3 text-left focus:outline-none"
+        className="flex min-w-0 flex-1 items-center justify-between gap-3 rounded-lg py-3 pl-2 pr-3 text-left focus:outline-none"
       >
         <span
           className={clsx(
             "min-w-0 truncate font-serif text-base tracking-wide transition-colors group-hover:text-gold",
-            active ? "text-gold" : "text-moon",
+            checked || active ? "text-gold" : "text-moon",
           )}
         >
           {label}
@@ -179,12 +199,99 @@ export function CollectionsPage() {
 
   const navigate = useNavigate();
   const [query, setQuery] = useState("");
+  const [selectedTagIds, setSelectedTagIds] = useState<number[]>([]);
+  const [exportOpen, setExportOpen] = useState(false);
 
   const groups = useMemo(() => groupCollectionTags(tags), [tags]);
   const visibleGroups = useMemo(() => filterCollectionGroups(groups, query), [groups, query]);
   const tagTotal = useMemo(() => countCollectionTags(groups), [groups]);
   const activeSet = useMemo(() => new Set(activeTagIds), [activeTagIds]);
   const totalPhotos = stats?.photo_count ?? photosCount;
+
+  // 标签列表变化（如删除标签）时自动剔除无效已选 ID
+  useEffect(() => {
+    const validIds = new Set(groups.flatMap((g) => g.tags.map((t) => t.id)));
+    setSelectedTagIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [groups]);
+
+  const selectedTagSet = useMemo(() => new Set(selectedTagIds), [selectedTagIds]);
+
+  const selectedTagsInfo = useMemo(() => {
+    const map = new Map<number, { tag: TagWithCount; groupTitle: string }>();
+    for (const g of groups) {
+      for (const t of g.tags) {
+        map.set(t.id, { tag: t, groupTitle: g.title });
+      }
+    }
+    return selectedTagIds
+      .map((id) => map.get(id))
+      .filter((x): x is { tag: TagWithCount; groupTitle: string } => Boolean(x));
+  }, [groups, selectedTagIds]);
+
+  const handleToggleTagCheck = useCallback((tagId: number) => {
+    setSelectedTagIds((prev) =>
+      prev.includes(tagId) ? prev.filter((id) => id !== tagId) : [...prev, tagId],
+    );
+  }, []);
+
+  const handleToggleGroupSelection = useCallback((groupTagIds: number[]) => {
+    setSelectedTagIds((prev) => {
+      const prevSet = new Set(prev);
+      const allSelected = groupTagIds.every((id) => prevSet.has(id));
+      if (allSelected) {
+        const drop = new Set(groupTagIds);
+        return prev.filter((id) => !drop.has(id));
+      }
+      const next = [...prev];
+      for (const id of groupTagIds) {
+        if (!prevSet.has(id)) next.push(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleSelectAllVisible = useCallback(() => {
+    const allVisibleIds = visibleGroups.flatMap((g) => g.tags.map((t) => t.id));
+    setSelectedTagIds((prev) => {
+      const set = new Set(prev);
+      const next = [...prev];
+      for (const id of allVisibleIds) {
+        if (!set.has(id)) next.push(id);
+      }
+      return next;
+    });
+  }, [visibleGroups]);
+
+  const handleClearTagSelection = useCallback(() => {
+    setSelectedTagIds([]);
+  }, []);
+
+  const organizeSource = useMemo<OrganizeSource | null>(() => {
+    if (selectedTagIds.length === 0) return null;
+    return { kind: "tag_ids", tag_ids: selectedTagIds };
+  }, [selectedTagIds]);
+
+  const organizeSourceLabel = useMemo(() => {
+    if (selectedTagsInfo.length === 0) return "";
+    const names = selectedTagsInfo
+      .slice(0, 3)
+      .map((x) => collectionTagLabel(x.tag))
+      .join("、");
+    const more = selectedTagsInfo.length > 3 ? ` 等 ${selectedTagsInfo.length} 个分类标签` : "";
+    return `来自智能分类 · 已选「${names}」${more}（去重张数将在预览阶段精确统计）`;
+  }, [selectedTagsInfo]);
+
+  const organizeTemplateSample = useMemo(() => {
+    const first = selectedTagsInfo[0];
+    if (!first) return undefined;
+    return {
+      category: first.groupTitle,
+      tag: collectionTagLabel(first.tag),
+    };
+  }, [selectedTagsInfo]);
 
   const handleSelect = useCallback(
     (tag: TagWithCount) => {
@@ -295,6 +402,44 @@ export function CollectionsPage() {
         </div>
       </header>
 
+      {/* 多选分类标签时的吸顶整理操作栏 */}
+      {selectedTagIds.length > 0 && (
+        <div
+          role="toolbar"
+          aria-label="分类整理导出操作栏"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-gold/25 bg-ink-navy/95 px-6 py-2.5 shadow-[0_8px_30px_rgba(0,0,0,0.45)] backdrop-blur-md"
+        >
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-gold/15 px-2.5 py-0.5 font-medium text-gold">
+              已选 <span className="font-mono">{selectedTagIds.length}</span> 个标签
+            </span>
+            <button
+              type="button"
+              onClick={handleSelectAllVisible}
+              className="px-1.5 py-0.5 text-moon-muted transition-colors hover:text-gold"
+            >
+              全选当前可见
+            </button>
+            <button
+              type="button"
+              onClick={handleClearTagSelection}
+              className="px-1.5 py-0.5 text-moon-muted transition-colors hover:text-moon"
+            >
+              取消选择
+            </button>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setExportOpen(true)}
+              className="rounded-md bg-gold px-3.5 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-[#e3c08e]"
+            >
+              ✦ 整理导出…
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
         {groups.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 text-center text-moon-muted">
@@ -357,29 +502,64 @@ export function CollectionsPage() {
           </div>
         ) : (
           <div className="space-y-8">
-            {visibleGroups.map((group) => (
-              <section key={group.id} aria-label={group.title}>
-                <div className="mb-3 flex items-baseline gap-3">
-                  <h3 className="font-serif text-lg text-moon">{group.title}</h3>
-                  <span className="text-xs text-moon-muted/75">{group.hint}</span>
-                </div>
-                <div className="grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-3">
-                  {group.tags.map((tag) => (
-                    <CollectionTagChip
-                      key={tag.id}
-                      tag={tag}
-                      active={activeSet.has(tag.id)}
-                      onSelect={handleSelect}
-                      onRename={handleRename}
-                      onDelete={handleDelete}
-                    />
-                  ))}
-                </div>
-              </section>
-            ))}
+            {visibleGroups.map((group) => {
+              const groupTagIds = group.tags.map((t) => t.id);
+              const selectedInGroup = groupTagIds.filter((id) => selectedTagSet.has(id)).length;
+              const allGroupSelected =
+                groupTagIds.length > 0 && selectedInGroup === groupTagIds.length;
+              return (
+                <section key={group.id} aria-label={group.title}>
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-baseline gap-3">
+                      <h3 className="font-serif text-lg text-moon">{group.title}</h3>
+                      <span className="text-xs text-moon-muted/75">{group.hint}</span>
+                      {selectedInGroup > 0 && (
+                        <span className="font-mono text-[11px] text-gold">
+                          已选 {selectedInGroup} / {groupTagIds.length}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleGroupSelection(groupTagIds)}
+                      className={clsx(
+                        "rounded-full border px-3 py-1 text-[11px] transition-colors",
+                        allGroupSelected
+                          ? "border-gold/55 bg-gold/15 text-gold hover:bg-gold/25"
+                          : "border-[var(--border)] bg-white/[0.03] text-moon-muted hover:border-gold/45 hover:text-gold",
+                      )}
+                    >
+                      {allGroupSelected ? "取消全选本组" : "全选本组"}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-3">
+                    {group.tags.map((tag) => (
+                      <CollectionTagChip
+                        key={tag.id}
+                        tag={tag}
+                        active={activeSet.has(tag.id)}
+                        checked={selectedTagSet.has(tag.id)}
+                        onToggleCheck={handleToggleTagCheck}
+                        onSelect={handleSelect}
+                        onRename={handleRename}
+                        onDelete={handleDelete}
+                      />
+                    ))}
+                  </div>
+                </section>
+              );
+            })}
           </div>
         )}
       </div>
+
+      <OrganizeExportModal
+        open={exportOpen}
+        source={organizeSource}
+        sourceLabel={organizeSourceLabel}
+        templateSample={organizeTemplateSample}
+        onClose={() => setExportOpen(false)}
+      />
     </div>
   );
 }

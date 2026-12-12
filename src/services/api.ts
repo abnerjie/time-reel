@@ -13,6 +13,10 @@ import type {
   FaceScanStatus,
   LibraryFolder,
   LibraryStats,
+  OrganizeExportReport,
+  OrganizePreview,
+  OrganizeProgress,
+  OrganizeRequest,
   ParsedSearchQuery,
   PersonAlias,
   PersonSummary,
@@ -329,6 +333,32 @@ export function onAutoTagStart(cb: (e: AutoTagStartEvent) => void): Promise<Unli
 
 export function onAutoTagComplete(cb: (e: AutoTagCompleteEvent) => void): Promise<UnlistenFn> {
   return listen<AutoTagCompleteEvent>("autotag://complete", (e) => cb(e.payload));
+}
+
+// ───────────────────────── 按智能分类整理导出 ─────────────────────────
+
+export function previewOrganizeExport(req: OrganizeRequest): Promise<OrganizePreview> {
+  return invoke("preview_organize_export", { req });
+}
+
+export function startOrganizeExport(req: OrganizeRequest): Promise<OrganizeProgress> {
+  return invoke("start_organize_export", { req });
+}
+
+export function cancelOrganizeExport(): Promise<void> {
+  return invoke("cancel_organize_export");
+}
+
+export function openDirectoryInExplorer(path: string): Promise<void> {
+  return invoke("open_directory_in_explorer", { path });
+}
+
+export function onOrganizeProgress(cb: (p: OrganizeProgress) => void): Promise<UnlistenFn> {
+  return listen<OrganizeProgress>("organize://progress", (e) => cb(e.payload));
+}
+
+export function onOrganizeComplete(cb: (r: OrganizeExportReport) => void): Promise<UnlistenFn> {
+  return listen<OrganizeExportReport>("organize://complete", (e) => cb(e.payload));
 }
 
 /** 本地缩略图路径 → WebView 可加载的 asset:// URL */

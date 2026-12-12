@@ -6,6 +6,7 @@ import { useLibrary } from "@/stores/library";
 import { PhotoGrid } from "@/components/PhotoGrid";
 import { InfoPanel } from "@/components/InfoPanel";
 import { SemanticIndexCard } from "@/components/SemanticIndexCard";
+import { OrganizeExportModal } from "@/components/OrganizeExportModal";
 import { extractErrorMessage } from "@/utils/importFeedback";
 import {
   describeSemanticQueryStatus,
@@ -76,6 +77,7 @@ export function SearchPage() {
 
   // 空白引导态的真实联想数据
   const [suggestions, setSuggestions] = useState<SearchSuggestions | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
 
   const reqSeqRef = useRef(0);
 
@@ -622,6 +624,16 @@ export function SearchPage() {
             </div>
 
             <div className="flex items-center gap-3">
+              {liveHits.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setExportOpen(true)}
+                  title="将当前检索命中的照片按分类目录整理导出到文件夹（支持复制或移动）"
+                  className="shrink-0 rounded-full border border-gold/45 bg-gold/12 px-3 py-1 text-xs font-medium text-gold transition-colors hover:bg-gold/22"
+                >
+                  ✦ 整理导出 ({liveHits.length} 张)…
+                </button>
+              )}
               {/* 排序切换 */}
               <div className="flex items-center gap-1 text-xs">
                 <span className="text-moon-muted/70">排序</span>
@@ -887,6 +899,28 @@ export function SearchPage() {
           matchReasons={selectedHit.match_reasons}
         />
       )}
+
+      <OrganizeExportModal
+        open={exportOpen}
+        source={
+          liveHits.length > 0
+            ? {
+                kind: "photo_ids",
+                ids: liveHits.map((h) => h.photo.id),
+                preferred_tag_ids: filters.tags.map((t) => t.tag_id),
+                context_category: semanticText || queryParam ? "搜索结果" : null,
+                context_label: (semanticText || queryParam || "").trim() || null,
+              }
+            : null
+        }
+        sourceLabel={`来自智能搜索${queryParam ? `「${queryParam}」` : ""} · 共 ${liveHits.length} 张照片`}
+        templateSample={
+          semanticText || queryParam
+            ? { category: "搜索结果", tag: (semanticText || queryParam).trim() }
+            : undefined
+        }
+        onClose={() => setExportOpen(false)}
+      />
     </div>
   );
 }

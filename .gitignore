@@ -39,6 +39,7 @@ Thumbs.db
 
 # 搜索验证 crate 与冒烟工具的构建产物
 src-tauri/search-verify/target/
+src-tauri/ops-verify/target/
 tools/clip-smoke/target/
 
 # 语义模型权重（禁止入库，发布打包时从离线目录拷贝）

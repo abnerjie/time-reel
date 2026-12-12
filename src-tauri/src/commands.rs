@@ -17,11 +17,13 @@ use crate::face_scan::{self, FaceScanCoordinator, ScanDirs};
 use crate::heic;
 use crate::models::{
     AutoTagCompleteEvent, AutoTagReport, AutoTagStartEvent, BatchFavoriteResult,
-    BatchTransferResult, BatchTrashResult, ClipboardCopyResult, ConflictPolicy, LibraryFolder,
-    FaceScanProgress, FaceScanReport, FaceScanStatus, LibraryStats, PersonSummary, PhotoDetail,
-    PhotoOpFailure, PhotoSummary, PlacesOverview, ScanProgress, ScanResult, TagWithCount, TransferPreflight, TransferredPhoto,
+    BatchTransferResult, BatchTrashResult, ClipboardCopyResult, ConflictPolicy, FaceScanProgress,
+    FaceScanReport, FaceScanStatus, LibraryFolder, LibraryStats, OrganizePreview,
+    OrganizeProgress, OrganizeRequest, PersonSummary, PhotoDetail, PhotoOpFailure, PhotoSummary,
+    PlacesOverview, ScanProgress, ScanResult, TagWithCount, TransferPreflight, TransferredPhoto,
 };
 use crate::ops;
+use crate::organize::{self, ExecuteOptions, OrganizeExportCoordinator};
 use crate::scanner;
 use crate::search::{
     self, ParsedSearchQuery, PersonAlias, SearchEngine, SearchRequest, SearchResponse,
@@ -1803,4 +1805,146 @@ pub async fn delete_person_alias(
     search::delete_person_alias(&state.pool, &alias)
         .await
         .map_err(|e| e.to_string())
+}
+
+// ───────────────────────── 按智能分类整理导出（预览 / 执行 / 取消） ─────────────────────────
+
+/// 整理导出只读预检（dry-run）：校验目标目录合法性、防库内递归、统计将写入/冲突/跳过与总字节数
+#[tauri::command]
+pub async fn preview_organize_export(
+    req: OrganizeRequest,
+    state: State<'_, AppState>,
+) -> Result<OrganizePreview, String> {
+    let plan = organize::build_organize_plan_from_db(&state.pool, &req).await?;
+    Ok(plan.preview)
+}
+
+/// 启动后台按分类整理导出任务：进度走 `organize://progress`，完成走 `organize://complete`
+#[tauri::command]
+pub async fn start_organize_export(
+    req: OrganizeRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    coord: State<'_, Arc<OrganizeExportCoordinator>>,
+) -> Result<OrganizeProgress, String> {
+    let plan = organize::build_organize_plan_from_db(&state.pool, &req).await?;
+    if plan.preview.will_write_count == 0 {
+        return Err("当前没有可写入的照片（所有条目均会被跳过）".into());
+    }
+
+    let Some(cancel_flag) = coord.try_start(req.mode, plan.entries.len()) else {
+        return Err("已有整理导出任务正在进行中，请等待完成或先取消当前任务".into());
+    };
+
+    let initial = coord.snapshot_progress();
+    let total_entries = initial.total;
+    let target_root_for_err = req.target_root.clone();
+    let pool = state.pool.clone();
+    let app_for_task = app.clone();
+    let coord_for_task = coord.inner().clone();
+    let mode = req.mode;
+
+    tauri::async_runtime::spawn(async move {
+        let rt_handle = tokio::runtime::Handle::current();
+        let pool_for_blocking = pool.clone();
+        let app_for_progress = app_for_task.clone();
+        let coord_for_progress = coord_for_task.clone();
+
+        let moved_ids: Arc<std::sync::Mutex<Vec<i64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let moved_ids_for_cb = moved_ids.clone();
+
+        let report_res = tauri::async_runtime::spawn_blocking(move || {
+            let mut last_emit = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(200))
+                .unwrap_or_else(std::time::Instant::now);
+
+            organize::execute_organize_plan(
+                &plan,
+                &cancel_flag,
+                ExecuteOptions::default(),
+                |progress| {
+                    coord_for_progress.update_progress(progress.clone());
+                    let is_terminal = matches!(progress.phase.as_str(), "done" | "cancelled" | "error");
+                    let should_emit = is_terminal
+                        || progress.done == 1
+                        || progress.done == progress.total
+                        || last_emit.elapsed() >= std::time::Duration::from_millis(80);
+                    if should_emit {
+                        last_emit = std::time::Instant::now();
+                        let _ = app_for_progress.emit("organize://progress", progress.clone());
+                    }
+                },
+                |photo_id, new_path, new_name| {
+                    rt_handle
+                        .block_on(organize::update_photo_location_in_db(
+                            &pool_for_blocking,
+                            photo_id,
+                            new_path,
+                            new_name,
+                        ))
+                        .map_err(|e| e.to_string())?;
+                    if let Ok(mut guard) = moved_ids_for_cb.lock() {
+                        guard.push(photo_id);
+                    }
+                    Ok(())
+                },
+            )
+        })
+        .await;
+
+        let report = match report_res {
+            Ok(rep) => rep,
+            Err(join_err) => crate::models::OrganizeExportReport {
+                status: "error".into(),
+                mode,
+                target_root: target_root_for_err,
+                total: total_entries,
+                succeeded: 0,
+                renamed: 0,
+                overwritten: 0,
+                skipped: 0,
+                failed: 0,
+                written_bytes: 0,
+                elapsed_ms: 0,
+                failures: Vec::new(),
+                error: Some(format!("整理导出任务异常中断：{join_err}")),
+            },
+        };
+
+        // 移动模式下若有已迁移照片，顺带刷新 FTS 索引确保文件名/路径检索一致
+        if mode == crate::models::OrganizeMode::Move {
+            let ids = moved_ids
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if !ids.is_empty() {
+                if let Err(e) = search::sync_photos_fts(&pool, Some(&ids)).await {
+                    tracing::warn!("整理移动后刷新 FTS 索引失败（不影响文件与主库）: {e:#}");
+                }
+            }
+        }
+
+        coord_for_task.finish();
+        let _ = app_for_task.emit("organize://complete", report);
+    });
+
+    Ok(initial)
+}
+
+/// 取消正在执行的整理导出任务（已完成条目保持一致，未执行条目立即停止）
+#[tauri::command]
+pub async fn cancel_organize_export(
+    coord: State<'_, Arc<OrganizeExportCoordinator>>,
+) -> Result<(), String> {
+    coord.request_cancel();
+    Ok(())
+}
+
+/// 在系统文件管理器中打开已存在的目标目录
+#[tauri::command]
+pub async fn open_directory_in_explorer(path: String, app: AppHandle) -> Result<(), String> {
+    let valid = ops::validate_target_dir(Path::new(&path))?;
+    app.opener()
+        .open_path(valid.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| format!("无法打开文件夹：{e}"))
 }

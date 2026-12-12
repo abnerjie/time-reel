@@ -11,6 +11,7 @@ mod geocode;
 mod heic;
 mod models;
 mod ops;
+mod organize;
 mod scanner;
 mod search;
 
@@ -57,6 +58,7 @@ fn main() {
             app.manage(auto_tag_coord.clone());
             app.manage(Arc::new(face_scan::FaceScanCoordinator::new()));
             app.manage(semantic_coord.clone());
+            app.manage(Arc::new(organize::OrganizeExportCoordinator::new()));
             tracing::info!("database ready at {}", db_path.display());
 
             // 启动时后台校验离线语义模型完整性（字节数 + BLAKE3）；缺失或损坏自动关闭语义通道，绝不阻断启动
@@ -217,6 +219,10 @@ fn main() {
             commands::list_person_aliases,
             commands::upsert_person_alias,
             commands::delete_person_alias,
+            commands::preview_organize_export,
+            commands::start_organize_export,
+            commands::cancel_organize_export,
+            commands::open_directory_in_explorer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Time Reel");

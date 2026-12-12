@@ -17,6 +17,7 @@ interface BatchActionBarProps {
   onCopyPaths: () => void;
   onCopyToFolder: () => void;
   onMoveToFolder: () => void;
+  onOrganizeExport?: () => void;
   onTrash: () => void;
   /** 给当前选中的照片添加标签；成功返回 true（输入框随之清空），失败返回 false（保留输入） */
   onAddTag: (name: string) => Promise<boolean>;
@@ -39,6 +40,7 @@ export function BatchActionBar({
   onCopyPaths,
   onCopyToFolder,
   onMoveToFolder,
+  onOrganizeExport,
   onTrash,
   onAddTag,
 }: BatchActionBarProps) {
@@ -178,6 +180,17 @@ export function BatchActionBar({
         >
           移动到…
         </button>
+        {onOrganizeExport && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onOrganizeExport}
+            title="按分类/标签/年月目录结构将所选照片整理导出到文件夹（支持复制或移动）"
+            className="rounded-md border border-gold/45 bg-gold/12 px-2.5 py-1 text-xs font-medium text-gold transition-colors hover:bg-gold/22 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            ✦ 整理导出…
+          </button>
+        )}
         <button
           type="button"
           disabled={busy}

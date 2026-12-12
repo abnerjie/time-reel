@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   ConflictPolicy,
+  OrganizeSource,
   PhotoSummary,
   TransferPreflight,
 } from "@/types";
@@ -42,6 +43,7 @@ import {
   TransferConflictModal,
   TrashConfirmModal,
 } from "@/components/PhotoOpsModals";
+import { OrganizeExportModal } from "@/components/OrganizeExportModal";
 import clsx from "clsx";
 
 interface Props {
@@ -388,6 +390,10 @@ export function PhotoGrid({
   ]);
 
   const [selection, setSelection] = useState<SelectionState>(() => createEmptySelection());
+  const [organizeModal, setOrganizeModal] = useState<{
+    source: OrganizeSource;
+    label: string;
+  } | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -842,6 +848,22 @@ export function PhotoGrid({
           disabled: busy,
           onSelect: () => void handleTransferStart("move", targetIds),
         },
+        {
+          id: "organize-export",
+          label: isMulti
+            ? `按分类整理导出… (${targets.length} 张)`
+            : "按分类整理导出…",
+          disabled: busy,
+          onSelect: () =>
+            setOrganizeModal({
+              source: {
+                kind: "photo_ids",
+                ids: targetIds,
+                preferred_tag_ids: effectiveTagIds,
+              },
+              label: `已选 ${targetIds.length} 张照片`,
+            }),
+        },
       ],
     });
 
@@ -928,6 +950,7 @@ export function PhotoGrid({
     busy,
     clearSelection,
     contextMenu,
+    effectiveTagIds,
     handleBatchFavorite,
     handleCopyFiles,
     handleCopyPaths,
@@ -1049,6 +1072,16 @@ export function PhotoGrid({
         onCopyPaths={() => void handleCopyPaths(selectedIdsList)}
         onCopyToFolder={() => void handleTransferStart("copy", selectedIdsList)}
         onMoveToFolder={() => void handleTransferStart("move", selectedIdsList)}
+        onOrganizeExport={() =>
+          setOrganizeModal({
+            source: {
+              kind: "photo_ids",
+              ids: selectedIdsList,
+              preferred_tag_ids: effectiveTagIds,
+            },
+            label: `已选 ${selectedIdsList.length} 张照片`,
+          })
+        }
         onTrash={() => requestTrashConfirm(selectedIdsList)}
         onAddTag={handleBatchAddTag}
       />
@@ -1102,13 +1135,38 @@ export function PhotoGrid({
               张
             </span>
           </div>
-          <button
-            type="button"
-            onClick={clearTagFilter}
-            className="rounded border border-[var(--border)] px-2.5 py-0.5 text-xs text-moon-muted transition-colors hover:border-gold/50 hover:text-gold active:bg-white/[0.06]"
-          >
-            {isMultiTag ? "清除筛选" : "取消筛选"}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (singleTagId != null && !isMultiTag) {
+                  setOrganizeModal({
+                    source: { kind: "tag_ids", tag_ids: [singleTagId] },
+                    label: `来自标签筛选 · ${singleActiveTag?.name ?? `#${singleTagId}`}（全部照片）`,
+                  });
+                } else {
+                  setOrganizeModal({
+                    source: {
+                      kind: "photo_ids",
+                      ids: displayPhotos.map((p) => p.id),
+                      preferred_tag_ids: effectiveTagIds,
+                    },
+                    label: `来自标签组合筛选 · 共 ${displayPhotos.length} 张照片`,
+                  });
+                }
+              }}
+              className="rounded border border-gold/45 bg-gold/12 px-2.5 py-0.5 text-xs text-gold transition-colors hover:bg-gold/22"
+            >
+              ✦ 整理导出…
+            </button>
+            <button
+              type="button"
+              onClick={clearTagFilter}
+              className="rounded border border-[var(--border)] px-2.5 py-0.5 text-xs text-moon-muted transition-colors hover:border-gold/50 hover:text-gold active:bg-white/[0.06]"
+            >
+              {isMultiTag ? "清除筛选" : "取消筛选"}
+            </button>
+          </div>
         </div>
       )}
 
@@ -1219,6 +1277,13 @@ export function PhotoGrid({
           }
         />
       )}
+
+      <OrganizeExportModal
+        open={Boolean(organizeModal)}
+        source={organizeModal?.source ?? null}
+        sourceLabel={organizeModal?.label ?? ""}
+        onClose={() => setOrganizeModal(null)}
+      />
     </div>
   );
 }

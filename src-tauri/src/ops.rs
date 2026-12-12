@@ -1,8 +1,8 @@
 //! 照片文件操作模块（安全写操作：移到回收站、无静默覆盖复制/移动、系统剪贴板、缓存清理）
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::db::PhotoFileRecord;
@@ -10,111 +10,11 @@ use crate::models::{
     BatchTransferResult, ClipboardCopyResult, ConflictPolicy, PhotoOpFailure, TransferConflict,
     TransferPreflight, TransferredPhoto,
 };
-
-/// 校验目标文件夹存在且为目录，返回规范路径
-pub fn validate_target_dir(target_dir: &Path) -> Result<PathBuf, String> {
-    let raw = target_dir.to_string_lossy();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("请选择有效的目标文件夹".into());
-    }
-    let path = PathBuf::from(trimmed);
-    let meta = fs::metadata(&path).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => format!("目标文件夹不存在：{trimmed}"),
-        io::ErrorKind::PermissionDenied => format!("无权限访问目标文件夹：{trimmed}"),
-        _ => format!("无法访问目标文件夹 {trimmed}：{e}"),
-    })?;
-    if !meta.is_dir() {
-        return Err(format!("所选路径不是文件夹：{trimmed}"));
-    }
-    Ok(path)
-}
-
-/// 比较两个路径是否指向同一位置（Windows 下大小写与分隔符不敏感）
-pub fn is_same_path(a: &Path, b: &Path) -> bool {
-    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
-        if ca == cb {
-            return true;
-        }
-    }
-    let norm = |p: &Path| {
-        let s = p.to_string_lossy().replace('/', "\\");
-        let s = s.trim_end_matches('\\').to_string();
-        if cfg!(windows) {
-            s.to_lowercase()
-        } else {
-            s
-        }
-    };
-    norm(a) == norm(b)
-}
-
-/// 区分“文件确实不存在（NotFound）”与“权限/磁盘离线等其他 I/O 异常”
-#[derive(Debug)]
-pub enum FilePresence {
-    Exists,
-    Missing,
-    Error(String),
-}
-
-pub fn check_file_presence(path: &Path) -> FilePresence {
-    match fs::symlink_metadata(path) {
-        Ok(_) => FilePresence::Exists,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => FilePresence::Missing,
-        Err(e) => FilePresence::Error(format!("无法访问文件：{e}")),
-    }
-}
-
-/// 构造不冲突的新文件名：`stem (1).ext`、`stem (2).ext` ...
-pub fn make_numbered_filename(file_name: &str, index: usize) -> String {
-    let p = Path::new(file_name);
-    let stem = p
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| file_name.to_string());
-    match p.extension().map(|e| e.to_string_lossy().into_owned()) {
-        Some(ext) if !ext.is_empty() => format!("{stem} ({index}).{ext}"),
-        _ => format!("{stem} ({index})"),
-    }
-}
-
-fn candidate_key(name: &str) -> String {
-    if cfg!(windows) {
-        name.to_lowercase()
-    } else {
-        name.to_string()
-    }
-}
-
-/// 在目标目录中按策略解析最终写入路径，保证不与现有文件或同批次已占用路径冲突
-fn pick_non_conflicting_dest(
-    target_dir: &Path,
-    file_name: &str,
-    reserved: &HashSet<String>,
-) -> Result<(PathBuf, String, bool), String> {
-    let base_key = candidate_key(file_name);
-    let base_dest = target_dir.join(file_name);
-    if !reserved.contains(&base_key) && matches!(check_file_presence(&base_dest), FilePresence::Missing)
-    {
-        return Ok((base_dest, file_name.to_string(), false));
-    }
-
-    for idx in 1..=9999 {
-        let candidate = make_numbered_filename(file_name, idx);
-        let key = candidate_key(&candidate);
-        if reserved.contains(&key) {
-            continue;
-        }
-        let dest = target_dir.join(&candidate);
-        match check_file_presence(&dest) {
-            FilePresence::Missing => return Ok((dest, candidate, true)),
-            FilePresence::Exists => continue,
-            FilePresence::Error(e) => return Err(e),
-        }
-    }
-    Err(format!("无法为「{file_name}」生成不冲突的新文件名"))
-}
+pub use crate::organize::{
+    candidate_key, check_file_presence, copy_file_no_overwrite, copy_file_overwrite_atomic,
+    is_same_path, make_numbered_filename, move_file_no_overwrite, move_file_overwrite_staged,
+    pick_non_conflicting_dest, validate_target_dir, FilePresence,
+};
 
 /// 传输前只读预检：统计有效文件、丢失文件、同目录文件和同名冲突文件
 pub fn inspect_transfer_conflicts(
@@ -188,68 +88,7 @@ pub fn inspect_transfer_conflicts(
     Ok(preflight)
 }
 
-/// 原子不覆盖复制：使用 `create_new(true)`，绝不静默覆盖目标文件
-fn copy_file_no_overwrite(src: &Path, dest: &Path) -> io::Result<u64> {
-    let mut reader = fs::File::open(src)?;
-    let mut writer = OpenOptions::new().write(true).create_new(true).open(dest)?;
-    let copy_res = (|| -> io::Result<u64> {
-        let mut buf = [0u8; 64 * 1024];
-        let mut total = 0u64;
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            writer.write_all(&buf[..n])?;
-            total += n as u64;
-        }
-        writer.flush()?;
-        writer.sync_data()?;
-        Ok(total)
-    })();
-
-    match copy_res {
-        Ok(bytes) => Ok(bytes),
-        Err(e) => {
-            drop(writer);
-            let _ = fs::remove_file(dest);
-            Err(e)
-        }
-    }
-}
-
-/// 原子不覆盖移动：优先硬链接+删除源文件（同卷零拷贝且绝不覆盖）；跨卷回退为原子复制+校验+删源
-pub fn move_file_no_overwrite(src: &Path, dest: &Path) -> io::Result<()> {
-    match fs::hard_link(src, dest) {
-        Ok(()) => {
-            if let Err(remove_err) = fs::remove_file(src) {
-                let _ = fs::remove_file(dest);
-                return Err(remove_err);
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
-        Err(_) => {
-            // 跨磁盘分区、FAT32/exFAT、SMB 或无硬链接权限：回退到原子不覆盖复制 + 校验 + 删除源
-            let src_len = fs::metadata(src)?.len();
-            let copied = copy_file_no_overwrite(src, dest)?;
-            if copied != src_len {
-                let _ = fs::remove_file(dest);
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    format!("复制字节数不一致（预期 {src_len}，实际 {copied}）"),
-                ));
-            }
-            if let Err(remove_err) = fs::remove_file(src) {
-                let _ = fs::remove_file(dest);
-                return Err(remove_err);
-            }
-            Ok(())
-        }
-    }
-}
-
-/// 批量复制照片到目标文件夹（带严格冲突处理，绝不静默覆盖）
+/// 批量复制照片到目标文件夹（按冲突策略处理，默认绝不静默覆盖）
 pub fn copy_photos_to_dir(
     records: &[PhotoFileRecord],
     target_dir: &Path,
@@ -305,6 +144,29 @@ pub fn copy_photos_to_dir(
             continue;
         }
 
+        if policy == ConflictPolicy::Overwrite {
+            match copy_file_overwrite_atomic(src, &direct_dest) {
+                Ok(_) => {
+                    reserved.insert(candidate_key(&file_name));
+                    result.succeeded.push(TransferredPhoto {
+                        photo_id: rec.id,
+                        new_path: direct_dest.to_string_lossy().into_owned(),
+                        new_file_name: file_name,
+                        renamed: false,
+                    });
+                }
+                Err(e) => {
+                    result.failed.push(PhotoOpFailure {
+                        photo_id: rec.id,
+                        file_name,
+                        file_path: rec.file_path.clone(),
+                        reason: format!("复制覆盖失败：{e}"),
+                    });
+                }
+            }
+            continue;
+        }
+
         let mut attempts = 0usize;
         loop {
             attempts += 1;
@@ -348,6 +210,7 @@ pub fn copy_photos_to_dir(
                         }
                     }
                 }
+                ConflictPolicy::Overwrite => unreachable!(),
             };
 
             match copy_file_no_overwrite(src, &dest) {
@@ -447,6 +310,27 @@ pub fn move_single_photo(
         });
     }
 
+    if policy == ConflictPolicy::Overwrite {
+        return match move_file_overwrite_staged(src, &direct_dest) {
+            Ok(staged) => {
+                let new_path = staged.dest.clone();
+                staged.commit();
+                reserved.insert(candidate_key(&file_name));
+                SingleMoveOutcome::Moved {
+                    new_path,
+                    new_file_name: file_name,
+                    renamed: false,
+                }
+            }
+            Err(e) => SingleMoveOutcome::Failed(PhotoOpFailure {
+                photo_id: rec.id,
+                file_name,
+                file_path: rec.file_path.clone(),
+                reason: format!("移动覆盖失败：{e}"),
+            }),
+        };
+    }
+
     for _ in 0..32 {
         let (dest, final_name, renamed) = match policy {
             ConflictPolicy::Skip => {
@@ -474,6 +358,7 @@ pub fn move_single_photo(
                     });
                 }
             },
+            ConflictPolicy::Overwrite => unreachable!(),
         };
 
         match move_file_no_overwrite(src, &dest) {

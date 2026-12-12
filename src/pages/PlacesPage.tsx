@@ -4,6 +4,7 @@ import * as api from "@/services/api";
 import { thumbUrl } from "@/services/api";
 import { useLibrary } from "@/stores/library";
 import { PhotoGrid } from "@/components/PhotoGrid";
+import { OrganizeExportModal } from "@/components/OrganizeExportModal";
 import { extractErrorMessage, formatAutoTagFeedback } from "@/utils/importFeedback";
 import { findSelectedPlace, formatPlaceDateSpan } from "@/utils/places";
 import type { PhotoSummary, PlaceSummary, PlacesOverview } from "@/types";
@@ -103,6 +104,7 @@ export function PlacesPage() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailLoadingMore, setDetailLoadingMore] = useState(false);
   const [detailHasMore, setDetailHasMore] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
 
   // 拉取地点聚合总览（标签变化、导入或删除照片时自动刷新）
   useEffect(() => {
@@ -269,16 +271,27 @@ export function PlacesPage() {
             </div>
           </div>
 
-          {selectedPlace?.is_fallback && (
-            <button
-              type="button"
-              disabled={autoTagging}
-              onClick={() => void handleRunAutoTag()}
-              className="shrink-0 rounded-full border border-gold/40 bg-gold/10 px-3.5 py-1.5 text-xs text-gold transition-colors hover:bg-gold/20 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              {autoTagging ? "解析中…" : "重新解析地点"}
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {(selectedPlace?.photo_count ?? livePlacePhotos.length) > 0 && (
+              <button
+                type="button"
+                onClick={() => setExportOpen(true)}
+                className="shrink-0 rounded-full border border-gold/45 bg-gold/12 px-3.5 py-1.5 text-xs font-medium text-gold transition-colors hover:bg-gold/22"
+              >
+                ✦ 整理导出…
+              </button>
+            )}
+            {selectedPlace?.is_fallback && (
+              <button
+                type="button"
+                disabled={autoTagging}
+                onClick={() => void handleRunAutoTag()}
+                className="shrink-0 rounded-full border border-gold/40 bg-gold/10 px-3.5 py-1.5 text-xs text-gold transition-colors hover:bg-gold/20 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                {autoTagging ? "解析中…" : "重新解析地点"}
+              </button>
+            )}
+          </div>
         </header>
 
         <div ref={detailScrollRef} className="min-h-0 flex-1 overflow-y-auto">
@@ -318,6 +331,14 @@ export function PlacesPage() {
             </>
           )}
         </div>
+
+        <OrganizeExportModal
+          open={exportOpen}
+          source={{ kind: "tag_ids", tag_ids: [selectedTagId] }}
+          sourceLabel={`来自地点「${placeTitle}」 · 共 ${selectedPlace ? selectedPlace.photo_count : livePlacePhotos.length} 张照片`}
+          templateSample={{ category: "地点", tag: placeTitle, place: placeTitle }}
+          onClose={() => setExportOpen(false)}
+        />
       </div>
     );
   }

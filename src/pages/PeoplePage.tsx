@@ -4,6 +4,7 @@ import * as api from "@/services/api";
 import { thumbUrl } from "@/services/api";
 import { useLibrary } from "@/stores/library";
 import { PhotoGrid } from "@/components/PhotoGrid";
+import { OrganizeExportModal } from "@/components/OrganizeExportModal";
 import { extractErrorMessage } from "@/utils/importFeedback";
 import { formatPlaceDateSpan } from "@/utils/places";
 import {
@@ -267,6 +268,7 @@ export function PeoplePage() {
   const [detailLoadingMore, setDetailLoadingMore] = useState(false);
   const [detailHasMore, setDetailHasMore] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
 
   const refreshPeople = useCallback(async () => {
     const list = await api.listPeople();
@@ -651,6 +653,16 @@ export function PeoplePage() {
               </p>
             </div>
           </div>
+
+          {(selectedPerson?.photo_count ?? livePersonPhotos.length) > 0 && (
+            <button
+              type="button"
+              onClick={() => setExportOpen(true)}
+              className="shrink-0 rounded-full border border-gold/45 bg-gold/12 px-3.5 py-1.5 text-xs font-medium text-gold transition-colors hover:bg-gold/22"
+            >
+              ✦ 整理导出…
+            </button>
+          )}
         </header>
 
         <div ref={detailScrollRef} className="min-h-0 flex-1 overflow-y-auto">
@@ -703,6 +715,18 @@ export function PeoplePage() {
             </>
           )}
         </div>
+
+        <OrganizeExportModal
+          open={exportOpen}
+          source={{ kind: "person_id", person_id: selectedPersonId }}
+          sourceLabel={`来自人物「${selectedPerson ? selectedPerson.display_name : `人物#${selectedPersonId}`}」 · 共 ${selectedPerson ? selectedPerson.photo_count : livePersonPhotos.length} 张照片`}
+          templateSample={{
+            category: "人物",
+            tag: selectedPerson ? selectedPerson.display_name : `人物#${selectedPersonId}`,
+            person: selectedPerson ? selectedPerson.display_name : `人物#${selectedPersonId}`,
+          }}
+          onClose={() => setExportOpen(false)}
+        />
       </div>
     );
   }

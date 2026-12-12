@@ -77,11 +77,12 @@ pub struct LibraryStats {
     pub latest_taken_at: Option<i64>,
 }
 
-/// 移动/复制遇到同名文件时的冲突策略（禁止静默覆盖）
+/// 移动/复制/整理导出遇到同名文件时的冲突策略（默认禁止静默覆盖；仅当用户显式选择 Overwrite 时才原子替换）
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictPolicy {
     Skip,
+    Overwrite,
     Rename,
 }
 
@@ -294,4 +295,153 @@ pub struct FaceScanStatus {
     pub model_dir: String,
     /// 手动安装指引（自动下载失败时展示）
     pub model_help: String,
+}
+
+// ───────────────────────── 按智能分类整理导出（复制 / 移动） ─────────────────────────
+
+/// 整理导出模式：复制（保留原文件）或移动（更改原文件位置并同步更新库索引）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OrganizeMode {
+    Copy,
+    Move,
+}
+
+/// 整理导出的照片来源
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OrganizeSource {
+    /// 指定照片 ID 批次（来自首页多选、搜索结果等）
+    PhotoIds {
+        ids: Vec<i64>,
+        #[serde(default)]
+        preferred_tag_ids: Vec<i64>,
+        #[serde(default)]
+        context_category: Option<String>,
+        #[serde(default)]
+        context_label: Option<String>,
+    },
+    /// 按选中的标签 ID 集合整理导出（来自「智能分类」多选或「地点」详情）
+    TagIds {
+        tag_ids: Vec<i64>,
+    },
+    /// 按单个人物 ID 整理导出（来自「人物」详情）
+    PersonId {
+        person_id: i64,
+    },
+}
+
+/// 整理导出请求（预览与执行共用同一结构）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrganizeRequest {
+    pub source: OrganizeSource,
+    pub target_root: String,
+    pub mode: OrganizeMode,
+    pub template: String,
+    pub conflict_policy: ConflictPolicy,
+}
+
+/// 预览阶段跳过条目的分类统计
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrganizeSkipBreakdown {
+    pub video: usize,
+    pub decode_failed: usize,
+    pub missing: usize,
+    pub same_path: usize,
+    pub conflict_skip: usize,
+}
+
+/// 预览阶段将生成的子目录摘要
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrganizeFolderPreview {
+    pub relative_dir: String,
+    pub photo_count: usize,
+    pub bytes: u64,
+}
+
+/// 预览阶段的单张照片目标映射样例
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrganizeItemPreview {
+    pub photo_id: i64,
+    pub file_name: String,
+    pub relative_target: String,
+    /// write | rename | overwrite | skip
+    pub action: String,
+    pub conflict: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
+    pub file_size: u64,
+}
+
+/// Dry-run 预览统计结果（只读，不创建目录、不写入文件）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrganizePreview {
+    pub target_root: String,
+    pub mode: OrganizeMode,
+    pub template: String,
+    pub conflict_policy: ConflictPolicy,
+    pub total_photos: usize,
+    pub will_write_count: usize,
+    pub will_rename_count: usize,
+    pub will_overwrite_count: usize,
+    pub conflict_count: usize,
+    pub skipped_count: usize,
+    pub skip_breakdown: OrganizeSkipBreakdown,
+    pub total_bytes: u64,
+    pub folder_count: usize,
+    pub folders: Vec<OrganizeFolderPreview>,
+    pub sample_items: Vec<OrganizeItemPreview>,
+}
+
+/// 后台整理导出进度事件载荷（`organize://progress`）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrganizeProgress {
+    /// idle | preparing | running | done | cancelled | error
+    pub phase: String,
+    pub mode: OrganizeMode,
+    pub total: usize,
+    pub done: usize,
+    pub succeeded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub written_bytes: u64,
+    pub current_file: String,
+    pub current_target: String,
+}
+
+impl Default for OrganizeProgress {
+    fn default() -> Self {
+        Self {
+            phase: "idle".into(),
+            mode: OrganizeMode::Copy,
+            total: 0,
+            done: 0,
+            succeeded: 0,
+            skipped: 0,
+            failed: 0,
+            written_bytes: 0,
+            current_file: String::new(),
+            current_target: String::new(),
+        }
+    }
+}
+
+/// 后台整理导出最终报告（`organize://complete`）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrganizeExportReport {
+    /// done | cancelled | error
+    pub status: String,
+    pub mode: OrganizeMode,
+    pub target_root: String,
+    pub total: usize,
+    pub succeeded: usize,
+    pub renamed: usize,
+    pub overwritten: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub written_bytes: u64,
+    pub elapsed_ms: u128,
+    pub failures: Vec<PhotoOpFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
