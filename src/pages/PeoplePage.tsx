@@ -36,12 +36,13 @@ function PersonAvatar({
   sizeClass: string;
   fallbackTextClass: string;
 }) {
-  const coverSrc = thumbUrl(person.cover_path);
+  const thumbCacheRevision = useLibrary((s) => s.thumbCacheRevision);
+  const coverSrc = thumbUrl(person.cover_path, thumbCacheRevision);
   const [imgFailed, setImgFailed] = useState(false);
 
   useEffect(() => {
     setImgFailed(false);
-  }, [person.cover_path]);
+  }, [person.cover_path, thumbCacheRevision]);
 
   const fallback = getPersonAvatarFallback(person);
 

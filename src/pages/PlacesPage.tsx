@@ -31,7 +31,8 @@ function PlaceCard({
   onToggleCheck: (tagId: number) => void;
   onSelect: (tagId: number) => void;
 }) {
-  const coverSrc = thumbUrl(place.cover_thumb_path);
+  const thumbCacheRevision = useLibrary((s) => s.thumbCacheRevision);
+  const coverSrc = thumbUrl(place.cover_thumb_path, thumbCacheRevision);
   const dateSpan = formatPlaceDateSpan(place.earliest_taken_at, place.latest_taken_at);
   const title = place.is_fallback ? "未解析地点（有坐标）" : place.name;
   const canCheck = place.photo_count > 0;

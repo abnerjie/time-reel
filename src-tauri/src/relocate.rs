@@ -19,13 +19,24 @@ use walkdir::WalkDir;
 use crate::models::{
     LibraryAvailabilityReport, LibraryHealthSummary, OfflinePhotoExportReport, RelocateApplyReport,
     RelocateAmbiguousSample, RelocateMatchSample, RelocateMissingSample, RelocatePreview,
+    ResolveAmbiguousResult,
 };
 use crate::organize::{
     check_file_presence, is_same_or_inside_dir, load_library_folder_paths, normalize_path_key,
     FilePresence,
 };
 
-const MAX_PREVIEW_SAMPLES: usize = 50;
+const MAX_PREVIEW_SAMPLES: usize = 1000;
+
+pub const REASON_MISSING_IN_ROOTS: &str = "missing_in_roots";
+pub const REASON_AMBIGUOUS_CANDIDATES: &str = "ambiguous_candidates";
+pub const REASON_PERMISSION_DENIED: &str = "permission_denied";
+pub const REASON_UNREGISTERED_ROOT: &str = "unregistered_root";
+pub const REASON_DECODE_FAILED: &str = "decode_failed";
+pub const REASON_PATH_CONFLICT: &str = "path_conflict";
+pub const REASON_ROOT_UNREADABLE: &str = "root_unreadable";
+pub const REASON_IO_ERROR: &str = "io_error";
+pub const REASON_RELOCATABLE_IN_ROOTS: &str = "relocatable_in_roots";
 
 /// 遍历库根时应跳过的目录/文件（与 `scanner.rs` 保持一致，避免把 `.dtrash` 垃圾箱文件重定位回来）
 fn is_skipped_entry(path: &Path) -> bool {
@@ -68,9 +79,10 @@ struct PhotoHealthRow {
     content_hash: String,
     taken_at: Option<i64>,
     file_status: String,
+    decode_status: String,
 }
 
-/// 读取全部照片的基础健康字段（兼容未运行 0007 迁移的极老测试库）
+/// 读取全部照片的基础健康字段（兼容未运行 0007 迁移或极简测试表结构）
 async fn load_all_photo_health_rows(pool: &SqlitePool) -> anyhow::Result<Vec<PhotoHealthRow>> {
     let has_status_col: bool = sqlx::query_scalar::<_, i64>(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'file_status')",
@@ -80,24 +92,46 @@ async fn load_all_photo_health_rows(pool: &SqlitePool) -> anyhow::Result<Vec<Pho
     .map(|v| v != 0)
     .unwrap_or(false);
 
-    let rows = if has_status_col {
-        sqlx::query(
+    let has_decode_col: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'decode_status')",
+    )
+    .fetch_one(pool)
+    .await
+    .map(|v| v != 0)
+    .unwrap_or(false);
+
+    let sql = match (has_status_col, has_decode_col) {
+        (true, true) => {
             r#"SELECT id, file_path, file_name, file_size, content_hash, taken_at,
-                      COALESCE(file_status, 'ok') AS file_status
+                      COALESCE(file_status, 'ok') AS file_status,
+                      COALESCE(decode_status, 'ok') AS decode_status
                FROM photos
-               ORDER BY id ASC"#,
-        )
-        .fetch_all(pool)
-        .await?
-    } else {
-        sqlx::query(
-            r#"SELECT id, file_path, file_name, file_size, content_hash, taken_at
+               ORDER BY id ASC"#
+        }
+        (true, false) => {
+            r#"SELECT id, file_path, file_name, file_size, content_hash, taken_at,
+                      COALESCE(file_status, 'ok') AS file_status,
+                      'ok' AS decode_status
                FROM photos
-               ORDER BY id ASC"#,
-        )
-        .fetch_all(pool)
-        .await?
+               ORDER BY id ASC"#
+        }
+        (false, true) => {
+            r#"SELECT id, file_path, file_name, file_size, content_hash, taken_at,
+                      'ok' AS file_status,
+                      COALESCE(decode_status, 'ok') AS decode_status
+               FROM photos
+               ORDER BY id ASC"#
+        }
+        (false, false) => {
+            r#"SELECT id, file_path, file_name, file_size, content_hash, taken_at,
+                      'ok' AS file_status,
+                      'ok' AS decode_status
+               FROM photos
+               ORDER BY id ASC"#
+        }
     };
+
+    let rows = sqlx::query(sql).fetch_all(pool).await?;
 
     Ok(rows
         .into_iter()
@@ -108,11 +142,8 @@ async fn load_all_photo_health_rows(pool: &SqlitePool) -> anyhow::Result<Vec<Pho
             file_size: r.get("file_size"),
             content_hash: r.get("content_hash"),
             taken_at: r.get("taken_at"),
-            file_status: if has_status_col {
-                r.get("file_status")
-            } else {
-                "ok".to_string()
-            },
+            file_status: r.get("file_status"),
+            decode_status: r.get("decode_status"),
         })
         .collect())
 }
@@ -244,6 +275,7 @@ pub async fn verify_library_availability(
 pub struct RelocatePlan {
     pub total_photos: usize,
     pub valid_photo_ids: Vec<(i64, bool)>, // (id, was_offline)
+    pub restored_in_place: Vec<RelocateMatchSample>,
     pub fixable: Vec<(RelocateMatchSample, bool)>, // (match, was_offline)
     pub ambiguous: Vec<RelocateAmbiguousSample>,
     pub unfound: Vec<RelocateMissingSample>,
@@ -290,6 +322,98 @@ impl RelocatePlan {
     }
 }
 
+#[derive(Debug, Clone)]
+enum MissingPresence {
+    Missing,
+    PermissionDenied,
+    IoError(String),
+}
+
+/// 判定单条未能自动找回记录的具体失败原因分类与用户可读说明
+fn classify_unfound_reason(
+    row: &PhotoHealthRow,
+    presence: &MissingPresence,
+    raw_roots: &[PathBuf],
+    permission_denied_dirs: &[PathBuf],
+    other_unreadable_roots: &[PathBuf],
+) -> (String, String) {
+    let old_path = Path::new(&row.file_path);
+
+    // 1. 显式无读取权限（文件本身、父目录、或所属已注册目录无读取权限）
+    if matches!(presence, MissingPresence::PermissionDenied) {
+        return (
+            REASON_PERMISSION_DENIED.to_string(),
+            "目录无读取权限".to_string(),
+        );
+    }
+    if permission_denied_dirs
+        .iter()
+        .any(|dir| is_same_or_inside_dir(old_path, dir))
+    {
+        return (
+            REASON_PERMISSION_DENIED.to_string(),
+            "目录无读取权限".to_string(),
+        );
+    }
+    if let Some(parent) = old_path.parent() {
+        if let Err(err) = fs::read_dir(parent) {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                return (
+                    REASON_PERMISSION_DENIED.to_string(),
+                    "目录无读取权限".to_string(),
+                );
+            }
+        }
+    }
+
+    // 2. 解码失败且无有效内容哈希（无法按 BLAKE3 自动匹配）
+    if row.content_hash.trim().is_empty()
+        || (row.decode_status != "ok" && row.content_hash.trim().len() < 16)
+    {
+        return (REASON_DECODE_FAILED.to_string(), "解码失败".to_string());
+    }
+
+    // 3. 所属已注册库目录当前无法访问（如移动硬盘未连接）
+    if other_unreadable_roots
+        .iter()
+        .any(|root| is_same_or_inside_dir(old_path, root))
+    {
+        return (
+            REASON_ROOT_UNREADABLE.to_string(),
+            "已注册库目录当前无法访问（可能移动硬盘未连接）".to_string(),
+        );
+    }
+
+    // 4. 原路径所在目录/磁盘未注册为库根
+    let inside_any_registered_root = raw_roots
+        .iter()
+        .any(|root| is_same_or_inside_dir(old_path, root));
+    if raw_roots.is_empty() || !inside_any_registered_root {
+        return (
+            REASON_UNREGISTERED_ROOT.to_string(),
+            "所在磁盘未注册为库根".to_string(),
+        );
+    }
+
+    // 5. 其他 I/O 错误
+    if let MissingPresence::IoError(msg) = presence {
+        return (
+            REASON_IO_ERROR.to_string(),
+            if msg.trim().is_empty() {
+                "文件读写异常".to_string()
+            } else {
+                msg.clone()
+            },
+        );
+    }
+
+    // 6. 默认：已扫遍所有可读库根，确实找不到同哈希原文件
+    (
+        REASON_MISSING_IN_ROOTS.to_string(),
+        "源文件在已注册库根中不存在".to_string(),
+    )
+}
+
 /// 纯只读构建自动重定位计划：
 /// 1. `stat` 筛出所有路径失效记录；
 /// 2. 递归遍历所有已注册库根（自动去重嵌套目录，跳过 `.dtrash` 等隐藏/系统目录）；
@@ -312,33 +436,74 @@ fn build_relocate_plan_sync(
     let total_photos = rows.len();
 
     let mut valid_photo_ids: Vec<(i64, bool)> = Vec::new();
+    let mut restored_in_place: Vec<RelocateMatchSample> = Vec::new();
     let mut valid_db_paths: HashSet<String> = HashSet::new();
-    let mut missing_rows: Vec<PhotoHealthRow> = Vec::new();
+    let mut missing_rows: Vec<(PhotoHealthRow, MissingPresence)> = Vec::new();
 
     for r in rows {
         let p = Path::new(&r.file_path);
         match check_file_presence(p) {
             FilePresence::Exists => {
                 valid_db_paths.insert(normalize_path_key(p));
-                valid_photo_ids.push((r.id, r.file_status == "offline"));
+                let was_offline = r.file_status == "offline";
+                valid_photo_ids.push((r.id, was_offline));
+                if was_offline {
+                    restored_in_place.push(RelocateMatchSample {
+                        photo_id: r.id,
+                        old_path: r.file_path.clone(),
+                        new_path: r.file_path,
+                        old_file_name: r.file_name.clone(),
+                        new_file_name: r.file_name,
+                        content_hash: r.content_hash,
+                        was_offline: true,
+                    });
+                }
             }
-            FilePresence::Missing
-            | FilePresence::PermissionDenied(_)
-            | FilePresence::Error(_) => {
-                missing_rows.push(r);
+            FilePresence::Missing => {
+                missing_rows.push((r, MissingPresence::Missing));
+            }
+            FilePresence::PermissionDenied(_) => {
+                missing_rows.push((r, MissingPresence::PermissionDenied));
+            }
+            FilePresence::Error(msg) => {
+                missing_rows.push((r, MissingPresence::IoError(msg)));
             }
         }
     }
 
-    // 检查所有注册库根的可读性，并对可读库根做嵌套目录去重
+    // 检查所有注册库根的可读性，区分无读取权限 vs 其他不可访问，并对可读库根做嵌套目录去重
+    let raw_root_paths: Vec<PathBuf> = raw_roots
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
     let mut readable_raw: Vec<String> = Vec::new();
     let mut unreadable_roots: Vec<String> = Vec::new();
+    let mut permission_denied_dirs: Vec<PathBuf> = Vec::new();
+    let mut other_unreadable_roots: Vec<PathBuf> = Vec::new();
     for root_str in &raw_roots {
-        let p = Path::new(root_str);
-        if p.is_dir() && fs::read_dir(p).is_ok() {
-            readable_raw.push(root_str.clone());
-        } else {
-            unreadable_roots.push(root_str.clone());
+        let trimmed = root_str.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        match fs::read_dir(p) {
+            Ok(_) if p.is_dir() => {
+                readable_raw.push(trimmed.to_string());
+            }
+            Ok(_) => {
+                unreadable_roots.push(trimmed.to_string());
+                other_unreadable_roots.push(p.to_path_buf());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                unreadable_roots.push(trimmed.to_string());
+                permission_denied_dirs.push(p.to_path_buf());
+            }
+            Err(_) => {
+                unreadable_roots.push(trimmed.to_string());
+                other_unreadable_roots.push(p.to_path_buf());
+            }
         }
     }
     let scan_roots = prune_nested_roots(&readable_raw);
@@ -351,6 +516,7 @@ fn build_relocate_plan_sync(
         return Ok(RelocatePlan {
             total_photos,
             valid_photo_ids,
+            restored_in_place,
             fixable: Vec::new(),
             ambiguous: Vec::new(),
             unfound: Vec::new(),
@@ -365,7 +531,7 @@ fn build_relocate_plan_sync(
     // 构造 size 快筛索引与 content_hash 精确索引（绝不按文件名单独匹配）
     let mut missing_sizes: HashSet<u64> = HashSet::with_capacity(missing_rows.len());
     let mut missing_by_hash: HashMap<String, usize> = HashMap::with_capacity(missing_rows.len());
-    for (idx, r) in missing_rows.iter().enumerate() {
+    for (idx, (r, _)) in missing_rows.iter().enumerate() {
         if r.content_hash.trim().is_empty() {
             continue;
         }
@@ -387,8 +553,18 @@ fn build_relocate_plan_sync(
                 .into_iter()
                 .filter_entry(|e| e.depth() == 0 || !is_skipped_entry(e.path()))
             {
-                let Ok(entry) = entry else {
-                    continue;
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(err) => {
+                        if let Some(io_err) = err.io_error() {
+                            if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                                if let Some(p) = err.path() {
+                                    permission_denied_dirs.push(p.to_path_buf());
+                                }
+                            }
+                        }
+                        continue;
+                    }
                 };
                 if !entry.file_type().is_file() {
                     continue;
@@ -429,7 +605,7 @@ fn build_relocate_plan_sync(
     let mut ambiguous: Vec<RelocateAmbiguousSample> = Vec::new();
     let mut unfound: Vec<RelocateMissingSample> = Vec::new();
 
-    for (idx, row) in missing_rows.into_iter().enumerate() {
+    for (idx, (row, presence)) in missing_rows.into_iter().enumerate() {
         let mut cands = std::mem::take(&mut candidates_by_idx[idx]);
         cands.sort();
         match cands.len() {
@@ -450,6 +626,7 @@ fn build_relocate_plan_sync(
                         old_file_name: row.file_name,
                         new_file_name,
                         content_hash: row.content_hash,
+                        was_offline,
                     },
                     was_offline,
                 ));
@@ -467,6 +644,13 @@ fn build_relocate_plan_sync(
                 });
             }
             _ => {
+                let (reason_code, reason) = classify_unfound_reason(
+                    &row,
+                    &presence,
+                    &raw_root_paths,
+                    &permission_denied_dirs,
+                    &other_unreadable_roots,
+                );
                 unfound.push(RelocateMissingSample {
                     photo_id: row.id,
                     old_path: row.file_path,
@@ -474,6 +658,8 @@ fn build_relocate_plan_sync(
                     file_size: row.file_size,
                     content_hash: row.content_hash,
                     taken_at: row.taken_at,
+                    reason_code,
+                    reason,
                 });
             }
         }
@@ -482,6 +668,7 @@ fn build_relocate_plan_sync(
     Ok(RelocatePlan {
         total_photos,
         valid_photo_ids,
+        restored_in_place,
         fixable,
         ambiguous,
         unfound,
@@ -588,6 +775,7 @@ pub async fn apply_relocate_missing(pool: &SqlitePool) -> anyhow::Result<Relocat
 
     // 2. 更新唯一匹配的失效记录路径（保留 content_hash / thumb_path / preview_path 不变）
     let mut relocated_samples: Vec<RelocateMatchSample> = Vec::new();
+    let mut conflict_samples: Vec<RelocateMissingSample> = Vec::new();
     let mut updated_ids: Vec<i64> = Vec::new();
     let mut skipped_conflicts = 0usize;
 
@@ -599,8 +787,21 @@ pub async fn apply_relocate_missing(pool: &SqlitePool) -> anyhow::Result<Relocat
                 .bind(sample.photo_id)
                 .fetch_optional(&mut *tx)
                 .await?;
-        if occupied.is_some() {
+        if let Some(other_id) = occupied {
             skipped_conflicts += 1;
+            conflict_samples.push(RelocateMissingSample {
+                photo_id: sample.photo_id,
+                old_path: sample.old_path.clone(),
+                file_name: sample.old_file_name.clone(),
+                file_size: 0,
+                content_hash: sample.content_hash.clone(),
+                taken_at: None,
+                reason_code: REASON_PATH_CONFLICT.to_string(),
+                reason: format!(
+                    "目标路径已被库中其他照片（#{}）占用，已按冲突策略跳过（{}）",
+                    other_id, sample.new_path
+                ),
+            });
             sqlx::query(
                 "UPDATE photos SET file_status = 'offline', last_verified_at = ? WHERE id = ?",
             )
@@ -639,6 +840,16 @@ pub async fn apply_relocate_missing(pool: &SqlitePool) -> anyhow::Result<Relocat
                     sample.photo_id
                 );
                 skipped_conflicts += 1;
+                conflict_samples.push(RelocateMissingSample {
+                    photo_id: sample.photo_id,
+                    old_path: sample.old_path.clone(),
+                    file_name: sample.old_file_name.clone(),
+                    file_size: 0,
+                    content_hash: sample.content_hash.clone(),
+                    taken_at: None,
+                    reason_code: REASON_PATH_CONFLICT.to_string(),
+                    reason: format!("更新路径冲突或数据库写入受阻，已安全跳过：{e}"),
+                });
             }
         }
     }
@@ -692,10 +903,226 @@ pub async fn apply_relocate_missing(pool: &SqlitePool) -> anyhow::Result<Relocat
             .into_iter()
             .take(MAX_PREVIEW_SAMPLES)
             .collect(),
+        scanned_roots: plan.scanned_roots,
+        unreadable_roots: plan.unreadable_roots,
+        conflict_samples: conflict_samples
+            .into_iter()
+            .take(MAX_PREVIEW_SAMPLES)
+            .collect(),
+        restored_in_place_samples: plan
+            .restored_in_place
+            .into_iter()
+            .take(MAX_PREVIEW_SAMPLES)
+            .collect(),
     })
 }
 
-/// 列出当前所有标记为 `offline` 的照片记录
+/// 多义（同哈希多候选）人工确认落库：
+/// 1. 校验所选目标文件存在且可读；
+/// 2. 实时重新计算目标文件 BLAKE3 哈希并与数据库 `content_hash` 精确核对，不一致直接拒绝；
+/// 3. 事务内校验目标路径未被其他记录占用（含规范化路径比对），若冲突按策略跳过绝不覆盖；
+/// 4. 校验通过后仅更新该记录的 `file_path` / `file_name` / `file_status = 'ok'` 并同步 FTS 索引。
+pub async fn resolve_ambiguous_relocate(
+    pool: &SqlitePool,
+    photo_id: i64,
+    chosen_path: &Path,
+) -> anyhow::Result<ResolveAmbiguousResult> {
+    let chosen_raw = chosen_path.to_string_lossy();
+    let trimmed = chosen_raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("请选择有效的候选文件路径");
+    }
+    let target_pb = PathBuf::from(trimmed);
+
+    // 1. 校验目标文件存在、可读且为普通文件
+    match check_file_presence(&target_pb) {
+        FilePresence::Exists => {}
+        FilePresence::Missing => {
+            anyhow::bail!("所选候选文件不存在：{trimmed}");
+        }
+        FilePresence::PermissionDenied(reason) => {
+            anyhow::bail!("所选候选文件无读取权限（{reason}）：{trimmed}");
+        }
+        FilePresence::Error(reason) => {
+            anyhow::bail!("无法访问所选候选文件（{reason}）：{trimmed}");
+        }
+    }
+    if !target_pb.is_file() {
+        anyhow::bail!("所选路径不是普通文件：{trimmed}");
+    }
+
+    // 2. 读取原库记录（兼容无 file_status 列的极老表结构）
+    let has_status_col: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'file_status')",
+    )
+    .fetch_one(pool)
+    .await
+    .map(|v| v != 0)
+    .unwrap_or(false);
+
+    let row = if has_status_col {
+        sqlx::query(
+            r#"SELECT id, file_path, file_name, content_hash,
+                      COALESCE(file_status, 'ok') AS file_status
+               FROM photos
+               WHERE id = ?
+               LIMIT 1"#,
+        )
+        .bind(photo_id)
+        .fetch_optional(pool)
+        .await?
+    } else {
+        sqlx::query(
+            r#"SELECT id, file_path, file_name, content_hash,
+                      'ok' AS file_status
+               FROM photos
+               WHERE id = ?
+               LIMIT 1"#,
+        )
+        .bind(photo_id)
+        .fetch_optional(pool)
+        .await?
+    };
+
+    let Some(row) = row else {
+        anyhow::bail!("照片记录（#{photo_id}）不存在或已被移除");
+    };
+
+    let old_path: String = row.get("file_path");
+    let old_file_name: String = row.get("file_name");
+    let expected_hash: String = row.get("content_hash");
+    let file_status: String = row.get("file_status");
+    let was_offline = file_status == "offline";
+
+    if expected_hash.trim().is_empty() {
+        anyhow::bail!("该照片缺少内容哈希，无法校验候选文件一致性");
+    }
+
+    // 3. 重新计算候选文件 BLAKE3 哈希并精确核对（拒绝哈希不一致的文件）
+    let hash_target = target_pb.clone();
+    let actual_hash = tokio::task::spawn_blocking(move || hash_file_blake3(&hash_target))
+        .await
+        .map_err(|e| anyhow::anyhow!("校验候选文件哈希任务中断：{e}"))??;
+
+    if !actual_hash.eq_ignore_ascii_case(expected_hash.trim()) {
+        anyhow::bail!(
+            "所选文件的内容哈希（BLAKE3）与原记录不一致，已拒绝更新路径（防止误绑到其他照片）"
+        );
+    }
+
+    let new_path = target_pb.to_string_lossy().into_owned();
+    let new_file_name = target_pb
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| old_file_name.clone());
+
+    let chosen_key = normalize_path_key(&target_pb);
+    let now = chrono::Utc::now().timestamp();
+
+    // 4. 事务内检测目标路径冲突（精确匹配 + 规范化匹配，遇冲突跳过不覆盖）
+    let mut tx = pool.begin().await?;
+    let mut conflict_id: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM photos WHERE file_path = ? AND id != ? LIMIT 1")
+            .bind(&new_path)
+            .bind(photo_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    if conflict_id.is_none() {
+        let other_rows = sqlx::query("SELECT id, file_path FROM photos WHERE id != ?")
+            .bind(photo_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        for other in other_rows {
+            let other_id: i64 = other.get("id");
+            let other_path: String = other.get("file_path");
+            if normalize_path_key(Path::new(&other_path)) == chosen_key {
+                conflict_id = Some(other_id);
+                break;
+            }
+        }
+    }
+
+    if let Some(other_id) = conflict_id {
+        tx.rollback().await?;
+        return Ok(ResolveAmbiguousResult {
+            status: "conflict_skipped".to_string(),
+            photo_id,
+            old_path,
+            new_path,
+            new_file_name,
+            was_offline,
+            conflict_photo_id: Some(other_id),
+            message: format!(
+                "目标路径已被库中另一条照片记录（#{}）占用，已按冲突策略跳过，未覆盖原记录",
+                other_id
+            ),
+        });
+    }
+
+    // 5. 更新路径与在线状态（保留 id / content_hash / thumb_path / preview_path 不变）
+    if has_status_col {
+        sqlx::query(
+            r#"UPDATE photos
+               SET file_path = ?, file_name = ?, file_status = 'ok',
+                   last_verified_at = ?, updated_at = ?
+               WHERE id = ?"#,
+        )
+        .bind(&new_path)
+        .bind(&new_file_name)
+        .bind(now)
+        .bind(now)
+        .bind(photo_id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            r#"UPDATE photos
+               SET file_path = ?, file_name = ?, updated_at = ?
+               WHERE id = ?"#,
+        )
+        .bind(&new_path)
+        .bind(&new_file_name)
+        .bind(now)
+        .bind(photo_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+
+    // 6. 同步 FTS5 文件名索引
+    let sample = RelocateMatchSample {
+        photo_id,
+        old_path: old_path.clone(),
+        new_path: new_path.clone(),
+        old_file_name,
+        new_file_name: new_file_name.clone(),
+        content_hash: expected_hash,
+        was_offline,
+    };
+    if let Err(e) = sync_fts_file_names_if_exists(pool, &[sample]).await {
+        tracing::warn!("人工确认路径后更新 photos_fts 失败（不影响主库路径）: {e:#}");
+    }
+
+    Ok(ResolveAmbiguousResult {
+        status: "updated".to_string(),
+        photo_id,
+        old_path,
+        new_path,
+        new_file_name,
+        was_offline,
+        conflict_photo_id: None,
+        message: if was_offline {
+            "已确认目标路径并恢复在线".to_string()
+        } else {
+            "已确认并更新目标路径".to_string()
+        },
+    })
+}
+
+/// 列出当前所有标记为 `offline` 的照片记录（附精准的失败原因分类与说明）
 pub async fn list_offline_photos(pool: &SqlitePool) -> anyhow::Result<Vec<RelocateMissingSample>> {
     let rows = sqlx::query(
         r#"SELECT id, file_path, file_name, file_size, content_hash, taken_at
@@ -706,15 +1133,68 @@ pub async fn list_offline_photos(pool: &SqlitePool) -> anyhow::Result<Vec<Reloca
     .fetch_all(pool)
     .await?;
 
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 借助只读重定位计划，为每条离线记录补充精确的失败原因（区分多义/库根不存在/无权限/未注册库根等）
+    let mut reason_by_id: HashMap<i64, (String, String)> = HashMap::new();
+    if let Ok(plan) = build_relocate_plan(pool).await {
+        for item in plan.unfound {
+            reason_by_id.insert(item.photo_id, (item.reason_code, item.reason));
+        }
+        for item in plan.ambiguous {
+            reason_by_id.insert(
+                item.photo_id,
+                (
+                    REASON_AMBIGUOUS_CANDIDATES.to_string(),
+                    format!(
+                        "找到多个同哈希候选，需人工确认（发现 {} 处同哈希文件）",
+                        item.candidate_paths.len()
+                    ),
+                ),
+            );
+        }
+        for (item, _) in plan.fixable {
+            reason_by_id.insert(
+                item.photo_id,
+                (
+                    REASON_RELOCATABLE_IN_ROOTS.to_string(),
+                    format!("在已注册库根中发现唯一匹配文件，可执行自动修复（{}）", item.new_path),
+                ),
+            );
+        }
+        for item in plan.restored_in_place {
+            reason_by_id.insert(
+                item.photo_id,
+                (
+                    "restored_available".to_string(),
+                    "原路径文件当前已可访问，点击「检查」即可恢复在线".to_string(),
+                ),
+            );
+        }
+    }
+
     Ok(rows
         .into_iter()
-        .map(|r| RelocateMissingSample {
-            photo_id: r.get("id"),
-            old_path: r.get("file_path"),
-            file_name: r.get("file_name"),
-            file_size: r.get("file_size"),
-            content_hash: r.get("content_hash"),
-            taken_at: r.get("taken_at"),
+        .map(|r| {
+            let photo_id: i64 = r.get("id");
+            let (reason_code, reason) = reason_by_id.remove(&photo_id).unwrap_or_else(|| {
+                (
+                    REASON_MISSING_IN_ROOTS.to_string(),
+                    "源文件在已注册库根中不存在".to_string(),
+                )
+            });
+            RelocateMissingSample {
+                photo_id,
+                old_path: r.get("file_path"),
+                file_name: r.get("file_name"),
+                file_size: r.get("file_size"),
+                content_hash: r.get("content_hash"),
+                taken_at: r.get("taken_at"),
+                reason_code,
+                reason,
+            }
         })
         .collect())
 }
@@ -727,7 +1207,7 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
-/// 将当前所有 `offline` 照片导出为 UTF-8（含 BOM）CSV 清单，方便在 Windows Excel 中排查
+/// 将当前所有 `offline` 照片导出为 UTF-8（含 BOM）CSV 清单（含失败原因列），方便在 Windows Excel 中排查
 pub async fn export_offline_photos_csv(
     pool: &SqlitePool,
     target_path: &Path,
@@ -742,20 +1222,24 @@ pub async fn export_offline_photos_csv(
     let mut buf = Vec::new();
     // UTF-8 BOM 保证 Windows Excel 直接双击不乱码
     buf.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-    buf.write_all(b"photo_id,file_name,old_path,file_size,content_hash,taken_at\r\n")?;
+    buf.write_all(
+        b"photo_id,file_name,old_path,file_size,content_hash,taken_at,reason_code,reason\r\n",
+    )?;
     for item in &items {
         let taken = item
             .taken_at
             .map(|t| t.to_string())
             .unwrap_or_default();
         let line = format!(
-            "{},{},{},{},{},{}\r\n",
+            "{},{},{},{},{},{},{},{}\r\n",
             item.photo_id,
             csv_escape(&item.file_name),
             csv_escape(&item.old_path),
             item.file_size,
             csv_escape(&item.content_hash),
-            taken
+            taken,
+            csv_escape(&item.reason_code),
+            csv_escape(&item.reason),
         );
         buf.write_all(line.as_bytes())?;
     }

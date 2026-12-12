@@ -141,7 +141,8 @@ function PhotoCard({
   onContextMenu: (e: React.MouseEvent, photo: PhotoSummary) => void;
   onToggleFavorite: (id: number) => Promise<void>;
 }) {
-  const src = thumbUrl(photo.thumb_path);
+  const thumbCacheRevision = useLibrary((s) => s.thumbCacheRevision);
+  const src = thumbUrl(photo.thumb_path, thumbCacheRevision);
   const offlineBadge = getOfflineBadgeInfo(photo);
   const aspect =
     photo.width && photo.height && photo.width > 0 && photo.height > 0

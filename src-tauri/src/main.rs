@@ -284,6 +284,7 @@ fn main() {
             commands::verify_library_availability,
             commands::preview_relocate_missing,
             commands::apply_relocate_missing,
+            commands::resolve_ambiguous_relocate,
             commands::list_offline_photos,
             commands::export_offline_photos_list,
         ])

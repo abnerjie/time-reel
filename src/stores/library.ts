@@ -51,6 +51,10 @@ interface LibraryState {
   rebuildingThumbs: boolean;
   /** 最近一次缩略图重建结构化结果 */
   lastThumbRebuild: ThumbRebuildResult | null;
+  /** 缩略图/预览图 URL 缓存版本号（重建缩略图或修复路径后递增，确保不重启即绕过旧图缓存） */
+  thumbCacheRevision: number;
+  /** 最近一次缩略图重建并刷新列表完成的时间戳（ms） */
+  lastThumbRefreshedAt: number | null;
   /** 自动分类（含导入后后台自动分类与手动触发）运行中状态 */
   autoTagging: boolean;
   /** 自动分类触发来源（import / rescan / manual / heic_recovery） */
@@ -101,6 +105,7 @@ interface LibraryState {
   clearFeedback: () => void;
   refreshStaleThumbs: (resetDismiss?: boolean) => Promise<ThumbStaleSummary | null>;
   rebuildThumbnails: () => Promise<ThumbRebuildResult>;
+  bumpThumbCacheRevision: () => void;
   dismissStaleThumbsBanner: () => void;
   openImportModal: () => void;
   closeImportModal: () => void;
@@ -150,6 +155,8 @@ export const useLibrary = create<LibraryState>((set, get) => ({
   staleThumbsBannerDismissed: false,
   rebuildingThumbs: false,
   lastThumbRebuild: null,
+  thumbCacheRevision: 0,
+  lastThumbRefreshedAt: null,
   autoTagging: false,
   autoTagTrigger: null,
   lastScan: null,
@@ -449,20 +456,25 @@ export const useLibrary = create<LibraryState>((set, get) => ({
     set({ rebuildingThumbs: true, lastThumbRebuild: null });
     try {
       const result = await api.rebuildThumbnails();
-      set({
+      set((s) => ({
         rebuildingThumbs: false,
         thumbMaintenance: null,
         lastThumbRebuild: result,
+        thumbCacheRevision: s.thumbCacheRevision + 1,
         opFeedback: formatThumbRebuildFeedback(result),
-      });
+      }));
       await get().refresh();
       await get().refreshStaleThumbs(false);
+      set({ lastThumbRefreshedAt: Date.now() });
       return result;
     } catch (err) {
       set({ rebuildingThumbs: false, thumbMaintenance: null });
       throw err;
     }
   },
+
+  bumpThumbCacheRevision: () =>
+    set((s) => ({ thumbCacheRevision: s.thumbCacheRevision + 1 })),
 
   dismissStaleThumbsBanner: () => set({ staleThumbsBannerDismissed: true }),
 
@@ -494,12 +506,18 @@ export const useLibrary = create<LibraryState>((set, get) => ({
     }
   },
   _onThumbComplete: (result) => {
-    set({
+    set((s) => ({
       thumbMaintenance: null,
       rebuildingThumbs: false,
       lastThumbRebuild: result,
-    });
-    void get().refresh();
+      thumbCacheRevision:
+        result.rebuilt > 0 ? s.thumbCacheRevision + 1 : s.thumbCacheRevision,
+    }));
+    void get()
+      .refresh()
+      .then(() => {
+        set({ lastThumbRefreshedAt: Date.now() });
+      });
     void get().refreshStaleThumbs(false);
   },
   _onThumbsStaleDetected: (summary) => {

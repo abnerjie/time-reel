@@ -29,6 +29,7 @@ import type {
   RelocateApplyReport,
   RelocateMissingSample,
   RelocatePreview,
+  ResolveAmbiguousResult,
   ScanProgress,
   ScanResult,
   SearchRequest,
@@ -401,6 +402,13 @@ export function applyRelocateMissing(): Promise<RelocateApplyReport> {
   return invoke("apply_relocate_missing");
 }
 
+export function resolveAmbiguousRelocate(
+  photoId: number,
+  chosenPath: string,
+): Promise<ResolveAmbiguousResult> {
+  return invoke("resolve_ambiguous_relocate", { photoId, chosenPath });
+}
+
 export function listOfflinePhotos(): Promise<RelocateMissingSample[]> {
   return invoke("list_offline_photos");
 }
@@ -429,7 +437,21 @@ export function onLibraryAvailabilityUpdated(
   return listen<LibraryAvailabilityReport>("library://availability-updated", (e) => cb(e.payload));
 }
 
-/** 本地缩略图路径 → WebView 可加载的 asset:// URL */
-export function thumbUrl(path: string | null): string | null {
-  return path ? convertFileSrc(path) : null;
+/** 本地缩略图路径 → WebView 可加载的 asset:// URL（可选版本参数用于重建后绕过旧图缓存） */
+export function thumbUrl(
+  path: string | null,
+  cacheVersion?: string | number | null,
+): string | null {
+  if (!path) return null;
+  const base = convertFileSrc(path);
+  if (
+    cacheVersion === undefined ||
+    cacheVersion === null ||
+    cacheVersion === "" ||
+    cacheVersion === 0
+  ) {
+    return base;
+  }
+  const sep = base.includes("?") ? "&" : "?";
+  return `${base}${sep}v=${encodeURIComponent(String(cacheVersion))}`;
 }

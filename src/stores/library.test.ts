@@ -11,6 +11,8 @@ vi.mock("@/services/api", async () => {
     getLibraryPath: vi.fn(),
     listTagsWithCounts: vi.fn(),
     deleteTag: vi.fn(),
+    rebuildThumbnails: vi.fn(),
+    inspectStaleThumbnails: vi.fn(),
   };
 });
 
@@ -121,5 +123,43 @@ describe("useLibrary tag filter state", () => {
     expect(api.listAllPhotos).toHaveBeenCalledTimes(1);
     expect(useLibrary.getState().photos).toEqual(samplePhotos);
     expect(useLibrary.getState().libraryPath).toBe("/lib");
+  });
+
+  it("rebuildThumbnails 完成后递增 thumbCacheRevision 并立刻刷新列表", async () => {
+    useLibrary.setState({ thumbCacheRevision: 0, lastThumbRefreshedAt: null });
+    vi.mocked(api.rebuildThumbnails).mockResolvedValueOnce({
+      rebuilt: 12,
+      failed: 0,
+      still_stale: 1,
+      missing_source: 1,
+      cleaned_old_files: 12,
+      failures: [],
+    });
+    vi.mocked(api.listAllPhotos).mockResolvedValueOnce([]);
+    vi.mocked(api.getStats).mockResolvedValueOnce({
+      photo_count: 905,
+      video_skipped: 0,
+      earliest_taken_at: null,
+      latest_taken_at: null,
+      offline_count: 50,
+    });
+    vi.mocked(api.listLibraryFolders).mockResolvedValueOnce([]);
+    vi.mocked(api.getLibraryPath).mockResolvedValueOnce("D:\\照片");
+    vi.mocked(api.listTagsWithCounts).mockResolvedValueOnce([]);
+    vi.mocked(api.inspectStaleThumbnails).mockResolvedValueOnce({
+      total_checked: 905,
+      stale_count: 1,
+      rebuildable_count: 0,
+      missing_source_count: 1,
+      outdated_version_count: 1,
+      undersized_count: 0,
+      missing_cache_count: 0,
+    });
+
+    await useLibrary.getState().rebuildThumbnails();
+
+    expect(useLibrary.getState().thumbCacheRevision).toBe(1);
+    expect(useLibrary.getState().lastThumbRefreshedAt).not.toBeNull();
+    expect(api.listAllPhotos).toHaveBeenCalledTimes(1);
   });
 });

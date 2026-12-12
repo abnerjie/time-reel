@@ -21,8 +21,8 @@ use crate::models::{
     FaceScanReport, FaceScanStatus, LibraryAvailabilityReport, LibraryFolder, LibraryHealthSummary,
     LibraryStats, OfflinePhotoExportReport, OrganizePreview, OrganizeProgress, OrganizeRequest,
     PersonSummary, PhotoDetail, PhotoOpFailure, PhotoSummary, PlacesOverview, RelocateApplyReport,
-    RelocateMissingSample, RelocatePreview, ScanProgress, ScanResult, TagWithCount,
-    ThumbRebuildResult, ThumbStaleSummary, TransferPreflight, TransferredPhoto,
+    RelocateMissingSample, RelocatePreview, ResolveAmbiguousResult, ScanProgress, ScanResult,
+    TagWithCount, ThumbRebuildResult, ThumbStaleSummary, TransferPreflight, TransferredPhoto,
 };
 use crate::ops;
 use crate::organize::{self, ExecuteOptions, OrganizeExportCoordinator};
@@ -2015,6 +2015,30 @@ pub async fn apply_relocate_missing(
     }
     spawn_stale_thumb_check(app, state.pool.clone());
     Ok(report)
+}
+
+/// 多义（同哈希多候选）人工确认落库：校验目标文件 BLAKE3 与库记录一致且无路径冲突后更新路径
+#[tauri::command]
+pub async fn resolve_ambiguous_relocate(
+    photo_id: i64,
+    chosen_path: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ResolveAmbiguousResult, String> {
+    let trimmed = chosen_path.trim();
+    if trimmed.is_empty() {
+        return Err("请选择有效的候选文件路径".into());
+    }
+    let result = relocate::resolve_ambiguous_relocate(&state.pool, photo_id, Path::new(trimmed))
+        .await
+        .map_err(|e| format!("人工确认路径失败：{e}"))?;
+    if result.status == "updated" {
+        if let Err(e) = search::sync_photos_fts(&state.pool, Some(&[photo_id])).await {
+            tracing::warn!("人工确认路径后刷新 FTS 全量字段失败（不影响主库路径）: {e:#}");
+        }
+        spawn_stale_thumb_check(app, state.pool.clone());
+    }
+    Ok(result)
 }
 
 /// 列出所有标记为离线的照片记录

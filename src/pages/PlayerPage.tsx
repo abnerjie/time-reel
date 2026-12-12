@@ -14,6 +14,7 @@ export function PlayerPage() {
   const { id } = useParams<{ id: string }>();
   const photoId = Number(id);
   const photos = useLibrary((s) => s.photos);
+  const thumbCacheRevision = useLibrary((s) => s.thumbCacheRevision);
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -85,7 +86,10 @@ export function PlayerPage() {
     return () => window.removeEventListener("keydown", onKey);
   }, [go, navigate]);
 
-  const src = detail ? (thumbUrl(detail.preview_path) ?? thumbUrl(detail.thumb_path)) : null;
+  const src = detail
+    ? (thumbUrl(detail.preview_path, thumbCacheRevision) ??
+        thumbUrl(detail.thumb_path, thumbCacheRevision))
+    : null;
   const offline = isPhotoOffline(detail ?? currentSummary);
 
   return (

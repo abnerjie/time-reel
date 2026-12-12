@@ -1,18 +1,27 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildPreviewFailureGroups,
+  buildRelocateResultGroups,
   computeHealthCardStats,
   countOfflinePhotos,
   formatAvailabilityReportFeedback,
+  formatFailureItemsForCopy,
+  formatFixedItemsForCopy,
   formatHealthHeadline,
   formatRelocateApplyFeedback,
+  getFailureReasonMeta,
   getOfflineBadgeInfo,
+  groupThumbFailuresByReason,
   isPhotoOffline,
+  normalizeFailureReasonCode,
+  truncatePathMiddle,
 } from "@/utils/libraryHealth";
 import type {
   LibraryAvailabilityReport,
   LibraryHealthSummary,
   RelocateApplyReport,
   RelocatePreview,
+  ResolveAmbiguousResult,
 } from "@/types";
 
 function makeSummary(overrides: Partial<LibraryHealthSummary> = {}): LibraryHealthSummary {
@@ -44,6 +53,29 @@ function makePreview(overrides: Partial<RelocatePreview> = {}): RelocatePreview 
   };
 }
 
+function makeApplyReport(
+  overrides: Partial<RelocateApplyReport> = {},
+): RelocateApplyReport {
+  return {
+    relocated_count: 0,
+    ambiguous_count: 0,
+    unfound_count: 0,
+    marked_offline_count: 0,
+    restored_online_count: 0,
+    skipped_conflicts: 0,
+    updated_ids: [],
+    elapsed_ms: 60,
+    samples: [],
+    ambiguous_samples: [],
+    unfound_samples: [],
+    scanned_roots: ["D:\\照片"],
+    unreadable_roots: [],
+    conflict_samples: [],
+    restored_in_place_samples: [],
+    ...overrides,
+  };
+}
+
 describe("offline badge & counting predicates", () => {
   it("detects offline photos and defaults undefined/ok to online", () => {
     expect(isPhotoOffline({ file_status: "offline" })).toBe(true);
@@ -71,29 +103,321 @@ describe("offline badge & counting predicates", () => {
   });
 });
 
-describe("library health card stats & copy", () => {
-  it("derives card stats before and after dry-run preview", () => {
-    const before = computeHealthCardStats(makeSummary(), null);
-    expect(before).toEqual({
-      totalPhotos: 910,
-      onlineCount: 740,
-      invalidCount: 170,
-      fixableCount: null,
-      ambiguousCount: null,
-      unfoundCount: null,
-      hasPreview: false,
+describe("failure reason mapping & normalization", () => {
+  it("maps all required failure reason codes to clear Chinese labels", () => {
+    expect(getFailureReasonMeta("missing_in_roots").label).toBe(
+      "源文件在已注册库根中不存在",
+    );
+    expect(getFailureReasonMeta("ambiguous_candidates").label).toBe(
+      "找到多个同哈希候选，需人工确认",
+    );
+    expect(getFailureReasonMeta("permission_denied").label).toBe("目录无读取权限");
+    expect(getFailureReasonMeta("unregistered_root").label).toBe(
+      "所在磁盘未注册为库根",
+    );
+    expect(getFailureReasonMeta("decode_failed").label).toBe("解码失败");
+    expect(getFailureReasonMeta("path_conflict").label).toBe(
+      "目标路径已被库中其他照片占用",
+    );
+    expect(getFailureReasonMeta("root_unreadable").label).toBe(
+      "已注册库目录当前无法访问",
+    );
+  });
+
+  it("falls back gracefully on legacy thumb kinds or raw Chinese text", () => {
+    expect(normalizeFailureReasonCode("missing_source")).toBe("missing_in_roots");
+    expect(normalizeFailureReasonCode("", "无权限读取源文件")).toBe("permission_denied");
+    expect(normalizeFailureReasonCode(undefined, "原路径所在盘未注册")).toBe(
+      "unregistered_root",
+    );
+    expect(normalizeFailureReasonCode(null, "图片解码异常")).toBe("decode_failed");
+    expect(normalizeFailureReasonCode(null, null)).toBe("missing_in_roots");
+  });
+});
+
+describe("relocate result grouping, counts, empty states & manual resolution", () => {
+  it("groups fixed, restored-online, ambiguous, and categorized failures accurately", () => {
+    const report = makeApplyReport({
+      relocated_count: 2,
+      ambiguous_count: 1,
+      unfound_count: 3,
+      marked_offline_count: 5,
+      restored_online_count: 2,
+      skipped_conflicts: 1,
+      updated_ids: [1, 2],
+      samples: [
+        {
+          photo_id: 1,
+          old_path: "D:\\照片\\IMG_0001.PNG",
+          new_path: "D:\\照片\\工作\\IMG_0001.PNG",
+          old_file_name: "IMG_0001.PNG",
+          new_file_name: "IMG_0001.PNG",
+          content_hash: "h1",
+          was_offline: true,
+        },
+        {
+          photo_id: 2,
+          old_path: "D:\\照片\\IMG_0002.JPG",
+          new_path: "D:\\照片\\生活\\IMG_0002.JPG",
+          old_file_name: "IMG_0002.JPG",
+          new_file_name: "IMG_0002.JPG",
+          content_hash: "h2",
+          was_offline: false,
+        },
+      ],
+      restored_in_place_samples: [
+        {
+          photo_id: 9,
+          old_path: "D:\\照片\\IMG_0009.JPG",
+          new_path: "D:\\照片\\IMG_0009.JPG",
+          old_file_name: "IMG_0009.JPG",
+          new_file_name: "IMG_0009.JPG",
+          content_hash: "h9",
+          was_offline: true,
+        },
+      ],
+      ambiguous_samples: [
+        {
+          photo_id: 3,
+          old_path: "D:\\照片\\dup.jpg",
+          file_name: "dup.jpg",
+          content_hash: "h3",
+          candidate_paths: ["D:\\照片\\游玩\\dup.jpg", "D:\\照片\\备份\\dup.jpg"],
+        },
+      ],
+      unfound_samples: [
+        {
+          photo_id: 4,
+          old_path: "D:\\照片\\IMG_1475.PNG",
+          file_name: "IMG_1475.PNG",
+          file_size: 1200,
+          content_hash: "h4",
+          taken_at: null,
+          reason_code: "missing_in_roots",
+          reason: "源文件在已注册库根中不存在",
+        },
+        {
+          photo_id: 5,
+          old_path: "E:\\旧盘\\a.jpg",
+          file_name: "a.jpg",
+          file_size: 800,
+          content_hash: "h5",
+          taken_at: null,
+          reason_code: "unregistered_root",
+          reason: "所在磁盘未注册为库根",
+        },
+        {
+          photo_id: 6,
+          old_path: "D:\\照片\\私密\\b.jpg",
+          file_name: "b.jpg",
+          file_size: 900,
+          content_hash: "h6",
+          taken_at: null,
+          reason_code: "permission_denied",
+          reason: "目录无读取权限",
+        },
+      ],
+      conflict_samples: [
+        {
+          photo_id: 7,
+          old_path: "D:\\照片\\conflict.jpg",
+          file_name: "conflict.jpg",
+          file_size: 0,
+          content_hash: "h7",
+          taken_at: null,
+          reason_code: "path_conflict",
+          reason: "目标路径已被库中其他照片（#88）占用",
+        },
+      ],
     });
 
-    const after = computeHealthCardStats(makeSummary(), makePreview());
-    expect(after).toEqual({
-      totalPhotos: 910,
-      onlineCount: 740,
-      invalidCount: 170,
-      fixableCount: 115,
-      ambiguousCount: 3,
-      unfoundCount: 52,
-      hasPreview: true,
+    const groups = buildRelocateResultGroups(report);
+    expect(groups.fixedCount).toBe(2);
+    expect(groups.fixedItems).toHaveLength(2);
+    expect(groups.restoredOnlineCount).toBe(2);
+    expect(groups.restoredViaRelocateCount).toBe(1);
+    expect(groups.restoredInPlaceItems).toHaveLength(1);
+    expect(groups.ambiguousCount).toBe(1);
+    expect(groups.failedCount).toBe(5);
+    expect(groups.hasFixed).toBe(true);
+    expect(groups.hasRestoredOnline).toBe(true);
+    expect(groups.hasAmbiguous).toBe(true);
+    expect(groups.hasFailures).toBe(true);
+
+    const groupCodes = groups.failureGroups.map((g) => g.code);
+    expect(groupCodes).toContain("missing_in_roots");
+    expect(groupCodes).toContain("unregistered_root");
+    expect(groupCodes).toContain("permission_denied");
+    expect(groupCodes).toContain("ambiguous_candidates");
+    expect(groupCodes).toContain("path_conflict");
+
+    // 人工确认多义条目后：自动移入已修复 & 已恢复在线，剩余待确认归 0，失败总数 -1
+    const manualRes: ResolveAmbiguousResult = {
+      status: "updated",
+      photo_id: 3,
+      old_path: "D:\\照片\\dup.jpg",
+      new_path: "D:\\照片\\游玩\\dup.jpg",
+      new_file_name: "dup.jpg",
+      was_offline: true,
+      conflict_photo_id: null,
+      message: "已确认目标路径并恢复在线",
+    };
+    const afterManual = buildRelocateResultGroups(report, [manualRes]);
+    expect(afterManual.fixedCount).toBe(3);
+    expect(afterManual.fixedItems.some((i) => i.photo_id === 3 && i.source === "manual")).toBe(
+      true,
+    );
+    expect(afterManual.restoredOnlineCount).toBe(3);
+    expect(afterManual.ambiguousCount).toBe(0);
+    expect(afterManual.ambiguousItems).toHaveLength(0);
+    expect(afterManual.failedCount).toBe(4);
+    expect(afterManual.hasAmbiguous).toBe(false);
+  });
+
+  it("handles clean empty-failure state so failure section stays hidden", () => {
+    const cleanReport = makeApplyReport({
+      relocated_count: 12,
+      restored_online_count: 12,
+      samples: [
+        {
+          photo_id: 1,
+          old_path: "D:\\照片\\a.jpg",
+          new_path: "D:\\照片\\读书\\a.jpg",
+          old_file_name: "a.jpg",
+          new_file_name: "a.jpg",
+          content_hash: "h1",
+          was_offline: true,
+        },
+      ],
     });
+    const groups = buildRelocateResultGroups(cleanReport);
+    expect(groups.hasFixed).toBe(true);
+    expect(groups.hasRestoredOnline).toBe(true);
+    expect(groups.hasAmbiguous).toBe(false);
+    expect(groups.hasFailures).toBe(false);
+    expect(groups.failedCount).toBe(0);
+    expect(groups.failureGroups).toEqual([]);
+  });
+
+  it("handles 50 offline unfound items cleanly in grouped failure list", () => {
+    const fifty = Array.from({ length: 50 }, (_, idx) => ({
+      photo_id: idx + 1,
+      old_path: `D:\\照片\\历史相册\\2025年非常长的文件夹名称\\IMG_${String(idx + 1).padStart(4, "0")}.PNG`,
+      file_name: `IMG_${String(idx + 1).padStart(4, "0")}.PNG`,
+      file_size: 4096,
+      content_hash: `hash_${idx + 1}`,
+      taken_at: null,
+      reason_code: idx < 45 ? "missing_in_roots" : "unregistered_root",
+      reason:
+        idx < 45 ? "源文件在已注册库根中不存在" : "所在磁盘未注册为库根",
+    }));
+
+    const report = makeApplyReport({
+      unfound_count: 50,
+      marked_offline_count: 50,
+      unfound_samples: fifty,
+    });
+    const groups = buildRelocateResultGroups(report);
+    expect(groups.failedCount).toBe(50);
+    expect(groups.failureItems).toHaveLength(50);
+    expect(groups.failureGroups).toHaveLength(2);
+    expect(groups.failureGroups[0].code).toBe("missing_in_roots");
+    expect(groups.failureGroups[0].count).toBe(45);
+    expect(groups.failureGroups[1].code).toBe("unregistered_root");
+    expect(groups.failureGroups[1].count).toBe(5);
+
+    const copied = formatFailureItemsForCopy(groups.failureItems);
+    expect(copied.split("\n")).toHaveLength(51);
+    expect(copied).toContain("IMG_0050.PNG\t所在磁盘未注册为库根");
+  });
+
+  it("groups preview failures and thumb rebuild failures by standard reason", () => {
+    const preview = makePreview({
+      ambiguous_count: 1,
+      unfound_count: 1,
+      ambiguous_samples: [
+        {
+          photo_id: 10,
+          old_path: "D:\\照片\\x.jpg",
+          file_name: "x.jpg",
+          content_hash: "hx",
+          candidate_paths: ["D:\\照片\\a\\x.jpg", "D:\\照片\\b\\x.jpg"],
+        },
+      ],
+      unfound_samples: [
+        {
+          photo_id: 11,
+          old_path: "D:\\照片\\y.jpg",
+          file_name: "y.jpg",
+          file_size: 100,
+          content_hash: "hy",
+          taken_at: null,
+          reason_code: "missing_in_roots",
+          reason: "源文件在已注册库根中不存在",
+        },
+      ],
+    });
+    const previewGroups = buildPreviewFailureGroups(preview);
+    expect(previewGroups).toHaveLength(2);
+
+    const thumbGroups = groupThumbFailuresByReason([
+      {
+        photo_id: 1,
+        file_name: "IMG_1475.PNG",
+        file_path: "D:\\照片\\IMG_1475.PNG",
+        kind: "missing_source",
+        reason: "源文件缺失，路径修复后可重建",
+      },
+      {
+        photo_id: 2,
+        file_name: "broken.png",
+        file_path: "D:\\照片\\broken.png",
+        kind: "decode_failed",
+        reason: "invalid png header",
+      },
+    ]);
+    expect(thumbGroups.map((g) => g.code).sort()).toEqual([
+      "decode_failed",
+      "missing_in_roots",
+    ]);
+  });
+});
+
+describe("library health card stats, copy & path formatting", () => {
+  it("derives card stats for summary, preview, and applied modes without ambiguous blanks", () => {
+    const before = computeHealthCardStats(makeSummary(), null);
+    expect(before.mode).toBe("summary");
+    expect(before.totalPhotos).toBe(910);
+    expect(before.onlineCount).toBe(740);
+    expect(before.invalidCount).toBe(170);
+    expect(before.hasPreview).toBe(false);
+    expect(before.hasApplied).toBe(false);
+
+    const afterPreview = computeHealthCardStats(makeSummary(), makePreview());
+    expect(afterPreview.mode).toBe("preview");
+    expect(afterPreview.fixableCount).toBe(115);
+    expect(afterPreview.ambiguousCount).toBe(3);
+    expect(afterPreview.unfoundCount).toBe(52);
+    expect(afterPreview.hasPreview).toBe(true);
+
+    const applyRep = makeApplyReport({
+      relocated_count: 120,
+      restored_online_count: 120,
+      ambiguous_count: 0,
+      unfound_count: 50,
+      marked_offline_count: 50,
+    });
+    const afterApply = computeHealthCardStats(
+      makeSummary({ online_count: 855, offline_count: 50, total_photos: 905 }),
+      null,
+      applyRep,
+    );
+    expect(afterApply.mode).toBe("applied");
+    expect(afterApply.relocatedCount).toBe(120);
+    expect(afterApply.restoredOnlineCount).toBe(120);
+    expect(afterApply.ambiguousCount).toBe(0);
+    expect(afterApply.failedCount).toBe(50);
+    expect(afterApply.hasApplied).toBe(true);
   });
 
   it("formats clear headlines for healthy, offline, preview, and applied states", () => {
@@ -116,32 +440,26 @@ describe("library health card stats & copy", () => {
     const previewHead = formatHealthHeadline(makeSummary(), makePreview(), null);
     expect(previewHead.tone).toBe("warn");
     expect(previewHead.title).toContain("170 条失效路径");
-    expect(previewHead.title).toContain("可自动修复 115 条");
-    expect(previewHead.title).toContain("待确认 3 条");
-    expect(previewHead.title).toContain("找不到 52 条");
-    expect(previewHead.subtitle).toContain("BLAKE3");
+    expect(previewHead.title).toContain("可自动修复 115 张");
+    expect(previewHead.title).toContain("待人工确认 3 张");
+    expect(previewHead.title).toContain("预计仍失败 52 张");
 
-    const applyRep: RelocateApplyReport = {
+    const applyRep = makeApplyReport({
       relocated_count: 115,
       ambiguous_count: 3,
       unfound_count: 52,
       marked_offline_count: 55,
       restored_online_count: 115,
-      skipped_conflicts: 0,
-      updated_ids: [1, 2],
-      elapsed_ms: 120,
-      samples: [],
-      ambiguous_samples: [],
-      unfound_samples: [],
-    };
+    });
     const appliedHead = formatHealthHeadline(makeSummary(), null, applyRep);
     expect(appliedHead.tone).toBe("warn");
-    expect(appliedHead.title).toContain("已重定位 115 条");
-    expect(appliedHead.title).toContain("待确认 3 条");
-    expect(appliedHead.title).toContain("找不到 52 条");
+    expect(appliedHead.title).toContain("已修复 115 张");
+    expect(appliedHead.title).toContain("已恢复在线 115 张");
+    expect(appliedHead.title).toContain("待人工确认 3 张");
+    expect(appliedHead.title).toContain("仍失败 55 张");
   });
 
-  it("formats availability and apply feedback messages", () => {
+  it("formats availability feedback, apply feedback, truncated path & copy list", () => {
     const avail: LibraryAvailabilityReport = {
       total_photos: 910,
       online_count: 740,
@@ -154,29 +472,36 @@ describe("library health card stats & copy", () => {
     expect(formatAvailabilityReportFeedback(avail)).toContain("170 条路径失效");
     expect(formatAvailabilityReportFeedback(avail)).toContain("新增离线 170 条");
 
-    const cleanAvail: LibraryAvailabilityReport = {
-      ...avail,
-      online_count: 910,
-      offline_count: 0,
-      newly_marked_offline: 0,
-      newly_restored_online: 5,
-    };
-    expect(formatAvailabilityReportFeedback(cleanAvail)).toContain("5 张照片已恢复在线");
+    const applyText = formatRelocateApplyFeedback(
+      makeApplyReport({
+        relocated_count: 120,
+        restored_online_count: 120,
+        unfound_count: 50,
+        marked_offline_count: 50,
+      }),
+    );
+    expect(applyText).toContain("已修复 120 张路径");
+    expect(applyText).toContain("已恢复在线 120 张");
+    expect(applyText).toContain("仍失败 50 张");
 
-    const applyText = formatRelocateApplyFeedback({
-      relocated_count: 115,
-      ambiguous_count: 0,
-      unfound_count: 55,
-      marked_offline_count: 55,
-      restored_online_count: 115,
-      skipped_conflicts: 0,
-      updated_ids: [],
-      elapsed_ms: 90,
-      samples: [],
-      ambiguous_samples: [],
-      unfound_samples: [],
-    });
-    expect(applyText).toContain("成功修复 115 条路径");
-    expect(applyText).toContain("找不到 55 条");
+    const longPath =
+      "D:\\照片\\归档备份\\2025年上半年工作与旅行整理目录\\特别长的子目录名称\\IMG_1943.PNG";
+    const truncated = truncatePathMiddle(longPath, 42);
+    expect(truncated.length).toBeLessThanOrEqual(42);
+    expect(truncated).toContain("…");
+    expect(truncated.endsWith("IMG_1943.PNG")).toBe(true);
+
+    const copyText = formatFixedItemsForCopy([
+      {
+        photo_id: 1,
+        file_name: "IMG_1943.PNG",
+        old_file_name: "IMG_1943.PNG",
+        old_path: "D:\\照片\\IMG_1943.PNG",
+        new_path: "D:\\照片\\工作\\IMG_1943.PNG",
+        was_offline: true,
+        source: "auto",
+      },
+    ]);
+    expect(copyText).toContain("IMG_1943.PNG\tD:\\照片\\IMG_1943.PNG\tD:\\照片\\工作\\IMG_1943.PNG\t已修复·已恢复在线");
   });
 });

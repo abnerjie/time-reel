@@ -519,6 +519,9 @@ pub struct RelocateMatchSample {
     pub old_file_name: String,
     pub new_file_name: String,
     pub content_hash: String,
+    /// 修复前是否处于 `offline` 状态（为 true 表示本次路径修复将其恢复在线）
+    #[serde(default)]
+    pub was_offline: bool,
 }
 
 /// 同一 content_hash 命中多个候选文件的待确认样例（不自动改路径）
@@ -540,6 +543,12 @@ pub struct RelocateMissingSample {
     pub file_size: i64,
     pub content_hash: String,
     pub taken_at: Option<i64>,
+    /// 失败原因分类码：missing_in_roots | ambiguous_candidates | permission_denied | unregistered_root | decode_failed | path_conflict | root_unreadable | io_error
+    #[serde(default)]
+    pub reason_code: String,
+    /// 面向用户的中文失败原因说明
+    #[serde(default)]
+    pub reason: String,
 }
 
 /// 自动重定位 Dry-run 预览报告（只读，不修改数据库路径、不移动/删除任何文件）
@@ -574,6 +583,30 @@ pub struct RelocateApplyReport {
     pub samples: Vec<RelocateMatchSample>,
     pub ambiguous_samples: Vec<RelocateAmbiguousSample>,
     pub unfound_samples: Vec<RelocateMissingSample>,
+    #[serde(default)]
+    pub scanned_roots: Vec<String>,
+    #[serde(default)]
+    pub unreadable_roots: Vec<String>,
+    /// 因目标路径已被库内其他记录占用而按安全策略跳过的明细
+    #[serde(default)]
+    pub conflict_samples: Vec<RelocateMissingSample>,
+    /// 原本为 offline、本次原路径重新可用而恢复在线的明细
+    #[serde(default)]
+    pub restored_in_place_samples: Vec<RelocateMatchSample>,
+}
+
+/// 多义（同哈希多候选）人工确认落库结果
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolveAmbiguousResult {
+    /// `"updated"`（成功更新路径）| `"conflict_skipped"`（目标路径已被其他记录占用，按冲突策略跳过不覆盖）
+    pub status: String,
+    pub photo_id: i64,
+    pub old_path: String,
+    pub new_path: String,
+    pub new_file_name: String,
+    pub was_offline: bool,
+    pub conflict_photo_id: Option<i64>,
+    pub message: String,
 }
 
 /// 导出离线清单结果

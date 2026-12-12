@@ -2029,4 +2029,317 @@ mod tests {
         pool.close().await;
         let _ = fs::remove_dir_all(&base);
     }
+
+    /// 验收单测 A（多义人工确认）：
+    /// ① 选择候选且 hash 一致 → 更新路径成功、恢复在线并保留 thumb/hash；
+    /// ② 选择文件 hash 不一致 → 拒绝写入、原记录保持 offline 不变；
+    /// ③ 目标路径已被另一条记录占用 → 走冲突策略跳过不覆盖。
+    #[tokio::test]
+    async fn resolve_ambiguous_relocate_covers_hash_match_mismatch_and_conflict() {
+        let base = temp_dir("resolve-ambiguous");
+        let root_dir = base.join("library");
+        let copy_a_dir = root_dir.join("copy_a");
+        let copy_b_dir = root_dir.join("copy_b");
+        let thumbs_dir = base.join("thumbs");
+        fs::create_dir_all(&copy_a_dir).unwrap();
+        fs::create_dir_all(&copy_b_dir).unwrap();
+        fs::create_dir_all(&thumbs_dir).unwrap();
+
+        let db_path = base.join("test.db");
+        let pool = create_migrated_temp_pool(&db_path).await;
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO library_folders (path, added_at, last_scanned_at, video_skipped) VALUES (?, ?, ?, 0)",
+        )
+        .bind(root_dir.to_string_lossy().as_ref())
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 准备 1 条待人工确认的多义记录（原本位于 root/amb.jpg，移动后出现两份同内容副本）
+        let amb_orig = root_dir.join("amb.jpg");
+        let amb_bytes = b"AMBIGUOUS_MANUAL_RESOLVE_PAYLOAD_001";
+        fs::write(&amb_orig, amb_bytes).unwrap();
+        let amb_thumb = thumbs_dir.join("amb_t2.jpg");
+        let amb_prev = thumbs_dir.join("amb_p2.jpg");
+        fs::write(&amb_thumb, b"THUMB_AMB").unwrap();
+        fs::write(&amb_prev, b"PREV_AMB").unwrap();
+        let (amb_id, amb_hash) = insert_test_photo(&pool, &amb_orig, &amb_thumb, &amb_prev).await;
+        fs::remove_file(&amb_orig).unwrap();
+
+        let cand_a = copy_a_dir.join("amb_kept.jpg");
+        let cand_b = copy_b_dir.join("amb_dup.jpg");
+        fs::write(&cand_a, amb_bytes).unwrap();
+        fs::write(&cand_b, amb_bytes).unwrap();
+
+        // 准备一个哈希不一致的干扰文件
+        let wrong_file = copy_a_dir.join("wrong_content.jpg");
+        fs::write(&wrong_file, b"DIFFERENT_CONTENT_HASH_999999").unwrap();
+
+        // 先跑一次 apply，确认 amb_id 归入 ambiguous 并标记为 offline
+        let apply = crate::relocate::apply_relocate_missing(&pool)
+            .await
+            .unwrap();
+        assert_eq!(apply.ambiguous_count, 1);
+        assert_eq!(apply.ambiguous_samples[0].photo_id, amb_id);
+
+        // ② 选择哈希不一致的文件 → 必须拒绝，且 DB 记录保持原样
+        let mismatch_err =
+            crate::relocate::resolve_ambiguous_relocate(&pool, amb_id, &wrong_file)
+                .await
+                .expect_err("hash mismatch must be rejected");
+        assert!(
+            mismatch_err.to_string().contains("哈希"),
+            "unexpected error: {mismatch_err}"
+        );
+        let after_mismatch = sqlx::query("SELECT file_path, file_status FROM photos WHERE id = ?")
+            .bind(amb_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            after_mismatch.get::<String, _>("file_path"),
+            amb_orig.to_string_lossy()
+        );
+        assert_eq!(after_mismatch.get::<String, _>("file_status"), "offline");
+
+        // ③ 构造路径冲突：另一条库记录已经占用了 cand_b 路径（模拟并发/已有记录占用）
+        let blocker_bytes = b"BLOCKER_RECORD_OCCUPYING_TARGET_PATH";
+        let blocker_tmp = root_dir.join("blocker_tmp.jpg");
+        fs::write(&blocker_tmp, blocker_bytes).unwrap();
+        let blocker_thumb = thumbs_dir.join("blk_t2.jpg");
+        fs::write(&blocker_thumb, b"THUMB_BLK").unwrap();
+        let (blocker_id, blocker_hash) =
+            insert_test_photo(&pool, &blocker_tmp, &blocker_thumb, &blocker_thumb).await;
+        // 将 blocker_id 的 file_path 指向 cand_b（同时磁盘上 cand_b 的内容与 amb_id 哈希一致）
+        sqlx::query("UPDATE photos SET file_path = ?, file_name = 'amb_dup.jpg' WHERE id = ?")
+            .bind(cand_b.to_string_lossy().as_ref())
+            .bind(blocker_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let conflict_res = crate::relocate::resolve_ambiguous_relocate(&pool, amb_id, &cand_b)
+            .await
+            .unwrap();
+        assert_eq!(conflict_res.status, "conflict_skipped");
+        assert_eq!(conflict_res.conflict_photo_id, Some(blocker_id));
+        // 断言两条记录均未被覆盖或改写
+        let amb_after_conflict =
+            sqlx::query("SELECT file_path, file_status FROM photos WHERE id = ?")
+                .bind(amb_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            amb_after_conflict.get::<String, _>("file_path"),
+            amb_orig.to_string_lossy()
+        );
+        assert_eq!(
+            amb_after_conflict.get::<String, _>("file_status"),
+            "offline"
+        );
+        let blk_after_conflict =
+            sqlx::query("SELECT file_path, content_hash FROM photos WHERE id = ?")
+                .bind(blocker_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            blk_after_conflict.get::<String, _>("file_path"),
+            cand_b.to_string_lossy()
+        );
+        assert_eq!(
+            blk_after_conflict.get::<String, _>("content_hash"),
+            blocker_hash
+        );
+
+        // ① 选择合法且无冲突的候选 cand_a（哈希一致）→ 更新路径成功、恢复在线，保留缩略图与哈希
+        let ok_res = crate::relocate::resolve_ambiguous_relocate(&pool, amb_id, &cand_a)
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status, "updated");
+        assert!(ok_res.was_offline);
+        assert_eq!(ok_res.new_path, cand_a.to_string_lossy());
+        assert_eq!(ok_res.new_file_name, "amb_kept.jpg");
+        assert_eq!(ok_res.conflict_photo_id, None);
+
+        let amb_final = sqlx::query(
+            "SELECT file_path, file_name, file_status, content_hash, thumb_path, preview_path FROM photos WHERE id = ?",
+        )
+        .bind(amb_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            amb_final.get::<String, _>("file_path"),
+            cand_a.to_string_lossy()
+        );
+        assert_eq!(amb_final.get::<String, _>("file_name"), "amb_kept.jpg");
+        assert_eq!(amb_final.get::<String, _>("file_status"), "ok");
+        assert_eq!(amb_final.get::<String, _>("content_hash"), amb_hash);
+        assert_eq!(
+            amb_final.get::<String, _>("thumb_path"),
+            amb_thumb.to_string_lossy()
+        );
+        assert_eq!(
+            amb_final.get::<String, _>("preview_path"),
+            amb_prev.to_string_lossy()
+        );
+
+        pool.close().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 验证失败原因分类（库根不存在 / 多义候选 / 未注册库根 / 无读取权限）及离线 CSV 导出包含原因列
+    #[tokio::test]
+    async fn offline_reason_classification_and_csv_export_reason_columns() {
+        let base = temp_dir("offline-reasons-csv");
+        let registered_root = base.join("registered");
+        let unregistered_dir = base.join("unregistered_disk");
+        let thumbs_dir = base.join("thumbs");
+        fs::create_dir_all(&registered_root).unwrap();
+        fs::create_dir_all(&unregistered_dir).unwrap();
+        fs::create_dir_all(&thumbs_dir).unwrap();
+
+        let db_path = base.join("test.db");
+        let pool = create_migrated_temp_pool(&db_path).await;
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO library_folders (path, added_at, last_scanned_at, video_skipped) VALUES (?, ?, ?, 0)",
+        )
+        .bind(registered_root.to_string_lossy().as_ref())
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let thumb = thumbs_dir.join("t.jpg");
+        fs::write(&thumb, b"T").unwrap();
+
+        // 1. 已注册库根内原文件缺失
+        let missing_in_root = registered_root.join("gone_in_root.jpg");
+        fs::write(&missing_in_root, b"MISSING_IN_REGISTERED_ROOT").unwrap();
+        let (id_missing, _) = insert_test_photo(&pool, &missing_in_root, &thumb, &thumb).await;
+        fs::remove_file(&missing_in_root).unwrap();
+
+        // 2. 原路径位于未注册的目录/磁盘
+        let outside_file = unregistered_dir.join("outside.jpg");
+        fs::write(&outside_file, b"OUTSIDE_UNREGISTERED_DISK").unwrap();
+        let (id_outside, _) = insert_test_photo(&pool, &outside_file, &thumb, &thumb).await;
+        fs::remove_file(&outside_file).unwrap();
+
+        // 3. 多义候选（在已注册库根中存在 2 份同哈希副本）
+        let amb_file = registered_root.join("multi.jpg");
+        let amb_payload = b"MULTI_CANDIDATE_HASH_BYTES";
+        fs::write(&amb_file, amb_payload).unwrap();
+        let (id_amb, _) = insert_test_photo(&pool, &amb_file, &thumb, &thumb).await;
+        fs::remove_file(&amb_file).unwrap();
+        fs::create_dir_all(registered_root.join("d1")).unwrap();
+        fs::create_dir_all(registered_root.join("d2")).unwrap();
+        fs::write(registered_root.join("d1").join("m1.jpg"), amb_payload).unwrap();
+        fs::write(registered_root.join("d2").join("m2.jpg"), amb_payload).unwrap();
+
+        // 4. 在非 root Unix 上构造无读取权限目录
+        let locked_dir = registered_root.join("locked");
+        let locked_file = locked_dir.join("secret.jpg");
+        let mut locked_id: Option<i64> = None;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::create_dir_all(&locked_dir).unwrap();
+            fs::write(&locked_file, b"LOCKED_FILE_BYTES_12345").unwrap();
+            let (lid, _) = insert_test_photo(&pool, &locked_file, &thumb, &thumb).await;
+            let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000));
+            if matches!(
+                fs::read_dir(&locked_dir),
+                Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied
+            ) {
+                locked_id = Some(lid);
+            } else {
+                // root 环境下 chmod 000 仍可读，移除此条以免干扰断言
+                let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755));
+                sqlx::query("DELETE FROM photos WHERE id = ?")
+                    .bind(lid)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let apply = crate::relocate::apply_relocate_missing(&pool)
+            .await
+            .unwrap();
+        assert_eq!(apply.ambiguous_count, 1);
+        assert_eq!(apply.ambiguous_samples[0].photo_id, id_amb);
+
+        let missing_item = apply
+            .unfound_samples
+            .iter()
+            .find(|u| u.photo_id == id_missing)
+            .expect("missing_in_root should be present");
+        assert_eq!(
+            missing_item.reason_code,
+            crate::relocate::REASON_MISSING_IN_ROOTS
+        );
+        assert!(missing_item.reason.contains("不存在"));
+
+        let outside_item = apply
+            .unfound_samples
+            .iter()
+            .find(|u| u.photo_id == id_outside)
+            .expect("outside unregistered root should be present");
+        assert_eq!(
+            outside_item.reason_code,
+            crate::relocate::REASON_UNREGISTERED_ROOT
+        );
+        assert!(outside_item.reason.contains("未注册为库根"));
+
+        if let Some(lid) = locked_id {
+            let perm_item = apply
+                .unfound_samples
+                .iter()
+                .find(|u| u.photo_id == lid)
+                .expect("permission denied item should be present");
+            assert_eq!(
+                perm_item.reason_code,
+                crate::relocate::REASON_PERMISSION_DENIED
+            );
+            assert!(perm_item.reason.contains("无读取权限"));
+        }
+
+        // 导出离线 CSV 并验证新增的 reason_code / reason 列
+        let csv_path = base.join("offline_with_reasons.csv");
+        let csv_rep = crate::relocate::export_offline_photos_csv(&pool, &csv_path)
+            .await
+            .unwrap();
+        let expected_exported = 3 + usize::from(locked_id.is_some());
+        assert_eq!(csv_rep.exported_count, expected_exported);
+
+        let csv_bytes = fs::read(&csv_path).unwrap();
+        assert!(csv_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let csv_text = String::from_utf8_lossy(&csv_bytes[3..]);
+        let header = csv_text.lines().next().unwrap_or("");
+        assert_eq!(
+            header,
+            "photo_id,file_name,old_path,file_size,content_hash,taken_at,reason_code,reason"
+        );
+        assert!(csv_text.contains("源文件在已注册库根中不存在"));
+        assert!(csv_text.contains("所在磁盘未注册为库根"));
+        assert!(csv_text.contains("找到多个同哈希候选，需人工确认"));
+        if locked_id.is_some() {
+            assert!(csv_text.contains("目录无读取权限"));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755));
+        }
+        pool.close().await;
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -1,13 +1,42 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { useLibrary } from "@/stores/library";
 import { extractErrorMessage, formatProgressPercent } from "@/utils/importFeedback";
+import {
+  formatFailureItemsForCopy,
+  groupThumbFailuresByReason,
+  truncatePathMiddle,
+} from "@/utils/libraryHealth";
 import {
   formatStaleThumbBadge,
   formatStaleThumbDetailText,
   formatThumbRebuildFeedback,
   hasStaleThumbs,
 } from "@/utils/thumbMaintenance";
+
+const DEFAULT_VISIBLE_FAILURES = 10;
+
+function fmtClock(ms: number): string {
+  return new Date(ms).toLocaleTimeString("zh-CN", { hour12: false });
+}
+
+async function copyTextToClipboard(text: string): Promise<void> {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  const ok = document.execCommand("copy");
+  document.body.removeChild(textarea);
+  if (!ok) {
+    throw new Error("无法写入剪贴板");
+  }
+}
 
 interface Props {
   /** 从顶栏可点提示跳转过来时自动滚动到本卡片 */
@@ -29,19 +58,31 @@ export function ThumbMaintenanceCard({
   const staleThumbs = useLibrary((s) => s.staleThumbs);
   const rebuildingThumbs = useLibrary((s) => s.rebuildingThumbs);
   const lastThumbRebuild = useLibrary((s) => s.lastThumbRebuild);
+  const lastThumbRefreshedAt = useLibrary((s) => s.lastThumbRefreshedAt);
   const refreshStaleThumbs = useLibrary((s) => s.refreshStaleThumbs);
   const rebuildThumbnails = useLibrary((s) => s.rebuildThumbnails);
 
   const cardRef = useRef<HTMLElement>(null);
   const autoScrolledRef = useRef(false);
+  const copyTimerRef = useRef<number | null>(null);
 
   const [checking, setChecking] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [showFailures, setShowFailures] = useState(false);
+  const [showAllFailures, setShowAllFailures] = useState(false);
+  const [copiedFailures, setCopiedFailures] = useState(false);
 
   useEffect(() => {
     void refreshStaleThumbs(false);
   }, [refreshStaleThumbs]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!autoScroll) {
@@ -70,6 +111,7 @@ export function ThumbMaintenanceCard({
     if (scanning || rebuildingThumbs || Boolean(thumbMaintenance)) return;
     setErrorText(null);
     setShowFailures(false);
+    setShowAllFailures(false);
     try {
       await rebuildThumbnails();
     } catch (err) {
@@ -84,10 +126,26 @@ export function ThumbMaintenanceCard({
   const hasStale = hasStaleThumbs(staleThumbs);
   const detailText = formatStaleThumbDetailText(staleThumbs);
   const percent = formatProgressPercent(thumbMaintenance);
-  const rebuildFeedback = !isRunning && lastThumbRebuild
-    ? formatThumbRebuildFeedback(lastThumbRebuild)
-    : null;
+  const rebuildFeedback =
+    !isRunning && lastThumbRebuild ? formatThumbRebuildFeedback(lastThumbRebuild) : null;
   const failures = lastThumbRebuild?.failures ?? [];
+  const failureGroups = useMemo(() => groupThumbFailuresByReason(failures), [failures]);
+
+  const handleCopyFailures = useCallback(async () => {
+    if (failureGroups.length === 0) return;
+    try {
+      await copyTextToClipboard(
+        formatFailureItemsForCopy(failureGroups.flatMap((g) => g.items)),
+      );
+      setCopiedFailures(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => setCopiedFailures(false), 1800);
+    } catch (err) {
+      setErrorText(extractErrorMessage(err));
+    }
+  }, [failureGroups]);
 
   return (
     <section
@@ -102,6 +160,11 @@ export function ThumbMaintenanceCard({
             {staleThumbs && staleThumbs.total_checked > 0 && !hasStale && (
               <span className="rounded-full border border-emerald-400/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-200">
                 全部清晰
+              </span>
+            )}
+            {!isRunning && lastThumbRefreshedAt !== null && (
+              <span className="rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-200">
+                ✓ 已刷新照片列表与缩略图缓存（{fmtClock(lastThumbRefreshedAt)}）
               </span>
             )}
           </div>
@@ -205,11 +268,11 @@ export function ThumbMaintenanceCard({
         <div
           role={rebuildFeedback.kind === "error" ? "alert" : "status"}
           className={clsx(
-            "space-y-2 rounded-md border px-3 py-2 text-xs leading-relaxed",
+            "space-y-2.5 rounded-md border px-3 py-2.5 text-xs leading-relaxed",
             rebuildFeedback.kind === "error" &&
-              "border-red-400/35 bg-red-500/15 text-red-200",
+              "border-amber-400/40 bg-amber-500/12 text-amber-100",
             rebuildFeedback.kind === "notice" &&
-              "border-amber-400/35 bg-amber-500/12 text-amber-100",
+              "border-amber-400/35 bg-amber-500/10 text-amber-100",
             rebuildFeedback.kind === "success" &&
               "border-emerald-400/35 bg-emerald-500/10 text-emerald-200",
           )}
@@ -217,28 +280,80 @@ export function ThumbMaintenanceCard({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>{rebuildFeedback.text}</span>
             {failures.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowFailures((v) => !v)}
-                className="text-[11px] underline decoration-current/60 underline-offset-2 opacity-85 hover:opacity-100"
-              >
-                {showFailures ? "收起明细" : `查看原因 (${failures.length})`}
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyFailures()}
+                  className="rounded border border-white/15 px-2 py-0.5 text-[11px] opacity-90 transition-opacity hover:opacity-100"
+                >
+                  {copiedFailures ? "已复制 ✓" : "复制失败清单"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowFailures((v) => !v)}
+                  className="text-[11px] underline decoration-current/60 underline-offset-2 opacity-85 hover:opacity-100"
+                >
+                  {showFailures ? "收起明细" : `查看失败原因 (${failures.length})`}
+                </button>
+              </div>
             )}
           </div>
 
-          {showFailures && failures.length > 0 && (
-            <ul className="max-h-40 space-y-1 overflow-y-auto rounded border border-white/10 bg-black/30 px-2.5 py-2 font-mono text-[11px]">
-              {failures.slice(0, 30).map((f) => (
-                <li key={`${f.photo_id}-${f.kind}`} className="break-all">
-                  <span className="text-moon">{f.file_name}</span>
-                  <span className="text-moon-muted"> — {f.reason}</span>
-                </li>
-              ))}
-              {failures.length > 30 && (
-                <li className="text-moon-muted">… 其余 {failures.length - 30} 条已省略</li>
-              )}
-            </ul>
+          {showFailures && failureGroups.length > 0 && (
+            <div className="space-y-2">
+              {failureGroups.map((group) => {
+                const visibleItems = showAllFailures
+                  ? group.items
+                  : group.items.slice(0, DEFAULT_VISIBLE_FAILURES);
+                return (
+                  <div
+                    key={group.code}
+                    className="space-y-1.5 rounded border border-white/10 bg-black/30 px-2.5 py-2"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <span className="font-medium text-amber-100">{group.label}</span>
+                      <span className="rounded-full border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                        {group.count} 张
+                      </span>
+                    </div>
+                    <ul className="max-h-56 space-y-1.5 overflow-y-auto pr-1 font-mono text-[11px]">
+                      {visibleItems.map((f) => (
+                        <li
+                          key={`${group.code}-${f.photo_id}`}
+                          className="space-y-0.5 border-b border-white/[0.05] pb-1.5 last:border-none last:pb-0"
+                        >
+                          <div className="flex flex-wrap items-baseline justify-between gap-2">
+                            <span className="break-all font-sans font-medium text-moon">
+                              {f.file_name}
+                            </span>
+                            <span className="font-sans text-[10px] text-amber-200/90">
+                              {f.reasonDetail}
+                            </span>
+                          </div>
+                          <div
+                            title={f.old_path}
+                            className="break-all text-[10px] text-moon-muted/80"
+                          >
+                            {truncatePathMiddle(f.old_path, 72)}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                    {group.items.length > DEFAULT_VISIBLE_FAILURES && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllFailures((v) => !v)}
+                        className="text-[11px] font-medium text-gold hover:text-[#e3c08e]"
+                      >
+                        {showAllFailures
+                          ? `收起至前 ${DEFAULT_VISIBLE_FAILURES} 条`
+                          : `展开全部（共 ${group.items.length} 条）`}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           )}
         </div>
       )}

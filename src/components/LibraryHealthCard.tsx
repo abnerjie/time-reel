@@ -1,44 +1,510 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import * as api from "@/services/api";
 import { useLibrary } from "@/stores/library";
 import { extractErrorMessage } from "@/utils/importFeedback";
 import {
+  buildPreviewFailureGroups,
+  buildRelocateResultGroups,
   computeHealthCardStats,
   formatAvailabilityReportFeedback,
+  formatFailureItemsForCopy,
+  formatFixedItemsForCopy,
   formatHealthHeadline,
   formatRelocateApplyFeedback,
+  truncatePathMiddle,
+  type FailureReasonGroup,
+  type HealthFailureReasonCode,
+  type RelocateFixedItem,
 } from "@/utils/libraryHealth";
 import type {
   LibraryHealthSummary,
+  RelocateAmbiguousSample,
   RelocateApplyReport,
   RelocatePreview,
+  ResolveAmbiguousResult,
 } from "@/types";
+
+const DEFAULT_VISIBLE_ROWS = 10;
 
 function fmtTime(unixSec: number | null): string {
   if (!unixSec) return "尚未检查";
   return new Date(unixSec * 1000).toLocaleString("zh-CN", { hour12: false });
 }
 
+function fmtClock(ms: number): string {
+  return new Date(ms).toLocaleTimeString("zh-CN", { hour12: false });
+}
+
+function extractParentDir(filePath: string): string {
+  const idx = Math.max(filePath.lastIndexOf("\\"), filePath.lastIndexOf("/"));
+  if (idx <= 0) return filePath;
+  if (idx === 2 && filePath[1] === ":") return filePath.slice(0, 3);
+  return filePath.slice(0, idx);
+}
+
+async function copyTextToClipboard(text: string): Promise<void> {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  const ok = document.execCommand("copy");
+  document.body.removeChild(textarea);
+  if (!ok) {
+    throw new Error("无法写入剪贴板");
+  }
+}
+
 interface Props {
-  /** 从导出预览跳转过来时，自动滚动至本卡片并触发一次 dry-run 预览 */
+  /** 从导出预览或缩略图卡片跳转过来时，自动滚动至本卡片并触发一次 dry-run 预览 */
   autoPreview?: boolean;
   onAutoPreviewConsumed?: () => void;
 }
 
-/** 设置页「照片库健康检查」卡片：轻量校验、BLAKE3 自动重定位 dry-run 预览与执行、离线清单导出 */
+/** 可展开/复制的路径行（默认超长中间省略，避免 50+ 条明细截断错位） */
+function PathLine({
+  prefix,
+  path,
+  tone = "muted",
+  strike = false,
+  expanded,
+  copiedKey,
+  copyId,
+  onToggleExpand,
+  onCopy,
+}: {
+  prefix?: string;
+  path: string;
+  tone?: "muted" | "success" | "warn" | "normal";
+  strike?: boolean;
+  expanded: boolean;
+  copiedKey: string | null;
+  copyId: string;
+  onToggleExpand: () => void;
+  onCopy: (id: string, text: string) => void;
+}) {
+  const needsTruncate = path.length > 68;
+  const displayPath = expanded || !needsTruncate ? path : truncatePathMiddle(path, 68);
+  const isCopied = copiedKey === copyId;
+
+  return (
+    <div className="flex min-w-0 items-start justify-between gap-2">
+      <button
+        type="button"
+        onClick={onToggleExpand}
+        title={expanded ? "点击收起路径" : `点击展开完整路径：${path}`}
+        className={clsx(
+          "min-w-0 flex-1 text-left font-mono text-[11px] leading-relaxed transition-colors",
+          expanded ? "break-all" : "break-all sm:truncate",
+          strike && "line-through",
+          tone === "muted" && "text-moon-muted/80 hover:text-moon-muted",
+          tone === "success" && "text-emerald-200/95 hover:text-emerald-200",
+          tone === "warn" && "text-amber-200/90 hover:text-amber-100",
+          tone === "normal" && "text-moon/90 hover:text-moon",
+        )}
+      >
+        {prefix && <span className="mr-1 select-none opacity-80">{prefix}</span>}
+        {displayPath}
+      </button>
+      <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+        {needsTruncate && (
+          <button
+            type="button"
+            onClick={onToggleExpand}
+            className="rounded border border-white/10 px-1.5 py-0.5 text-[10px] text-moon-muted transition-colors hover:border-gold/40 hover:text-moon"
+          >
+            {expanded ? "收起" : "完整"}
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => onCopy(copyId, path)}
+          className="rounded border border-white/10 px-1.5 py-0.5 text-[10px] text-moon-muted transition-colors hover:border-gold/40 hover:text-gold"
+        >
+          {isCopied ? "已复制" : "复制"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** 失败原因分组折叠面板（供预览态和修复结果态复用） */
+function FailureReasonAccordion({
+  groups,
+  sectionTitle,
+  totalCount,
+  defaultExpanded,
+  copiedKey,
+  onCopy,
+  onCopyAll,
+}: {
+  groups: FailureReasonGroup[];
+  sectionTitle: string;
+  totalCount: number;
+  defaultExpanded: boolean;
+  copiedKey: string | null;
+  onCopy: (id: string, text: string) => void;
+  onCopyAll: () => void;
+}) {
+  const [openCodes, setOpenCodes] = useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {};
+    groups.forEach((g, idx) => {
+      initial[g.code] = defaultExpanded && idx === 0;
+    });
+    return initial;
+  });
+  const [showAllCodes, setShowAllCodes] = useState<Record<string, boolean>>({});
+  const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setOpenCodes((prev) => {
+      const next: Record<string, boolean> = {};
+      groups.forEach((g, idx) => {
+        next[g.code] = prev[g.code] ?? (defaultExpanded && idx === 0);
+      });
+      return next;
+    });
+  }, [groups, defaultExpanded]);
+
+  if (groups.length === 0 || totalCount <= 0) return null;
+
+  const allOpen = groups.every((g) => Boolean(openCodes[g.code]));
+  const toggleAllGroups = () => {
+    const target = !allOpen;
+    const next: Record<string, boolean> = {};
+    for (const g of groups) {
+      next[g.code] = target;
+    }
+    setOpenCodes(next);
+  };
+
+  const toggleGroup = (code: HealthFailureReasonCode) => {
+    setOpenCodes((prev) => ({ ...prev, [code]: !prev[code] }));
+  };
+
+  const toggleShowAll = (code: HealthFailureReasonCode) => {
+    setShowAllCodes((prev) => ({ ...prev, [code]: !prev[code] }));
+  };
+
+  const togglePath = (key: string) => {
+    setExpandedPaths((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  return (
+    <div
+      data-health-section="failures"
+      className="space-y-2.5 rounded-lg border border-amber-400/25 bg-amber-500/[0.04] p-3.5"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-serif text-sm text-amber-200">{sectionTitle}</span>
+          <span className="rounded-full border border-amber-400/35 bg-amber-500/12 px-2 py-0.5 font-mono text-[10px] text-amber-200">
+            共 {totalCount} 张
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={toggleAllGroups}
+            className="rounded border border-[var(--border)] px-2 py-0.5 text-[11px] text-moon-muted transition-colors hover:border-amber-300/45 hover:text-amber-100"
+          >
+            {allOpen ? "全部收起" : "全部展开"}
+          </button>
+          <button
+            type="button"
+            onClick={onCopyAll}
+            className="rounded border border-[var(--border)] px-2 py-0.5 text-[11px] text-moon-muted transition-colors hover:border-gold/50 hover:text-gold"
+          >
+            {copiedKey === "copy-all-failures" ? "已复制 ✓" : "复制失败清单"}
+          </button>
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        {groups.map((group) => {
+          const isOpen = Boolean(openCodes[group.code]);
+          const showAll = Boolean(showAllCodes[group.code]);
+          const visibleItems = showAll
+            ? group.items
+            : group.items.slice(0, DEFAULT_VISIBLE_ROWS);
+          const hiddenCount = Math.max(0, group.items.length - visibleItems.length);
+
+          return (
+            <div
+              key={group.code}
+              className="overflow-hidden rounded-md border border-amber-400/20 bg-black/30"
+            >
+              <button
+                type="button"
+                onClick={() => toggleGroup(group.code)}
+                className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left transition-colors hover:bg-white/[0.03]"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-medium text-amber-100">{group.label}</span>
+                    <span className="rounded-full border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                      {group.count} 张
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-moon-muted">
+                    {group.description}
+                  </p>
+                </div>
+                <span className="shrink-0 text-[11px] text-moon-muted">
+                  {isOpen ? "收起" : "展开"}
+                </span>
+              </button>
+
+              {isOpen && (
+                <div className="border-t border-white/[0.06] px-3 py-2">
+                  <ul className="max-h-96 space-y-2 overflow-y-auto pr-1">
+                    {visibleItems.map((item) => {
+                      const pathKey = `fail-${group.code}-${item.photo_id}`;
+                      return (
+                        <li
+                          key={pathKey}
+                          className="space-y-1 border-b border-white/[0.05] pb-2 last:border-none last:pb-0"
+                        >
+                          <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-2">
+                            <span className="break-all text-xs font-medium text-moon">
+                              {item.file_name}
+                            </span>
+                            <span className="rounded border border-amber-400/25 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-200/95">
+                              {item.reasonDetail}
+                            </span>
+                          </div>
+                          <PathLine
+                            prefix="原路径："
+                            path={item.old_path}
+                            tone="muted"
+                            expanded={Boolean(expandedPaths[pathKey])}
+                            copiedKey={copiedKey}
+                            copyId={pathKey}
+                            onToggleExpand={() => togglePath(pathKey)}
+                            onCopy={onCopy}
+                          />
+                        </li>
+                      );
+                    })}
+                  </ul>
+
+                  {group.items.length > DEFAULT_VISIBLE_ROWS && (
+                    <div className="mt-2 flex items-center justify-between border-t border-white/[0.05] pt-2 text-[11px]">
+                      <span className="text-moon-muted">
+                        当前展示 {visibleItems.length} / {group.items.length} 条
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => toggleShowAll(group.code)}
+                        className="font-medium text-gold transition-colors hover:text-[#e3c08e]"
+                      >
+                        {showAll
+                          ? `收起至前 ${DEFAULT_VISIBLE_ROWS} 条`
+                          : `展开全部（其余 ${hiddenCount} 条）`}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/** 待人工确认（多义同哈希候选）交互区：列出每个候选路径并支持点选校验落库 */
+function AmbiguousResolveSection({
+  items,
+  totalCount,
+  resolvingKey,
+  itemFeedback,
+  copiedKey,
+  onResolve,
+  onCopy,
+}: {
+  items: RelocateAmbiguousSample[];
+  totalCount: number;
+  resolvingKey: string | null;
+  itemFeedback: Record<number, { kind: "warn" | "error"; text: string }>;
+  copiedKey: string | null;
+  onResolve: (photoId: number, candidatePath: string) => void;
+  onCopy: (id: string, text: string) => void;
+}) {
+  const [open, setOpen] = useState(true);
+  const [showAll, setShowAll] = useState(false);
+  const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({});
+
+  if (items.length === 0) return null;
+
+  const visible = showAll ? items : items.slice(0, DEFAULT_VISIBLE_ROWS);
+  const togglePath = (key: string) =>
+    setExpandedPaths((prev) => ({ ...prev, [key]: !prev[key] }));
+
+  return (
+    <div
+      data-health-section="ambiguous"
+      className="space-y-2.5 rounded-lg border border-amber-400/35 bg-amber-500/[0.06] p-3.5"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+        >
+          <span className="font-serif text-sm text-amber-200">待人工确认（多义候选）</span>
+          <span className="rounded-full border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] text-amber-200">
+            {totalCount} 张
+          </span>
+          <span className="text-[11px] text-moon-muted">
+            找到多个同哈希候选，请点选目标路径（确认前将再次校验 BLAKE3 一致性）
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="shrink-0 text-[11px] text-moon-muted hover:text-moon"
+        >
+          {open ? "收起" : "展开"}
+        </button>
+      </div>
+
+      {open && (
+        <div className="space-y-2.5">
+          <ul className="max-h-96 space-y-2.5 overflow-y-auto pr-1">
+            {visible.map((item) => {
+              const feedback = itemFeedback[item.photo_id];
+              const origKey = `amb-orig-${item.photo_id}`;
+              return (
+                <li
+                  key={item.photo_id}
+                  className="space-y-2 rounded-md border border-amber-400/20 bg-black/35 p-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="break-all text-xs font-medium text-moon">
+                      {item.file_name}
+                    </span>
+                    <span className="rounded border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-200">
+                      {item.candidate_paths.length} 处同哈希候选
+                    </span>
+                  </div>
+
+                  <PathLine
+                    prefix="原路径："
+                    path={item.old_path}
+                    tone="muted"
+                    expanded={Boolean(expandedPaths[origKey])}
+                    copiedKey={copiedKey}
+                    copyId={origKey}
+                    onToggleExpand={() => togglePath(origKey)}
+                    onCopy={onCopy}
+                  />
+
+                  <div className="space-y-1.5 pl-2">
+                    {item.candidate_paths.map((cand, idx) => {
+                      const candKey = `amb-cand-${item.photo_id}-${idx}`;
+                      const actionKey = `${item.photo_id}::${cand}`;
+                      const isThisBusy = resolvingKey === actionKey;
+                      const isAnyBusy = resolvingKey !== null;
+                      return (
+                        <div
+                          key={cand}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded border border-white/[0.06] bg-white/[0.02] px-2.5 py-1.5"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <PathLine
+                              prefix={`候选 ${idx + 1}：`}
+                              path={cand}
+                              tone="normal"
+                              expanded={Boolean(expandedPaths[candKey])}
+                              copiedKey={copiedKey}
+                              copyId={candKey}
+                              onToggleExpand={() => togglePath(candKey)}
+                              onCopy={onCopy}
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            disabled={isAnyBusy}
+                            onClick={() => onResolve(item.photo_id, cand)}
+                            className="shrink-0 rounded-md border border-gold/45 bg-gold/12 px-2.5 py-1 text-[11px] font-medium text-gold transition-colors hover:bg-gold/25 disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            {isThisBusy ? "校验并确认中…" : "确认使用此路径"}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {feedback && (
+                    <div
+                      role={feedback.kind === "error" ? "alert" : "status"}
+                      className={clsx(
+                        "rounded border px-2.5 py-1.5 text-[11px] leading-relaxed",
+                        feedback.kind === "error"
+                          ? "border-red-400/35 bg-red-500/12 text-red-200"
+                          : "border-amber-400/35 bg-amber-500/12 text-amber-100",
+                      )}
+                    >
+                      {feedback.text}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+
+          {items.length > DEFAULT_VISIBLE_ROWS && (
+            <div className="flex items-center justify-between border-t border-white/[0.06] pt-2 text-[11px]">
+              <span className="text-moon-muted">
+                当前展示 {visible.length} / {items.length} 条
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowAll((v) => !v)}
+                className="font-medium text-gold transition-colors hover:text-[#e3c08e]"
+              >
+                {showAll
+                  ? `收起至前 ${DEFAULT_VISIBLE_ROWS} 条`
+                  : `展开全部（共 ${items.length} 条）`}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 设置页「照片库健康检查」卡片：轻量校验、BLAKE3 自动重定位 dry-run 预览与执行、多义人工确认、离线清单导出 */
 export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }: Props) {
   const refreshLibrary = useLibrary((s) => s.refresh);
   const refreshStaleThumbs = useLibrary((s) => s.refreshStaleThumbs);
+  const bumpThumbCacheRevision = useLibrary((s) => s.bumpThumbCacheRevision);
   const setOpFeedback = useLibrary((s) => s.setOpFeedback);
   const scanning = useLibrary((s) => s.scanning);
 
   const cardRef = useRef<HTMLElement>(null);
   const autoTriggeredRef = useRef(false);
+  const copyTimerRef = useRef<number | null>(null);
 
   const [summary, setSummary] = useState<LibraryHealthSummary | null>(null);
   const [preview, setPreview] = useState<RelocatePreview | null>(null);
   const [applyReport, setApplyReport] = useState<RelocateApplyReport | null>(null);
+  const [manualResolved, setManualResolved] = useState<Map<number, ResolveAmbiguousResult>>(
+    () => new Map(),
+  );
+  const [resolvingKey, setResolvingKey] = useState<string | null>(null);
+  const [ambiguousFeedback, setAmbiguousFeedback] = useState<
+    Record<number, { kind: "warn" | "error"; text: string }>
+  >({});
   const [busyAction, setBusyAction] = useState<
     "check" | "preview" | "apply" | "export" | null
   >(null);
@@ -46,9 +512,46 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
     kind: "ok" | "warn" | "error";
     text: string;
   } | null>(null);
-  const [showFixable, setShowFixable] = useState(true);
-  const [showAmbiguous, setShowAmbiguous] = useState(true);
-  const [showUnfound, setShowUnfound] = useState(false);
+  const [exportResult, setExportResult] = useState<{
+    count: number;
+    path: string;
+  } | null>(null);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<number | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // 折叠与展开全部状态
+  const [showPreviewFixable, setShowPreviewFixable] = useState(true);
+  const [showAllPreviewFixable, setShowAllPreviewFixable] = useState(false);
+  const [showAppliedFixed, setShowAppliedFixed] = useState(true);
+  const [showAllAppliedFixed, setShowAllAppliedFixed] = useState(false);
+  const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = useCallback(async (id: string, text: string) => {
+    try {
+      await copyTextToClipboard(text);
+      setCopiedKey(id);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedKey((curr) => (curr === id ? null : curr));
+      }, 1800);
+    } catch (err) {
+      setStatusMessage({ kind: "error", text: extractErrorMessage(err) });
+    }
+  }, []);
+
+  const toggleExpandedPath = useCallback((key: string) => {
+    setExpandedPaths((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
 
   const loadSummary = useCallback(async () => {
     try {
@@ -68,6 +571,8 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
     setBusyAction("check");
     setStatusMessage(null);
     setApplyReport(null);
+    setManualResolved(new Map());
+    setAmbiguousFeedback({});
     try {
       const report = await api.verifyLibraryAvailability();
       setSummary({
@@ -83,6 +588,7 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
         text,
       });
       await refreshLibrary();
+      setLastRefreshedAt(Date.now());
     } catch (err) {
       setStatusMessage({ kind: "error", text: extractErrorMessage(err) });
     } finally {
@@ -95,6 +601,9 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
     setBusyAction("preview");
     setStatusMessage(null);
     setApplyReport(null);
+    setManualResolved(new Map());
+    setAmbiguousFeedback({});
+    setShowAllPreviewFixable(false);
     try {
       const res = await api.previewRelocateMissing();
       setPreview(res);
@@ -104,9 +613,7 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
         offline_count: res.missing_count,
         last_verified_at: prev?.last_verified_at ?? Math.floor(Date.now() / 1000),
       }));
-      setShowFixable(res.fixable_samples.length > 0);
-      setShowAmbiguous(res.ambiguous_samples.length > 0);
-      setShowUnfound(res.fixable_samples.length === 0 && res.unfound_samples.length > 0);
+      setShowPreviewFixable(res.fixable_samples.length > 0);
     } catch (err) {
       setStatusMessage({ kind: "error", text: extractErrorMessage(err) });
     } finally {
@@ -126,29 +633,98 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
     if (busyAction || scanning) return;
     setBusyAction("apply");
     setStatusMessage(null);
+    setManualResolved(new Map());
+    setAmbiguousFeedback({});
+    setShowAllAppliedFixed(false);
     try {
       const rep = await api.applyRelocateMissing();
       setApplyReport(rep);
       setPreview(null);
+      setShowAppliedFixed(true);
       const nextSummary = await api.getLibraryHealthSummary();
       setSummary(nextSummary);
       const feedbackText = formatRelocateApplyFeedback(rep);
       setStatusMessage({
-        kind: rep.unfound_count > 0 || rep.ambiguous_count > 0 ? "warn" : "ok",
+        kind:
+          rep.unfound_count > 0 || rep.ambiguous_count > 0 || rep.skipped_conflicts > 0
+            ? "warn"
+            : "ok",
         text: feedbackText,
       });
       setOpFeedback({
-        kind: rep.relocated_count > 0 ? "success" : "notice",
+        kind: rep.relocated_count > 0 || rep.restored_online_count > 0 ? "success" : "notice",
         text: feedbackText,
       });
+      bumpThumbCacheRevision();
       await refreshLibrary();
       await refreshStaleThumbs(true);
+      setLastRefreshedAt(Date.now());
     } catch (err) {
       setStatusMessage({ kind: "error", text: extractErrorMessage(err) });
     } finally {
       setBusyAction(null);
     }
-  }, [busyAction, scanning, refreshLibrary, refreshStaleThumbs, setOpFeedback]);
+  }, [
+    busyAction,
+    scanning,
+    bumpThumbCacheRevision,
+    refreshLibrary,
+    refreshStaleThumbs,
+    setOpFeedback,
+  ]);
+
+  const handleResolveAmbiguous = useCallback(
+    async (photoId: number, candidatePath: string) => {
+      if (resolvingKey || busyAction || scanning) return;
+      const key = `${photoId}::${candidatePath}`;
+      setResolvingKey(key);
+      setAmbiguousFeedback((prev) => {
+        const next = { ...prev };
+        delete next[photoId];
+        return next;
+      });
+      try {
+        const res = await api.resolveAmbiguousRelocate(photoId, candidatePath);
+        if (res.status === "updated") {
+          setManualResolved((prev) => {
+            const next = new Map(prev);
+            next.set(photoId, res);
+            return next;
+          });
+          const nextSummary = await api.getLibraryHealthSummary();
+          setSummary(nextSummary);
+          const msg = `${res.new_file_name}：${res.message}（${res.new_path}）`;
+          setStatusMessage({ kind: "ok", text: msg });
+          setOpFeedback({ kind: "success", text: msg });
+          bumpThumbCacheRevision();
+          await refreshLibrary();
+          await refreshStaleThumbs(true);
+          setLastRefreshedAt(Date.now());
+        } else {
+          setAmbiguousFeedback((prev) => ({
+            ...prev,
+            [photoId]: { kind: "warn", text: res.message },
+          }));
+        }
+      } catch (err) {
+        setAmbiguousFeedback((prev) => ({
+          ...prev,
+          [photoId]: { kind: "error", text: extractErrorMessage(err) },
+        }));
+      } finally {
+        setResolvingKey(null);
+      }
+    },
+    [
+      resolvingKey,
+      busyAction,
+      scanning,
+      bumpThumbCacheRevision,
+      refreshLibrary,
+      refreshStaleThumbs,
+      setOpFeedback,
+    ],
+  );
 
   const handleExportOfflineManifest = useCallback(async () => {
     if (busyAction) return;
@@ -168,9 +744,13 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
     setStatusMessage(null);
     try {
       const res = await api.exportOfflinePhotosList(targetPath);
+      setExportResult({
+        count: res.exported_count,
+        path: res.target_path,
+      });
       setStatusMessage({
         kind: "ok",
-        text: `已导出 ${res.exported_count} 条离线照片记录到：${res.target_path}`,
+        text: `已导出 ${res.exported_count} 条离线/失败清单（含失败原因列）`,
       });
     } catch (err) {
       setStatusMessage({ kind: "error", text: extractErrorMessage(err) });
@@ -179,15 +759,80 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
     }
   }, [busyAction]);
 
-  const stats = computeHealthCardStats(summary, preview);
-  const headline = formatHealthHeadline(summary, preview, applyReport);
-  const isBusy = busyAction !== null || scanning;
+  const handleOpenExportFolder = useCallback(async (filePath: string) => {
+    try {
+      await api.openDirectoryInExplorer(extractParentDir(filePath));
+    } catch (err) {
+      setStatusMessage({ kind: "error", text: extractErrorMessage(err) });
+    }
+  }, []);
+
+  const appliedGroups = useMemo(
+    () => (applyReport ? buildRelocateResultGroups(applyReport, manualResolved) : null),
+    [applyReport, manualResolved],
+  );
+
+  const previewFailureGroups = useMemo(
+    () => (preview ? buildPreviewFailureGroups(preview, manualResolved) : []),
+    [preview, manualResolved],
+  );
+
+  const previewRemainingAmbiguous = useMemo(() => {
+    if (!preview) return [];
+    return preview.ambiguous_samples.filter(
+      (item) => manualResolved.get(item.photo_id)?.status !== "updated",
+    );
+  }, [preview, manualResolved]);
+
+  const previewManualFixedItems = useMemo<RelocateFixedItem[]>(() => {
+    if (!preview || manualResolved.size === 0) return [];
+    const list: RelocateFixedItem[] = [];
+    for (const res of manualResolved.values()) {
+      if (res.status === "updated") {
+        list.push({
+          photo_id: res.photo_id,
+          file_name: res.new_file_name,
+          old_file_name: res.new_file_name,
+          old_path: res.old_path,
+          new_path: res.new_path,
+          was_offline: res.was_offline,
+          source: "manual",
+        });
+      }
+    }
+    return list;
+  }, [preview, manualResolved]);
+
+  const stats = computeHealthCardStats(summary, preview, applyReport, manualResolved);
+  const headline = formatHealthHeadline(summary, preview, applyReport, manualResolved);
+  const isBusy = busyAction !== null || resolvingKey !== null || scanning;
   const canApply =
     Boolean(preview) &&
     (preview!.fixable_count > 0 ||
-      preview!.ambiguous_count > 0 ||
+      previewRemainingAmbiguous.length > 0 ||
       preview!.unfound_count > 0);
-  const offlineCountForExport = summary?.offline_count ?? stats.invalidCount;
+  const offlineCountForExport =
+    summary?.offline_count ??
+    appliedGroups?.failedCount ??
+    stats.invalidCount;
+  const unreadableRoots =
+    preview?.unreadable_roots ?? applyReport?.unreadable_roots ?? [];
+
+  const allAppliedFixedForDisplay = useMemo<RelocateFixedItem[]>(() => {
+    if (!appliedGroups) return [];
+    return [...appliedGroups.fixedItems, ...appliedGroups.restoredInPlaceItems];
+  }, [appliedGroups]);
+
+  const visibleAppliedFixed = showAllAppliedFixed
+    ? allAppliedFixedForDisplay
+    : allAppliedFixedForDisplay.slice(0, DEFAULT_VISIBLE_ROWS);
+
+  const visiblePreviewFixable = useMemo(() => {
+    if (!preview) return [];
+    return showAllPreviewFixable
+      ? preview.fixable_samples
+      : preview.fixable_samples.slice(0, DEFAULT_VISIBLE_ROWS);
+  }, [preview, showAllPreviewFixable]);
 
   return (
     <section
@@ -212,6 +857,11 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
             >
               {stats.invalidCount > 0 ? `失效 ${stats.invalidCount} 条` : "路径健康"}
             </span>
+            {lastRefreshedAt !== null && (
+              <span className="rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-200">
+                ✓ 已刷新照片列表与角标（{fmtClock(lastRefreshedAt)}）
+              </span>
+            )}
           </div>
           <p className="mt-1.5 text-xs font-medium text-moon">{headline.title}</p>
           <p className="mt-1 text-[11px] leading-relaxed text-moon-muted">
@@ -247,7 +897,7 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
             onClick={() => void handleApplyRelocate()}
             title={
               canApply
-                ? "仅更新唯一 BLAKE3 匹配项路径，多义项与找不到项标为离线，绝不删除记录"
+                ? "仅更新唯一 BLAKE3 匹配项路径，多义项保留人工确认、找不到项标为离线，绝不删除记录"
                 : "请先点击「预览修复」确认待修复清单"
             }
             className="rounded-md bg-gold px-3.5 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-[#e3c08e] disabled:cursor-not-allowed disabled:opacity-40"
@@ -271,63 +921,140 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
         </div>
       </div>
 
-      {/* 四格健康统计 */}
-      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-        <div className="rounded-lg border border-[var(--border)] bg-black/25 px-3 py-2.5">
-          <div className="text-[11px] text-moon-muted">路径失效</div>
-          <div
-            className={clsx(
-              "mt-1 font-mono text-lg font-semibold",
-              stats.invalidCount > 0 ? "text-red-300" : "text-emerald-300",
-            )}
-          >
-            {stats.invalidCount}
-            <span className="ml-1 text-xs font-normal text-moon-muted">条</span>
+      {/* 四格状态总览（按当前阶段切换语义，杜绝无法解释的裸数字或无意义占位） */}
+      {stats.mode === "applied" ? (
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <div className="rounded-lg border border-gold/25 bg-black/25 px-3 py-2.5">
+            <div className="text-[11px] text-moon-muted">已修复路径</div>
+            <div
+              className={clsx(
+                "mt-1 font-mono text-lg font-semibold",
+                (stats.relocatedCount ?? 0) > 0 ? "text-gold" : "text-moon",
+              )}
+            >
+              {stats.relocatedCount ?? 0}
+              <span className="ml-1 text-xs font-normal text-moon-muted">张</span>
+            </div>
+          </div>
+          <div className="rounded-lg border border-emerald-400/25 bg-black/25 px-3 py-2.5">
+            <div className="text-[11px] text-moon-muted">已恢复在线</div>
+            <div
+              className={clsx(
+                "mt-1 font-mono text-lg font-semibold",
+                (stats.restoredOnlineCount ?? 0) > 0 ? "text-emerald-300" : "text-moon",
+              )}
+            >
+              {stats.restoredOnlineCount ?? 0}
+              <span className="ml-1 text-xs font-normal text-moon-muted">张</span>
+            </div>
+          </div>
+          <div className="rounded-lg border border-[var(--border)] bg-black/25 px-3 py-2.5">
+            <div className="text-[11px] text-moon-muted">待人工确认</div>
+            <div
+              className={clsx(
+                "mt-1 font-mono text-lg font-semibold",
+                (stats.ambiguousCount ?? 0) > 0 ? "text-amber-300" : "text-moon",
+              )}
+            >
+              {stats.ambiguousCount ?? 0}
+              <span className="ml-1 text-xs font-normal text-moon-muted">张</span>
+            </div>
+          </div>
+          <div className="rounded-lg border border-[var(--border)] bg-black/25 px-3 py-2.5">
+            <div className="text-[11px] text-moon-muted">仍失败（已标离线）</div>
+            <div
+              className={clsx(
+                "mt-1 font-mono text-lg font-semibold",
+                (stats.failedCount ?? 0) > 0 ? "text-amber-300" : "text-emerald-300",
+              )}
+            >
+              {stats.failedCount ?? 0}
+              <span className="ml-1 text-xs font-normal text-moon-muted">张</span>
+            </div>
           </div>
         </div>
-        <div className="rounded-lg border border-[var(--border)] bg-black/25 px-3 py-2.5">
-          <div className="text-[11px] text-moon-muted">可自动修复</div>
-          <div
-            className={clsx(
-              "mt-1 font-mono text-lg font-semibold",
-              (stats.fixableCount ?? 0) > 0 ? "text-gold" : "text-moon",
-            )}
-          >
-            {stats.fixableCount ?? "—"}
-            {stats.fixableCount !== null && (
-              <span className="ml-1 text-xs font-normal text-moon-muted">条</span>
-            )}
+      ) : stats.mode === "preview" ? (
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <div className="rounded-lg border border-[var(--border)] bg-black/25 px-3 py-2.5">
+            <div className="text-[11px] text-moon-muted">路径失效</div>
+            <div
+              className={clsx(
+                "mt-1 font-mono text-lg font-semibold",
+                stats.invalidCount > 0 ? "text-amber-300" : "text-emerald-300",
+              )}
+            >
+              {stats.invalidCount}
+              <span className="ml-1 text-xs font-normal text-moon-muted">张</span>
+            </div>
+          </div>
+          <div className="rounded-lg border border-gold/25 bg-black/25 px-3 py-2.5">
+            <div className="text-[11px] text-moon-muted">可自动修复</div>
+            <div
+              className={clsx(
+                "mt-1 font-mono text-lg font-semibold",
+                (stats.fixableCount ?? 0) > 0 ? "text-gold" : "text-moon",
+              )}
+            >
+              {stats.fixableCount ?? 0}
+              <span className="ml-1 text-xs font-normal text-moon-muted">张</span>
+            </div>
+          </div>
+          <div className="rounded-lg border border-[var(--border)] bg-black/25 px-3 py-2.5">
+            <div className="text-[11px] text-moon-muted">待人工确认（多义）</div>
+            <div
+              className={clsx(
+                "mt-1 font-mono text-lg font-semibold",
+                (stats.ambiguousCount ?? 0) > 0 ? "text-amber-300" : "text-moon",
+              )}
+            >
+              {stats.ambiguousCount ?? 0}
+              <span className="ml-1 text-xs font-normal text-moon-muted">张</span>
+            </div>
+          </div>
+          <div className="rounded-lg border border-[var(--border)] bg-black/25 px-3 py-2.5">
+            <div className="text-[11px] text-moon-muted">预计仍失败（标离线）</div>
+            <div
+              className={clsx(
+                "mt-1 font-mono text-lg font-semibold",
+                (stats.unfoundCount ?? 0) > 0 ? "text-amber-300" : "text-emerald-300",
+              )}
+            >
+              {stats.unfoundCount ?? 0}
+              <span className="ml-1 text-xs font-normal text-moon-muted">张</span>
+            </div>
           </div>
         </div>
-        <div className="rounded-lg border border-[var(--border)] bg-black/25 px-3 py-2.5">
-          <div className="text-[11px] text-moon-muted">待确认（多义）</div>
-          <div
-            className={clsx(
-              "mt-1 font-mono text-lg font-semibold",
-              (stats.ambiguousCount ?? 0) > 0 ? "text-amber-300" : "text-moon",
-            )}
-          >
-            {stats.ambiguousCount ?? "—"}
-            {stats.ambiguousCount !== null && (
-              <span className="ml-1 text-xs font-normal text-moon-muted">条</span>
-            )}
+      ) : (
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <div className="rounded-lg border border-[var(--border)] bg-black/25 px-3 py-2.5">
+            <div className="text-[11px] text-moon-muted">库内在线</div>
+            <div className="mt-1 font-mono text-lg font-semibold text-emerald-300">
+              {stats.onlineCount}
+              <span className="ml-1 text-xs font-normal text-moon-muted">张</span>
+            </div>
+          </div>
+          <div className="rounded-lg border border-[var(--border)] bg-black/25 px-3 py-2.5">
+            <div className="text-[11px] text-moon-muted">路径失效（离线）</div>
+            <div
+              className={clsx(
+                "mt-1 font-mono text-lg font-semibold",
+                stats.invalidCount > 0 ? "text-amber-300" : "text-emerald-300",
+              )}
+            >
+              {stats.invalidCount}
+              <span className="ml-1 text-xs font-normal text-moon-muted">张</span>
+            </div>
+          </div>
+          <div className="rounded-lg border border-[var(--border)] bg-black/25 px-3 py-2.5">
+            <div className="text-[11px] text-moon-muted">可自动修复</div>
+            <div className="mt-1.5 text-xs text-moon-muted/85">点击「预览修复」计算</div>
+          </div>
+          <div className="rounded-lg border border-[var(--border)] bg-black/25 px-3 py-2.5">
+            <div className="text-[11px] text-moon-muted">待确认 / 失败明细</div>
+            <div className="mt-1.5 text-xs text-moon-muted/85">点击「预览修复」查看</div>
           </div>
         </div>
-        <div className="rounded-lg border border-[var(--border)] bg-black/25 px-3 py-2.5">
-          <div className="text-[11px] text-moon-muted">找不到（标离线）</div>
-          <div
-            className={clsx(
-              "mt-1 font-mono text-lg font-semibold",
-              (stats.unfoundCount ?? 0) > 0 ? "text-red-300" : "text-moon",
-            )}
-          >
-            {stats.unfoundCount ?? "—"}
-            {stats.unfoundCount !== null && (
-              <span className="ml-1 text-xs font-normal text-moon-muted">条</span>
-            )}
-          </div>
-        </div>
-      </div>
+      )}
 
       {statusMessage && (
         <div
@@ -337,7 +1064,7 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
             statusMessage.kind === "error" &&
               "border-red-400/35 bg-red-500/15 text-red-200",
             statusMessage.kind === "warn" &&
-              "border-amber-400/35 bg-amber-500/12 text-amber-100",
+              "border-amber-400/35 bg-amber-500/10 text-amber-100",
             statusMessage.kind === "ok" &&
               "border-emerald-400/35 bg-emerald-500/10 text-emerald-200",
           )}
@@ -346,113 +1073,386 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
         </div>
       )}
 
+      {/* 导出离线清单路径回显（含复制路径与打开目录） */}
+      {exportResult && (
+        <div className="space-y-1.5 rounded-md border border-gold/30 bg-gold/[0.06] px-3 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-gold">
+              已导出离线/失败清单（共 {exportResult.count} 条，含失败原因列）
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleCopy("export-csv-path", exportResult.path)}
+                className="rounded border border-gold/40 bg-gold/10 px-2 py-0.5 text-[11px] text-gold transition-colors hover:bg-gold/20"
+              >
+                {copiedKey === "export-csv-path" ? "已复制 ✓" : "复制路径"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleOpenExportFolder(exportResult.path)}
+                className="rounded border border-[var(--border)] px-2 py-0.5 text-[11px] text-moon-muted transition-colors hover:border-gold/45 hover:text-moon"
+              >
+                打开所在目录
+              </button>
+            </div>
+          </div>
+          <p className="break-all font-mono text-[11px] text-moon/90">{exportResult.path}</p>
+        </div>
+      )}
+
       {/* 不可访问库根警告 */}
-      {preview && preview.unreadable_roots.length > 0 && (
+      {unreadableRoots.length > 0 && (
         <div className="rounded-md border border-amber-400/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
           <p className="font-medium">
-            以下已注册库目录当前无法访问（可能移动硬盘未连接），已跳过扫描：
+            以下已注册库目录当前无法访问（可能移动硬盘未连接或无读取权限），已跳过扫描：
           </p>
           <p className="mt-1 break-all font-mono text-amber-100/85">
-            {preview.unreadable_roots.join(" · ")}
+            {unreadableRoots.join(" · ")}
           </p>
         </div>
       )}
 
-      {/* Dry-run 预览样例明细 */}
-      {preview && preview.missing_count > 0 && (
-        <div className="space-y-3 border-t border-[var(--border)] pt-3 text-xs">
-          {preview.fixable_samples.length > 0 && (
-            <div>
-              <button
-                type="button"
-                onClick={() => setShowFixable((v) => !v)}
-                className="flex w-full items-center justify-between text-left text-xs font-medium text-gold"
-              >
-                <span>
-                  可自动修复样例（唯一 BLAKE3 匹配，展示前 {preview.fixable_samples.length} /{" "}
-                  {preview.fixable_count} 条）
-                </span>
-                <span className="text-[11px] text-moon-muted">
-                  {showFixable ? "收起" : "展开"}
-                </span>
-              </button>
-              {showFixable && (
-                <ul className="mt-1.5 max-h-48 space-y-1.5 overflow-y-auto rounded-md border border-[var(--border)] bg-black/35 px-3 py-2 font-mono text-[11px]">
-                  {preview.fixable_samples.map((item) => (
-                    <li
-                      key={item.photo_id}
-                      className="space-y-0.5 border-b border-white/[0.05] pb-1.5 last:border-none last:pb-0"
+      {/* ─────────────── 修复后分区明细（已修复 / 已恢复在线 / 待人工确认 / 仍失败） ─────────────── */}
+      {applyReport && appliedGroups && (
+        <div className="space-y-3 border-t border-[var(--border)] pt-3.5 text-xs">
+          {/* 分区 1：已修复 & 已恢复在线 */}
+          {appliedGroups.hasFixed && (
+            <div
+              data-health-section="fixed"
+              className="space-y-2.5 rounded-lg border border-emerald-400/25 bg-emerald-500/[0.04] p-3.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAppliedFixed((v) => !v)}
+                  className="flex flex-wrap items-center gap-2 text-left"
+                >
+                  <span className="font-serif text-sm text-emerald-200">
+                    已修复 {appliedGroups.fixedCount} 张
+                  </span>
+                  {appliedGroups.hasRestoredOnline && (
+                    <span className="rounded-full border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-200">
+                      已恢复在线 {appliedGroups.restoredOnlineCount} 张
+                    </span>
+                  )}
+                </button>
+                <div className="flex items-center gap-2">
+                  {allAppliedFixedForDisplay.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopy(
+                          "copy-all-fixed",
+                          formatFixedItemsForCopy(allAppliedFixedForDisplay),
+                        )
+                      }
+                      className="rounded border border-emerald-400/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-200 transition-colors hover:bg-emerald-500/20"
                     >
-                      <div className="break-all text-moon-muted/75 line-through">
-                        {item.old_path}
-                      </div>
-                      <div className="break-all text-emerald-200">→ {item.new_path}</div>
-                    </li>
-                  ))}
-                </ul>
+                      {copiedKey === "copy-all-fixed" ? "已复制 ✓" : "复制清单"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowAppliedFixed((v) => !v)}
+                    className="text-[11px] text-moon-muted hover:text-moon"
+                  >
+                    {showAppliedFixed ? "收起" : "展开"}
+                  </button>
+                </div>
+              </div>
+
+              {showAppliedFixed && allAppliedFixedForDisplay.length > 0 && (
+                <>
+                  <ul className="max-h-80 space-y-2 overflow-y-auto rounded-md border border-white/[0.06] bg-black/35 px-3 py-2.5">
+                    {visibleAppliedFixed.map((item) => {
+                      const oldKey = `fixed-old-${item.source}-${item.photo_id}`;
+                      const newKey = `fixed-new-${item.source}-${item.photo_id}`;
+                      return (
+                        <li
+                          key={`${item.source}-${item.photo_id}`}
+                          className="space-y-1 border-b border-white/[0.05] pb-2 last:border-none last:pb-0"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="break-all text-xs font-medium text-moon">
+                              {item.file_name}
+                            </span>
+                            {item.was_offline && (
+                              <span className="rounded-full border border-emerald-400/35 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] text-emerald-200">
+                                已恢复在线
+                              </span>
+                            )}
+                            {item.source === "manual" && (
+                              <span className="rounded-full border border-gold/40 bg-gold/12 px-1.5 py-0.5 text-[10px] text-gold">
+                                人工确认
+                              </span>
+                            )}
+                            {item.source === "in_place" && (
+                              <span className="rounded-full border border-emerald-400/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-200">
+                                原路径已恢复可用
+                              </span>
+                            )}
+                          </div>
+                          {item.source === "in_place" ? (
+                            <PathLine
+                              prefix="路径："
+                              path={item.new_path}
+                              tone="success"
+                              expanded={Boolean(expandedPaths[newKey])}
+                              copiedKey={copiedKey}
+                              copyId={newKey}
+                              onToggleExpand={() => toggleExpandedPath(newKey)}
+                              onCopy={(id, text) => void handleCopy(id, text)}
+                            />
+                          ) : (
+                            <div className="space-y-0.5">
+                              <PathLine
+                                prefix="原："
+                                path={item.old_path}
+                                tone="muted"
+                                strike
+                                expanded={Boolean(expandedPaths[oldKey])}
+                                copiedKey={copiedKey}
+                                copyId={oldKey}
+                                onToggleExpand={() => toggleExpandedPath(oldKey)}
+                                onCopy={(id, text) => void handleCopy(id, text)}
+                              />
+                              <PathLine
+                                prefix="新："
+                                path={item.new_path}
+                                tone="success"
+                                expanded={Boolean(expandedPaths[newKey])}
+                                copiedKey={copiedKey}
+                                copyId={newKey}
+                                onToggleExpand={() => toggleExpandedPath(newKey)}
+                                onCopy={(id, text) => void handleCopy(id, text)}
+                              />
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+
+                  {allAppliedFixedForDisplay.length > DEFAULT_VISIBLE_ROWS && (
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-moon-muted">
+                        当前展示 {visibleAppliedFixed.length} / {allAppliedFixedForDisplay.length}{" "}
+                        条
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowAllAppliedFixed((v) => !v)}
+                        className="font-medium text-gold transition-colors hover:text-[#e3c08e]"
+                      >
+                        {showAllAppliedFixed
+                          ? `收起至前 ${DEFAULT_VISIBLE_ROWS} 条`
+                          : `展开全部（共 ${allAppliedFixedForDisplay.length} 条）`}
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}
 
-          {preview.ambiguous_samples.length > 0 && (
-            <div>
-              <button
-                type="button"
-                onClick={() => setShowAmbiguous((v) => !v)}
-                className="flex w-full items-center justify-between text-left text-xs font-medium text-amber-200"
-              >
-                <span>
-                  待确认列表（同一哈希匹配多份副本，不会自动改路径，展示前{" "}
-                  {preview.ambiguous_samples.length} / {preview.ambiguous_count} 条）
+          {/* 分区 2：待人工确认（多义候选，可直接点选确认落库） */}
+          <AmbiguousResolveSection
+            items={appliedGroups.ambiguousItems}
+            totalCount={appliedGroups.ambiguousCount}
+            resolvingKey={resolvingKey}
+            itemFeedback={ambiguousFeedback}
+            copiedKey={copiedKey}
+            onResolve={(pid, path) => void handleResolveAmbiguous(pid, path)}
+            onCopy={(id, text) => void handleCopy(id, text)}
+          />
+
+          {/* 分区 3：仍失败（按原因分类折叠/计数；无失败项时不显示） */}
+          {appliedGroups.hasFailures && (
+            <FailureReasonAccordion
+              groups={appliedGroups.failureGroups}
+              sectionTitle="仍失败明细（已标离线，原记录与缩略图均保留）"
+              totalCount={appliedGroups.failedCount}
+              defaultExpanded={true}
+              copiedKey={copiedKey}
+              onCopy={(id, text) => void handleCopy(id, text)}
+              onCopyAll={() =>
+                void handleCopy(
+                  "copy-all-failures",
+                  formatFailureItemsForCopy(appliedGroups.failureItems),
+                )
+              }
+            />
+          )}
+
+          <p className="text-[11px] text-moon-muted/80">
+            安全保障：仅依据文件内容哈希（BLAKE3）校验一致后更新路径，绝不按文件名猜测；不移动或删除任何文件，离线记录与缩略图缓存均完整保留。
+          </p>
+        </div>
+      )}
+
+      {/* ─────────────── Dry-run 预览明细（同样支持前 N 条 + 展开全部 + 多义直接确认） ─────────────── */}
+      {preview && (preview.missing_count > 0 || previewManualFixedItems.length > 0) && (
+        <div className="space-y-3 border-t border-[var(--border)] pt-3.5 text-xs">
+          {/* 预览阶段中已经人工确认的多义项回显 */}
+          {previewManualFixedItems.length > 0 && (
+            <div className="space-y-2 rounded-lg border border-emerald-400/25 bg-emerald-500/[0.04] p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-serif text-sm text-emerald-200">
+                  本次已人工确认修复 {previewManualFixedItems.length} 张
                 </span>
-                <span className="text-[11px] text-moon-muted">
-                  {showAmbiguous ? "收起" : "展开"}
-                </span>
-              </button>
-              {showAmbiguous && (
-                <ul className="mt-1.5 max-h-40 space-y-2 overflow-y-auto rounded-md border border-amber-400/25 bg-black/35 px-3 py-2 font-mono text-[11px]">
-                  {preview.ambiguous_samples.map((item) => (
-                    <li key={item.photo_id} className="space-y-0.5">
-                      <div className="break-all text-amber-200">
-                        原路径：{item.old_path}
-                      </div>
-                      {item.candidate_paths.map((cand) => (
-                        <div key={cand} className="break-all pl-3 text-moon-muted">
-                          • 候选：{cand}
-                        </div>
-                      ))}
-                    </li>
-                  ))}
-                </ul>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleCopy(
+                      "copy-preview-manual-fixed",
+                      formatFixedItemsForCopy(previewManualFixedItems),
+                    )
+                  }
+                  className="rounded border border-emerald-400/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-200"
+                >
+                  {copiedKey === "copy-preview-manual-fixed" ? "已复制 ✓" : "复制清单"}
+                </button>
+              </div>
+              <ul className="space-y-1.5 font-mono text-[11px]">
+                {previewManualFixedItems.map((item) => (
+                  <li key={item.photo_id} className="break-all text-emerald-200">
+                    ✓ {item.file_name} → {item.new_path}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {/* 预览：可自动修复明细 */}
+          {preview.fixable_samples.length > 0 && (
+            <div className="space-y-2 rounded-lg border border-gold/25 bg-gold/[0.04] p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPreviewFixable((v) => !v)}
+                  className="flex items-center gap-2 text-left"
+                >
+                  <span className="font-serif text-sm text-gold">
+                    可自动修复明细（唯一 BLAKE3 匹配）
+                  </span>
+                  <span className="rounded-full border border-gold/35 bg-gold/10 px-2 py-0.5 font-mono text-[10px] text-gold">
+                    {preview.fixable_count} 张
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPreviewFixable((v) => !v)}
+                  className="text-[11px] text-moon-muted hover:text-moon"
+                >
+                  {showPreviewFixable ? "收起" : "展开"}
+                </button>
+              </div>
+
+              {showPreviewFixable && (
+                <>
+                  <ul className="max-h-72 space-y-2 overflow-y-auto rounded-md border border-[var(--border)] bg-black/35 px-3 py-2.5">
+                    {visiblePreviewFixable.map((item) => {
+                      const oldKey = `prev-old-${item.photo_id}`;
+                      const newKey = `prev-new-${item.photo_id}`;
+                      return (
+                        <li
+                          key={item.photo_id}
+                          className="space-y-1 border-b border-white/[0.05] pb-2 last:border-none last:pb-0"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="break-all text-xs font-medium text-moon">
+                              {item.new_file_name || item.old_file_name}
+                            </span>
+                            {item.was_offline && (
+                              <span className="rounded-full border border-emerald-400/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-200">
+                                修复后恢复在线
+                              </span>
+                            )}
+                          </div>
+                          <PathLine
+                            prefix="原："
+                            path={item.old_path}
+                            tone="muted"
+                            strike
+                            expanded={Boolean(expandedPaths[oldKey])}
+                            copiedKey={copiedKey}
+                            copyId={oldKey}
+                            onToggleExpand={() => toggleExpandedPath(oldKey)}
+                            onCopy={(id, text) => void handleCopy(id, text)}
+                          />
+                          <PathLine
+                            prefix="新："
+                            path={item.new_path}
+                            tone="success"
+                            expanded={Boolean(expandedPaths[newKey])}
+                            copiedKey={copiedKey}
+                            copyId={newKey}
+                            onToggleExpand={() => toggleExpandedPath(newKey)}
+                            onCopy={(id, text) => void handleCopy(id, text)}
+                          />
+                        </li>
+                      );
+                    })}
+                  </ul>
+
+                  {preview.fixable_samples.length > DEFAULT_VISIBLE_ROWS && (
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-moon-muted">
+                        当前展示 {visiblePreviewFixable.length} / {preview.fixable_samples.length} 条
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowAllPreviewFixable((v) => !v)}
+                        className="font-medium text-gold transition-colors hover:text-[#e3c08e]"
+                      >
+                        {showAllPreviewFixable
+                          ? `收起至前 ${DEFAULT_VISIBLE_ROWS} 条`
+                          : `展开全部（共 ${preview.fixable_samples.length} 条）`}
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}
 
-          {preview.unfound_samples.length > 0 && (
-            <div>
-              <button
-                type="button"
-                onClick={() => setShowUnfound((v) => !v)}
-                className="flex w-full items-center justify-between text-left text-xs font-medium text-red-200"
-              >
-                <span>
-                  找不到原文件（将标记为离线，绝不删除库记录与缩略图，展示前{" "}
-                  {preview.unfound_samples.length} / {preview.unfound_count} 条）
-                </span>
-                <span className="text-[11px] text-moon-muted">
-                  {showUnfound ? "收起" : "展开"}
-                </span>
-              </button>
-              {showUnfound && (
-                <ul className="mt-1.5 max-h-40 space-y-1 overflow-y-auto rounded-md border border-red-400/25 bg-black/35 px-3 py-2 font-mono text-[11px] text-red-200/85">
-                  {preview.unfound_samples.map((item) => (
-                    <li key={item.photo_id} className="break-all">
-                      • {item.old_path}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+          {/* 预览：待人工确认（多义） */}
+          <AmbiguousResolveSection
+            items={previewRemainingAmbiguous}
+            totalCount={Math.max(
+              previewRemainingAmbiguous.length,
+              preview.ambiguous_count - previewManualFixedItems.length,
+            )}
+            resolvingKey={resolvingKey}
+            itemFeedback={ambiguousFeedback}
+            copiedKey={copiedKey}
+            onResolve={(pid, path) => void handleResolveAmbiguous(pid, path)}
+            onCopy={(id, text) => void handleCopy(id, text)}
+          />
+
+          {/* 预览：预计仍失败（按原因分类） */}
+          {previewFailureGroups.length > 0 && (
+            <FailureReasonAccordion
+              groups={previewFailureGroups}
+              sectionTitle="预计仍失败明细（执行后将标为离线，绝不删除）"
+              totalCount={
+                preview.unfound_count +
+                Math.max(
+                  previewRemainingAmbiguous.length,
+                  preview.ambiguous_count - previewManualFixedItems.length,
+                )
+              }
+              defaultExpanded={preview.fixable_samples.length === 0}
+              copiedKey={copiedKey}
+              onCopy={(id, text) => void handleCopy(id, text)}
+              onCopyAll={() =>
+                void handleCopy(
+                  "copy-all-failures",
+                  formatFailureItemsForCopy(previewFailureGroups.flatMap((g) => g.items)),
+                )
+              }
+            />
           )}
 
           <p className="text-[11px] text-moon-muted/80">

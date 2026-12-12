@@ -625,6 +625,8 @@ export interface RelocateMatchSample {
   old_file_name: string;
   new_file_name: string;
   content_hash: string;
+  /** 修复前是否处于 offline 状态（为 true 表示本次路径修复将其恢复在线） */
+  was_offline?: boolean;
 }
 
 export interface RelocateAmbiguousSample {
@@ -642,6 +644,10 @@ export interface RelocateMissingSample {
   file_size: number;
   content_hash: string;
   taken_at: number | null;
+  /** 失败原因分类码：missing_in_roots | ambiguous_candidates | permission_denied | unregistered_root | decode_failed | path_conflict | root_unreadable | io_error */
+  reason_code?: string;
+  /** 面向用户的中文失败原因说明 */
+  reason?: string;
 }
 
 export interface RelocatePreview {
@@ -672,6 +678,21 @@ export interface RelocateApplyReport {
   samples: RelocateMatchSample[];
   ambiguous_samples: RelocateAmbiguousSample[];
   unfound_samples: RelocateMissingSample[];
+  scanned_roots?: string[];
+  unreadable_roots?: string[];
+  conflict_samples?: RelocateMissingSample[];
+  restored_in_place_samples?: RelocateMatchSample[];
+}
+
+export interface ResolveAmbiguousResult {
+  status: "updated" | "conflict_skipped" | string;
+  photo_id: number;
+  old_path: string;
+  new_path: string;
+  new_file_name: string;
+  was_offline: boolean;
+  conflict_photo_id: number | null;
+  message: string;
 }
 
 export interface OfflinePhotoExportReport {
