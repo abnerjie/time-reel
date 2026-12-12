@@ -240,6 +240,7 @@ export function PhotoGrid({
   const clearTagFilter = useLibrary((s) => s.clearTagFilter);
   const toggleTagFilterMode = useLibrary((s) => s.toggleTagFilterMode);
   const setSelectedPhotoIds = useLibrary((s) => s.setSelectedPhotoIds);
+  const addTagToPhotos = useLibrary((s) => s.addTagToPhotos);
 
   const effectiveTagIds = useMemo(() => {
     if (activeTagIds && activeTagIds.length > 0) return activeTagIds;
@@ -676,6 +677,29 @@ export function PhotoGrid({
     }
   }, [setOpFeedback, trashConfirmPhotos, trashPhotos]);
 
+  // 给当前选中的照片批量打标签（标签不存在则新建）
+  const handleBatchAddTag = useCallback(
+    async (name: string): Promise<boolean> => {
+      const ids = selectedIdsList;
+      if (ids.length === 0) {
+        setOpFeedback({ kind: "notice", text: "请先选中要打标签的照片" });
+        return false;
+      }
+      try {
+        const tag = await addTagToPhotos(ids, name);
+        setOpFeedback({
+          kind: "success",
+          text: `已为 ${ids.length} 张照片添加标签「${tag.name}」`,
+        });
+        return true;
+      } catch (err) {
+        setOpFeedback({ kind: "error", text: extractErrorMessage(err) });
+        return false;
+      }
+    },
+    [addTagToPhotos, selectedIdsList, setOpFeedback],
+  );
+
   // 键盘快捷键：Ctrl+A 全选 / Esc 取消选择 / Delete 移到回收站 / Ctrl+C 复制文件
   useEffect(() => {
     if (orderedIds.length === 0) return;
@@ -1007,6 +1031,7 @@ export function PhotoGrid({
         onCopyToFolder={() => void handleTransferStart("copy", selectedIdsList)}
         onMoveToFolder={() => void handleTransferStart("move", selectedIdsList)}
         onTrash={() => requestTrashConfirm(selectedIdsList)}
+        onAddTag={handleBatchAddTag}
       />
 
       {isTagFiltered && (

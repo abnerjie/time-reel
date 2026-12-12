@@ -36,6 +36,8 @@ image = { version = "0.25", default-features = false, features = [
   "tiff",
 ] }
 kamadak-exif = "0.6"
+# 人脸检测/识别：纯 Rust ONNX 推理，无需分发 onnxruntime.dll，MinGW 工具链可直接编译
+tract-onnx = "0.23"
 blake3 = "1"
 walkdir = "2"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }

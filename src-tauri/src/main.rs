@@ -3,6 +3,10 @@
 mod auto_tag;
 mod commands;
 mod db;
+mod face;
+mod face_cluster;
+mod face_db;
+mod face_scan;
 mod geocode;
 mod heic;
 mod models;
@@ -39,6 +43,7 @@ fn main() {
             app.manage(AppState { pool: pool.clone() });
             app.manage(commands::ScanLock(scan_lock.clone()));
             app.manage(auto_tag_coord.clone());
+            app.manage(Arc::new(face_scan::FaceScanCoordinator::new()));
             tracing::info!("database ready at {}", db_path.display());
 
             let handle = app.handle().clone();
@@ -150,6 +155,15 @@ fn main() {
             commands::tags_for_photo,
             commands::auto_tag_library,
             commands::list_places,
+            commands::get_face_scan_status,
+            commands::start_face_scan,
+            commands::cancel_face_scan,
+            commands::list_people,
+            commands::get_person,
+            commands::photos_by_person,
+            commands::rename_person,
+            commands::merge_people,
+            commands::add_tag_to_person_photos,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Time Reel");

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useLibrary } from "@/stores/library";
 import { PhotoGrid } from "@/components/PhotoGrid";
@@ -12,6 +12,7 @@ export function HomePage() {
   const tagFilterMode = useLibrary((s) => s.tagFilterMode);
   const selectedPhotoIds = useLibrary((s) => s.selectedPhotoIds);
   const pickAndImportFolder = useLibrary((s) => s.pickAndImportFolder);
+  const clearTagFilter = useLibrary((s) => s.clearTagFilter);
   const navigate = useNavigate();
   const [centerPhoto, setCenterPhoto] = useState<PhotoSummary | null>(null);
   const [focusId, setFocusId] = useState<number | null>(null);
@@ -36,6 +37,33 @@ export function HomePage() {
   );
 
   const locate = useCallback((p: PhotoSummary) => setFocusId(p.id), []);
+
+  // Esc 清除标签筛选（原侧栏标签面板的快捷键，现由首页承担）：
+  // 输入框编辑、弹窗/菜单打开、或网格中有选中照片时，Esc 优先用于它们
+  const hasTagFilter = activeTagIds.length > 0;
+  useEffect(() => {
+    if (!hasTagFilter) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const el = e.target;
+      if (
+        el instanceof HTMLElement &&
+        (el.tagName === "INPUT" ||
+          el.tagName === "TEXTAREA" ||
+          el.tagName === "SELECT" ||
+          el.isContentEditable)
+      ) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"]') || document.querySelector('[role="menu"]')) {
+        return;
+      }
+      if (useLibrary.getState().selectedPhotoIds.length > 0) return;
+      clearTagFilter();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [hasTagFilter, clearTagFilter]);
 
   return (
     <div className="relative flex h-full">

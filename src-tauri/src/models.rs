@@ -212,3 +212,86 @@ pub struct AutoTagCompleteEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
+
+/// 「人物」页单个人物摘要
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PersonSummary {
+    pub id: i64,
+    /// 用户命名；`None` 表示未命名
+    pub name: Option<String>,
+    /// 界面展示名：已命名为 `name`，否则「未命名 N」（N 按照片数倒序从 1 编号）
+    pub display_name: String,
+    pub is_named: bool,
+    /// 出现该人物的去重照片数
+    pub photo_count: i64,
+    /// 归入该人物的人脸数
+    pub face_count: i64,
+    /// 封面头像绝对路径（该人物质量最高的一张脸的方形裁剪）
+    pub cover_path: Option<String>,
+    /// 命名后对应的标签（`人物:名字`）
+    pub tag_id: Option<i64>,
+    pub tag_name: Option<String>,
+    pub earliest_taken_at: Option<i64>,
+    pub latest_taken_at: Option<i64>,
+}
+
+/// 人脸扫描整体状态（面板与「人物」页用）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FaceStats {
+    /// 库内可检测的照片总数
+    pub photo_total: i64,
+    /// 已处理（含无脸/失败）的照片数
+    pub photo_scanned: i64,
+    /// 待处理照片数
+    pub photo_pending: i64,
+    /// 已检测到的人脸总数
+    pub face_total: i64,
+    /// 人物数（至少含一张脸）
+    pub person_total: i64,
+    /// 尚未归入人物的人脸数
+    pub unassigned_faces: i64,
+}
+
+/// 人脸扫描进度（`faces://progress` 事件载荷，也是 `get_face_scan_status` 的一部分）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct FaceScanProgress {
+    /// idle | downloading | loading | scanning | clustering | done | cancelled | error
+    pub phase: String,
+    pub total: usize,
+    pub done: usize,
+    pub faces_found: usize,
+    pub failed: usize,
+    pub current: String,
+    /// 下载模型时的当前文件与字节进度
+    pub download_file: Option<String>,
+    pub download_received: u64,
+    pub download_total: u64,
+    pub message: Option<String>,
+}
+
+/// 人脸扫描结束报告（`faces://complete` 事件载荷）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct FaceScanReport {
+    /// done | cancelled | error
+    pub status: String,
+    pub scanned: usize,
+    pub faces_found: usize,
+    pub failed: usize,
+    pub people_total: i64,
+    pub elapsed_ms: u128,
+    pub error: Option<String>,
+}
+
+/// `get_face_scan_status` 返回值
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FaceScanStatus {
+    pub running: bool,
+    pub progress: FaceScanProgress,
+    pub stats: FaceStats,
+    /// 识别模型是否已就绪
+    pub models_ready: bool,
+    /// 模型目录（手动放置模型时用）
+    pub model_dir: String,
+    /// 手动安装指引（自动下载失败时展示）
+    pub model_help: String,
+}

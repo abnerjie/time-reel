@@ -1,13 +1,12 @@
 import { NavLink } from "react-router-dom";
 import clsx from "clsx";
-import { TagList } from "@/components/TagList";
 
 const NAV = [
   { to: "/", label: "首页", icon: "◈", ready: true },
   { to: "/timeline", label: "时间轴", icon: "◷", ready: true },
   { to: "/places", label: "地点", icon: "◇", ready: true },
   { to: "/people", label: "人物", icon: "◌", ready: true },
-  { to: "/collections", label: "智能分类", icon: "✦", ready: false },
+  { to: "/collections", label: "智能分类", icon: "✦", ready: true },
   { to: "/favorites", label: "我的收藏", icon: "★", ready: true },
   { to: "/memories", label: "时光胶囊", icon: "❖", ready: false },
   { to: "/settings", label: "设置", icon: "⚙", ready: true },
@@ -55,7 +54,7 @@ export function Sidebar() {
           ),
         )}
       </nav>
-      <TagList />
+      <div className="min-h-0 flex-1" />
       <div className="shrink-0 border-t border-[var(--border)] px-6 py-3 text-[10px] text-moon-muted/50">
         Let Your Memories Roll.
       </div>

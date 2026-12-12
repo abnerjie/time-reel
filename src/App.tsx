@@ -11,6 +11,7 @@ import { FavoritesPage } from "@/pages/FavoritesPage";
 import { TimelinePage } from "@/pages/TimelinePage";
 import { PlacesPage } from "@/pages/PlacesPage";
 import { PeoplePage } from "@/pages/PeoplePage";
+import { CollectionsPage } from "@/pages/CollectionsPage";
 import { SettingsPage } from "@/pages/SettingsPage";
 
 /** 带侧栏/顶栏的应用壳（布局路由，内容经 Outlet 渲染） */
@@ -77,6 +78,7 @@ export default function App() {
           <Route path="/timeline" element={<TimelinePage />} />
           <Route path="/places" element={<PlacesPage />} />
           <Route path="/people" element={<PeoplePage />} />
+          <Route path="/collections" element={<CollectionsPage />} />
           <Route path="/favorites" element={<FavoritesPage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Route>

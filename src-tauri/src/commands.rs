@@ -11,12 +11,15 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::db;
+use crate::face;
+use crate::face_db;
+use crate::face_scan::{self, FaceScanCoordinator, ScanDirs};
 use crate::heic;
 use crate::models::{
     AutoTagCompleteEvent, AutoTagReport, AutoTagStartEvent, BatchFavoriteResult,
     BatchTransferResult, BatchTrashResult, ClipboardCopyResult, ConflictPolicy, LibraryFolder,
-    LibraryStats, PhotoDetail, PhotoOpFailure, PhotoSummary, PlacesOverview, ScanProgress,
-    ScanResult, TagWithCount, TransferPreflight, TransferredPhoto,
+    FaceScanProgress, FaceScanReport, FaceScanStatus, LibraryStats, PersonSummary, PhotoDetail,
+    PhotoOpFailure, PhotoSummary, PlacesOverview, ScanProgress, ScanResult, TagWithCount, TransferPreflight, TransferredPhoto,
 };
 use crate::ops;
 use crate::scanner;
@@ -1286,6 +1289,178 @@ pub async fn auto_tag_library(
 #[tauri::command]
 pub async fn list_places(state: State<'_, AppState>) -> Result<PlacesOverview, String> {
     db::list_places(&state.pool)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ───────────────────────── 人物 / 人脸 ─────────────────────────
+
+/// 模型目录（应用数据目录/models/face，可被环境变量 TIME_REEL_FACE_MODEL_DIR 覆盖）与头像目录
+fn face_dirs(app: &AppHandle) -> Result<ScanDirs, String> {
+    let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(ScanDirs {
+        model_dir: face::resolve_model_dir(app_data.join("models").join("face")),
+        faces_dir: app_data.join("faces"),
+    })
+}
+
+async fn build_face_scan_status(
+    app: &AppHandle,
+    pool: &SqlitePool,
+    coord: &FaceScanCoordinator,
+) -> Result<FaceScanStatus, String> {
+    let dirs = face_dirs(app)?;
+    let stats = face_db::face_stats(pool).await.map_err(|e| e.to_string())?;
+    Ok(FaceScanStatus {
+        running: coord.is_running(),
+        progress: coord.snapshot(),
+        stats,
+        models_ready: face::models_present(&dirs.model_dir),
+        model_help: face_scan::manual_install_help(&dirs.model_dir),
+        model_dir: dirs.model_dir.to_string_lossy().into_owned(),
+    })
+}
+
+/// 查询人脸扫描状态（是否在跑、进度、统计、模型是否就绪）
+#[tauri::command]
+pub async fn get_face_scan_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    coord: State<'_, Arc<FaceScanCoordinator>>,
+) -> Result<FaceScanStatus, String> {
+    build_face_scan_status(&app, &state.pool, coord.inner()).await
+}
+
+/// 启动（或继续）后台人脸扫描：只处理还没处理过的照片；模型缺失时自动下载。立即返回，进度走事件
+/// `faces://progress`，结束时发 `faces://complete`
+#[tauri::command]
+pub async fn start_face_scan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    coord: State<'_, Arc<FaceScanCoordinator>>,
+) -> Result<FaceScanStatus, String> {
+    let coord = coord.inner().clone();
+    if !coord.try_start() {
+        return Err("人脸识别正在进行中".into());
+    }
+    let dirs = match face_dirs(&app) {
+        Ok(d) => d,
+        Err(e) => {
+            coord.finish();
+            return Err(e);
+        }
+    };
+    let pool = state.pool.clone();
+    let app_for_task = app.clone();
+    let coord_for_task = coord.clone();
+    tauri::async_runtime::spawn(async move {
+        let app_emit = app_for_task.clone();
+        let emit: face_scan::ProgressFn = Arc::new(move |p: &FaceScanProgress| {
+            let _ = app_emit.emit("faces://progress", p.clone());
+        });
+        let report: FaceScanReport =
+            face_scan::run_scan(pool, dirs, coord_for_task.clone(), emit).await;
+        coord_for_task.finish();
+        let _ = app_for_task.emit("faces://complete", report);
+    });
+    // 返回时任务刚启动，把 running 视为 true
+    let mut status = build_face_scan_status(&app, &state.pool, &coord).await?;
+    status.running = true;
+    Ok(status)
+}
+
+/// 请求中断人脸扫描：在途照片处理完就停，已处理结果保留，下次从剩余照片继续
+#[tauri::command]
+pub async fn cancel_face_scan(coord: State<'_, Arc<FaceScanCoordinator>>) -> Result<(), String> {
+    coord.request_cancel();
+    Ok(())
+}
+
+/// 人物列表（含照片数、封面；有名字的在前）
+#[tauri::command]
+pub async fn list_people(state: State<'_, AppState>) -> Result<Vec<PersonSummary>, String> {
+    face_db::list_people(&state.pool)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 单个人物摘要
+#[tauri::command]
+pub async fn get_person(
+    person_id: i64,
+    state: State<'_, AppState>,
+) -> Result<Option<PersonSummary>, String> {
+    face_db::get_person(&state.pool, person_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 人物详情：该人物出现过的照片（分页，排序与时间线一致）
+#[tauri::command]
+pub async fn photos_by_person(
+    person_id: i64,
+    offset: i64,
+    limit: i64,
+    state: State<'_, AppState>,
+) -> Result<Vec<PhotoSummary>, String> {
+    face_db::photos_by_person(&state.pool, person_id, offset, limit)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 人物改名（空串清除名字）；同步「人物:名字」标签。名字与其他人物重复时报错并提示合并
+#[tauri::command]
+pub async fn rename_person(
+    person_id: i64,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<Option<PersonSummary>, String> {
+    face_db::rename_person(&state.pool, person_id, &name)
+        .await
+        .map_err(|e| e.to_string())?;
+    face_db::get_person(&state.pool, person_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 把 source 人物合并进 target（同一个人被拆成两组时用）
+#[tauri::command]
+pub async fn merge_people(
+    source_id: i64,
+    target_id: i64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    face_db::merge_people(&state.pool, source_id, target_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 给某人物的一批照片打标签；`photo_ids` 为空表示该人物的全部照片。只允许操作属于该人物的照片
+#[tauri::command]
+pub async fn add_tag_to_person_photos(
+    person_id: i64,
+    photo_ids: Vec<i64>,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<TagWithCount, String> {
+    let owned = face_db::person_photo_ids(&state.pool, person_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if owned.is_empty() {
+        return Err("该人物不存在或没有照片".into());
+    }
+    let ids: Vec<i64> = if photo_ids.is_empty() {
+        owned
+    } else {
+        let owned_set: HashSet<i64> = owned.into_iter().collect();
+        let (valid, invalid): (Vec<i64>, Vec<i64>) =
+            photo_ids.into_iter().partition(|id| owned_set.contains(id));
+        if !invalid.is_empty() {
+            return Err(format!("有 {} 张照片不属于该人物", invalid.len()));
+        }
+        valid
+    };
+    db::add_tag_to_photos(&state.pool, &ids, &name)
         .await
         .map_err(|e| e.to_string())
 }

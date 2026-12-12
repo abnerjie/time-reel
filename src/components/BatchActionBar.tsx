@@ -1,3 +1,4 @@
+import { useState, type FormEvent } from "react";
 import clsx from "clsx";
 
 interface BatchActionBarProps {
@@ -17,6 +18,8 @@ interface BatchActionBarProps {
   onCopyToFolder: () => void;
   onMoveToFolder: () => void;
   onTrash: () => void;
+  /** 给当前选中的照片添加标签；成功返回 true（输入框随之清空），失败返回 false（保留输入） */
+  onAddTag: (name: string) => Promise<boolean>;
 }
 
 /** 网格多选时的批量操作栏（参考 digiKam 批量操作划分，常驻网格顶部不遮挡底部胶片） */
@@ -37,8 +40,24 @@ export function BatchActionBar({
   onCopyToFolder,
   onMoveToFolder,
   onTrash,
+  onAddTag,
 }: BatchActionBarProps) {
+  const [tagInput, setTagInput] = useState("");
+  const [tagging, setTagging] = useState(false);
+
   if (selectedCount === 0) return null;
+
+  const handleTagSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const name = tagInput.trim();
+    if (!name || tagging) return;
+    setTagging(true);
+    try {
+      if (await onAddTag(name)) setTagInput("");
+    } finally {
+      setTagging(false);
+    }
+  };
 
   const allSelected = selectedCount >= totalCount && totalCount > 0;
   const btnBase =
@@ -89,6 +108,30 @@ export function BatchActionBar({
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5">
+        {/* 给已选照片打标签：不依赖现有标签，空标签库也可直接新建 */}
+        <form
+          onSubmit={(e) => void handleTagSubmit(e)}
+          onClick={(e) => e.stopPropagation()}
+          className="flex items-center gap-1"
+        >
+          <input
+            type="text"
+            value={tagInput}
+            onChange={(e) => setTagInput(e.target.value)}
+            disabled={busy || tagging}
+            placeholder={`给已选 ${selectedCount} 张打标签…`}
+            aria-label="给选中照片打标签"
+            className="w-40 rounded-md border border-[var(--border)] bg-white/[0.04] px-2 py-1 text-xs text-moon placeholder:text-moon-muted/50 focus:border-gold/60 focus:outline-none disabled:opacity-40"
+          />
+          <button
+            type="submit"
+            disabled={busy || tagging || tagInput.trim() === ""}
+            title={`为已选 ${selectedCount} 张照片添加标签（不存在则新建）`}
+            className={btnBase}
+          >
+            {tagging ? "…" : "打标签"}
+          </button>
+        </form>
         {hasUnfavorited && (
           <button type="button" disabled={busy} onClick={onFavoriteAll} className={btnBase}>
             ★ 收藏

@@ -1,6 +1,11 @@
 import clsx from "clsx";
 import { useLibrary } from "@/stores/library";
-import { formatProgressPercent, formatScanFeedback } from "@/utils/importFeedback";
+import {
+  extractErrorMessage,
+  formatAutoTagFeedback,
+  formatProgressPercent,
+  formatScanFeedback,
+} from "@/utils/importFeedback";
 
 function fmtTimestamp(unixSec: number | null): string {
   if (!unixSec) return "尚未扫描";
@@ -19,9 +24,26 @@ export function SettingsPage() {
   const openImportModal = useLibrary((s) => s.openImportModal);
   const importFolder = useLibrary((s) => s.importFolder);
   const rescanAll = useLibrary((s) => s.rescanAll);
+  const autoTagging = useLibrary((s) => s.autoTagging);
+  const autoTagLibrary = useLibrary((s) => s.autoTagLibrary);
+  const setOpFeedback = useLibrary((s) => s.setOpFeedback);
 
   const percent = formatProgressPercent(progress);
   const feedback = scanning ? null : formatScanFeedback(lastScan, scanError);
+
+  const handleRunAutoTag = async () => {
+    if (autoTagging) return;
+    try {
+      const report = await autoTagLibrary(false);
+      setOpFeedback(formatAutoTagFeedback(report));
+    } catch (err) {
+      const raw = extractErrorMessage(err);
+      setOpFeedback({
+        kind: "error",
+        text: raw.startsWith("自动分类失败") ? raw : `自动分类失败：${raw}`,
+      });
+    }
+  };
 
   return (
     <div className="h-full overflow-y-auto px-8 py-6">
@@ -107,6 +129,26 @@ export function SettingsPage() {
             {feedback.text}
           </div>
         )}
+
+        <section
+          aria-label="自动分类"
+          className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-[var(--border)] bg-ink-navy/45 px-4 py-3.5"
+        >
+          <div className="min-w-0 flex-1">
+            <h3 className="font-serif text-lg text-moon">自动分类</h3>
+            <p className="mt-1 text-xs text-moon-muted">
+              导入照片时会自动分类；也可在此手动重新运行一次，补全相机、方向、镜头、地点等标签（结果见「智能分类」页）。
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={autoTagging || scanning || (stats?.photo_count ?? 0) === 0}
+            onClick={() => void handleRunAutoTag()}
+            className="shrink-0 rounded-md border border-gold/40 bg-gold/10 px-3.5 py-2 text-xs text-gold transition-colors hover:bg-gold/20 disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            {autoTagging ? "分类中…" : "重新自动分类"}
+          </button>
+        </section>
 
         <section aria-label="已导入的照片文件夹" className="space-y-3">
           <div className="flex items-center justify-between">

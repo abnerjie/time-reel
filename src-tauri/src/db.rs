@@ -740,7 +740,7 @@ pub async fn set_favorites(
     Ok(updated)
 }
 
-fn row_to_summary(r: &sqlx::sqlite::SqliteRow) -> PhotoSummary {
+pub(crate) fn row_to_summary(r: &sqlx::sqlite::SqliteRow) -> PhotoSummary {
     PhotoSummary {
         id: r.get("id"),
         file_path: r.get("file_path"),
