@@ -3,6 +3,8 @@ import type {
   OrganizeExportReport,
   OrganizeMode,
   OrganizePreview,
+  OrganizeSkipBreakdown,
+  PhotoOpFailure,
 } from "@/types";
 import type { OpFeedback } from "@/utils/photoOpsFeedback";
 
@@ -336,10 +338,85 @@ export function formatConflictPreviewText(preview: OrganizePreview): string {
   }
 }
 
+export interface SkipBreakdownItem {
+  key: "missing" | "conflict_skip" | "video" | "permission_denied" | "decode_failed" | "same_path";
+  label: string;
+  count: number;
+  tone: "danger" | "warn" | "muted";
+}
+
+/** 将跳过分类统计拆成带语义分级的展示标签（源文件缺失 / 同名冲突 / 视频跳过 / 无权限 / 解码失败 / 同路径） */
+export function formatSkipBreakdownItems(
+  breakdown?: OrganizeSkipBreakdown | null,
+): SkipBreakdownItem[] {
+  if (!breakdown) return [];
+  const items: SkipBreakdownItem[] = [];
+  if (breakdown.missing > 0) {
+    items.push({
+      key: "missing",
+      label: `源文件缺失 ${breakdown.missing}`,
+      count: breakdown.missing,
+      tone: "danger",
+    });
+  }
+  if ((breakdown.permission_denied ?? 0) > 0) {
+    const n = breakdown.permission_denied ?? 0;
+    items.push({
+      key: "permission_denied",
+      label: `无权限 ${n}`,
+      count: n,
+      tone: "danger",
+    });
+  }
+  if (breakdown.conflict_skip > 0) {
+    items.push({
+      key: "conflict_skip",
+      label: `同名冲突 ${breakdown.conflict_skip}`,
+      count: breakdown.conflict_skip,
+      tone: "warn",
+    });
+  }
+  if (breakdown.video > 0) {
+    items.push({
+      key: "video",
+      label: `视频跳过 ${breakdown.video}`,
+      count: breakdown.video,
+      tone: "muted",
+    });
+  }
+  if (breakdown.decode_failed > 0) {
+    items.push({
+      key: "decode_failed",
+      label: `解码失败 ${breakdown.decode_failed}`,
+      count: breakdown.decode_failed,
+      tone: "warn",
+    });
+  }
+  if (breakdown.same_path > 0) {
+    items.push({
+      key: "same_path",
+      label: `已在目标位置 ${breakdown.same_path}`,
+      count: breakdown.same_path,
+      tone: "muted",
+    });
+  }
+  return items;
+}
+
+/** 将跳过明细拼接为一行紧凑摘要（用于顶部通知条与报告摘要） */
+export function formatSkipBreakdownSummary(breakdown?: OrganizeSkipBreakdown | null): string {
+  const items = formatSkipBreakdownItems(breakdown);
+  return items.map((i) => i.label).join(" / ");
+}
+
 export interface PreviewStatsSummary {
   headline: string;
   sizeText: string;
   skipReasons: string[];
+  skipItems: SkipBreakdownItem[];
+  missingCount: number;
+  missingSamples: PhotoOpFailure[];
+  needsRelocateHint: boolean;
 }
 
 /** 格式化 Dry-run 预览统计摘要与跳过明细 */
@@ -356,10 +433,22 @@ export function formatPreviewStats(preview: OrganizePreview): PreviewStatsSummar
   if (b.video > 0) skipReasons.push(`视频文件 ${b.video} 条`);
   if (b.decode_failed > 0) skipReasons.push(`解码失败/损坏 ${b.decode_failed} 张`);
   if (b.missing > 0) skipReasons.push(`原文件缺失 ${b.missing} 张`);
+  if ((b.permission_denied ?? 0) > 0) skipReasons.push(`无权限 ${b.permission_denied} 张`);
   if (b.same_path > 0) skipReasons.push(`已在目标位置 ${b.same_path} 张`);
   if (b.conflict_skip > 0) skipReasons.push(`同名冲突跳过 ${b.conflict_skip} 张`);
 
-  return { headline, sizeText, skipReasons };
+  const skipItems = formatSkipBreakdownItems(b);
+  const missingSamples = (preview.missing_samples ?? []).slice(0, 10);
+
+  return {
+    headline,
+    sizeText,
+    skipReasons,
+    skipItems,
+    missingCount: b.missing,
+    missingSamples,
+    needsRelocateHint: b.missing > 0,
+  };
 }
 
 /** 将最终执行报告转为全局顶部反馈条 `OpFeedback` */
@@ -384,7 +473,10 @@ export function formatOrganizeReportFeedback(report: OrganizeExportReport): OpFe
     parts.push(`成功 ${report.succeeded} 张${suffix}`);
   }
   if (report.skipped > 0) {
-    parts.push(`跳过 ${report.skipped} 张`);
+    const breakdownText = formatSkipBreakdownSummary(report.skip_breakdown);
+    parts.push(
+      breakdownText ? `跳过 ${report.skipped} 张（${breakdownText}）` : `跳过 ${report.skipped} 张`,
+    );
   }
   if (report.failed > 0) {
     parts.push(`失败 ${report.failed} 张`);
@@ -395,6 +487,12 @@ export function formatOrganizeReportFeedback(report: OrganizeExportReport): OpFe
     .map((f) => `${f.file_name}：${f.reason}`);
   if (report.failures.length > 5) {
     details.push(`其余 ${report.failures.length - 5} 条失败详见导出报告`);
+  }
+  if ((report.missing_samples?.length ?? 0) > 0 && details.length < 5) {
+    const remain = 5 - details.length;
+    for (const m of (report.missing_samples ?? []).slice(0, remain)) {
+      details.push(`源文件缺失：${m.file_path}`);
+    }
   }
 
   if (report.failed > 0) {

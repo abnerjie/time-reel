@@ -95,6 +95,24 @@ describe("formatScanFeedback", () => {
       text: "导入失败：4 个图片文件无法解码",
     });
   });
+
+  it("扫描发现疑似移动的文件时明确提示而非静默当作重复", () => {
+    const fb = formatScanFeedback(
+      makeResult({ imported: 0, skipped_duplicate: 2, suspected_moved: 3 }),
+      null,
+    );
+    expect(fb?.kind).toBe("notice");
+    expect(fb?.text).toContain("3 张疑似已移动");
+    expect(fb?.text).toContain("照片库健康检查");
+
+    const mixed = formatScanFeedback(
+      makeResult({ imported: 2, skipped_duplicate: 1, suspected_moved: 4 }),
+      null,
+    );
+    expect(mixed?.kind).toBe("success");
+    expect(mixed?.text).toContain("已导入 2 张新照片");
+    expect(mixed?.text).toContain("发现 4 张疑似已移动");
+  });
 });
 
 describe("formatAutoTagFeedback", () => {

@@ -5,6 +5,7 @@ import { useLibrary } from "@/stores/library";
 import * as api from "@/services/api";
 import type { SearchSuggestions } from "@/types";
 import { formatProgressPercent, formatScanFeedback } from "@/utils/importFeedback";
+import { formatStaleThumbPrompt } from "@/utils/thumbMaintenance";
 import {
   buildFilterChips,
   buildPreviewDictionary,
@@ -33,6 +34,9 @@ export function TopBar({ onImport, onRescan }: TopBarProps) {
   const scanning = useLibrary((s) => s.scanning);
   const progress = useLibrary((s) => s.progress);
   const thumbMaintenance = useLibrary((s) => s.thumbMaintenance);
+  const staleThumbs = useLibrary((s) => s.staleThumbs);
+  const staleThumbsBannerDismissed = useLibrary((s) => s.staleThumbsBannerDismissed);
+  const dismissStaleThumbsBanner = useLibrary((s) => s.dismissStaleThumbsBanner);
   const autoTagging = useLibrary((s) => s.autoTagging);
   const libraryPath = useLibrary((s) => s.libraryPath);
   const folders = useLibrary((s) => s.folders);
@@ -154,6 +158,10 @@ export function TopBar({ onImport, onRescan }: TopBarProps) {
   const scanFeedback = formatScanFeedback(lastScan, scanError);
   const feedback =
     scanning || thumbMaintenance || autoTagging ? null : (opFeedback ?? scanFeedback);
+  const staleThumbPrompt =
+    !scanning && !thumbMaintenance && !autoTagging && !staleThumbsBannerDismissed
+      ? formatStaleThumbPrompt(staleThumbs)
+      : null;
   const feedbackDetails =
     !scanning && !thumbMaintenance && !autoTagging && opFeedback
       ? opFeedback.details
@@ -447,6 +455,32 @@ export function TopBar({ onImport, onRescan }: TopBarProps) {
           </button>
         </div>
       ) : null}
+
+      {staleThumbPrompt && (
+        <div
+          role="status"
+          className="flex max-w-md items-center gap-2 rounded-full border border-amber-400/40 bg-amber-500/15 px-3 py-1 text-xs text-amber-100"
+        >
+          <button
+            type="button"
+            onClick={() => navigate("/settings?thumbs=1")}
+            title={`${staleThumbPrompt}（点击前往设置页重建）`}
+            className="truncate text-left transition-colors hover:text-gold"
+          >
+            {feedback && staleThumbs
+              ? `${staleThumbs.stale_count} 张缩略图陈旧`
+              : staleThumbPrompt}
+          </button>
+          <button
+            type="button"
+            onClick={dismissStaleThumbsBanner}
+            aria-label="暂不提示"
+            className="shrink-0 opacity-70 transition-opacity hover:opacity-100"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {stats && (
         <div className="flex shrink-0 items-center gap-2 text-xs text-moon-muted">

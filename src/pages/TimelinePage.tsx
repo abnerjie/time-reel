@@ -4,6 +4,7 @@ import clsx from "clsx";
 import { useLibrary } from "@/stores/library";
 import { PhotoGrid } from "@/components/PhotoGrid";
 import { OrganizeExportModal } from "@/components/OrganizeExportModal";
+import { countOfflinePhotos } from "@/utils/libraryHealth";
 import {
   buildTimelineExportSelection,
   getTimelineYearSelectionState,
@@ -185,6 +186,11 @@ export function TimelinePage() {
       ? groups[activeIndex + 1]
       : null;
 
+  const activeGroupOfflineCount = useMemo(
+    () => (activeGroup ? countOfflinePhotos(activeGroup.photos) : 0),
+    [activeGroup],
+  );
+
   const summaryText =
     datedMonthCount > 0
       ? hasUnknownGroup
@@ -365,6 +371,11 @@ export function TimelinePage() {
               </span>{" "}
               张照片
               {activeGroup.year === null && " · 未记录拍摄时间"}
+              {activeGroupOfflineCount > 0 && (
+                <span className="ml-1.5 text-red-300">
+                  · 其中 {activeGroupOfflineCount} 张离线
+                </span>
+              )}
             </p>
           </div>
 

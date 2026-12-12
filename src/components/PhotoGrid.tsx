@@ -10,6 +10,7 @@ import { thumbUrl } from "@/services/api";
 import { useLibrary } from "@/stores/library";
 import { groupPhotosByMonth } from "@/utils/timeline";
 import { extractErrorMessage } from "@/utils/importFeedback";
+import { getOfflineBadgeInfo } from "@/utils/libraryHealth";
 import {
   createEmptySelection,
   invertSelection,
@@ -141,6 +142,7 @@ function PhotoCard({
   onToggleFavorite: (id: number) => Promise<void>;
 }) {
   const src = thumbUrl(photo.thumb_path);
+  const offlineBadge = getOfflineBadgeInfo(photo);
   const aspect =
     photo.width && photo.height && photo.width > 0 && photo.height > 0
       ? photo.width / photo.height
@@ -149,16 +151,23 @@ function PhotoCard({
   return (
     <figure
       data-photo-card="true"
+      data-photo-offline={offlineBadge ? "true" : undefined}
       aria-selected={selected}
       className={clsx(
         "group relative cursor-pointer select-none overflow-hidden rounded-md bg-black transition-shadow",
-        selected && "ring-2 ring-gold ring-offset-2 ring-offset-ink",
+        selected
+          ? "ring-2 ring-gold ring-offset-2 ring-offset-ink"
+          : offlineBadge && "ring-1 ring-red-400/45",
       )}
       style={{ aspectRatio: String(aspect) }}
       onClick={(e) => onClick(e, photo)}
       onDoubleClick={() => onDoubleClick(photo)}
       onContextMenu={(e) => onContextMenu(e, photo)}
-      title={`${photo.file_name}\n右键：操作菜单 · Ctrl/Shift 点击：多选`}
+      title={
+        offlineBadge
+          ? `${photo.file_name}（离线：原文件路径失效）\n右键：操作菜单 · Ctrl/Shift 点击：多选`
+          : `${photo.file_name}\n右键：操作菜单 · Ctrl/Shift 点击：多选`
+      }
     >
       {src ? (
         <img
@@ -240,6 +249,18 @@ function PhotoCard({
         >
           <span aria-hidden="true">✦</span>
           <span>{badge.label}</span>
+        </span>
+      )}
+
+      {/* 右下角离线角标（原文件路径失效时常驻展示，避免用户误以为文件在库里） */}
+      {offlineBadge && (
+        <span
+          data-offline-badge="true"
+          title={offlineBadge.title}
+          className="pointer-events-none absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-full border border-red-400/55 bg-red-950/85 px-2 py-0.5 text-[10px] font-medium text-red-100 shadow-sm backdrop-blur-sm"
+        >
+          <span className="h-1.5 w-1.5 rounded-full bg-red-400" aria-hidden="true" />
+          <span>{offlineBadge.label}</span>
         </span>
       )}
     </figure>

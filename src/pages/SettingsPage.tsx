@@ -1,5 +1,9 @@
+import { useCallback } from "react";
+import { useSearchParams } from "react-router-dom";
 import clsx from "clsx";
+import { LibraryHealthCard } from "@/components/LibraryHealthCard";
 import { SemanticIndexCard } from "@/components/SemanticIndexCard";
+import { ThumbMaintenanceCard } from "@/components/ThumbMaintenanceCard";
 import { useLibrary } from "@/stores/library";
 import {
   extractErrorMessage,
@@ -28,6 +32,40 @@ export function SettingsPage() {
   const autoTagging = useLibrary((s) => s.autoTagging);
   const autoTagLibrary = useLibrary((s) => s.autoTagLibrary);
   const setOpFeedback = useLibrary((s) => s.setOpFeedback);
+
+  const [searchParams, setSearchParams] = useSearchParams();
+  const autoPreviewHealth = searchParams.get("health") === "preview";
+  const autoScrollThumbs = searchParams.get("thumbs") === "1";
+  const handleConsumeAutoPreview = useCallback(() => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("health");
+        return next;
+      },
+      { replace: true },
+    );
+  }, [setSearchParams]);
+  const handleConsumeAutoScrollThumbs = useCallback(() => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("thumbs");
+        return next;
+      },
+      { replace: true },
+    );
+  }, [setSearchParams]);
+  const handleJumpToHealthPreview = useCallback(() => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("health", "preview");
+        return next;
+      },
+      { replace: true },
+    );
+  }, [setSearchParams]);
 
   const percent = formatProgressPercent(progress);
   const feedback = scanning ? null : formatScanFeedback(lastScan, scanError);
@@ -150,6 +188,17 @@ export function SettingsPage() {
             {autoTagging ? "分类中…" : "重新自动分类"}
           </button>
         </section>
+
+        <LibraryHealthCard
+          autoPreview={autoPreviewHealth}
+          onAutoPreviewConsumed={handleConsumeAutoPreview}
+        />
+
+        <ThumbMaintenanceCard
+          autoScroll={autoScrollThumbs}
+          onAutoScrollConsumed={handleConsumeAutoScrollThumbs}
+          onJumpToHealthPreview={handleJumpToHealthPreview}
+        />
 
         <SemanticIndexCard variant="full" />
 

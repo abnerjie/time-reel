@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import clsx from "clsx";
 import * as api from "@/services/api";
 import { useLibrary } from "@/stores/library";
@@ -10,6 +11,7 @@ import {
   formatConflictPreviewText,
   formatOrganizeReportFeedback,
   formatPreviewStats,
+  formatSkipBreakdownItems,
   getOrganizeTemplatePresets,
   ORGANIZE_PLACEHOLDERS,
   ORGANIZE_TEMPLATE_PRESETS,
@@ -60,6 +62,7 @@ export function OrganizeExportModal({
 }: OrganizeExportModalProps) {
   const refreshLibrary = useLibrary((s) => s.refresh);
   const setOpFeedback = useLibrary((s) => s.setOpFeedback);
+  const navigate = useNavigate();
 
   const [step, setStep] = useState<ModalStep>(1);
   const [targetRoot, setTargetRoot] = useState("");
@@ -310,10 +313,17 @@ export function OrganizeExportModal({
     }
   }, [report, targetRoot]);
 
+  const handleJumpToRelocate = useCallback(() => {
+    onClose();
+    navigate("/settings?health=preview");
+  }, [navigate, onClose]);
+
   if (!open || !source) return null;
 
   const canClose = !running && !previewLoading;
   const previewSummary = preview ? formatPreviewStats(preview) : null;
+  const reportSkipItems = report ? formatSkipBreakdownItems(report.skip_breakdown) : [];
+  const reportMissingSamples = (report?.missing_samples ?? []).slice(0, 10);
   const progressPct =
     progress && progress.total > 0
       ? Math.min(100, Math.round((progress.done / progress.total) * 100))
@@ -734,20 +744,64 @@ export function OrganizeExportModal({
               {/* 冲突与跳过说明 */}
               <div className="rounded-lg border border-[var(--border)] bg-black/25 px-3.5 py-2.5 text-xs text-moon-muted">
                 <p>{formatConflictPreviewText(preview)}</p>
-                {previewSummary.skipReasons.length > 0 && (
+                {previewSummary.skipItems.length > 0 && (
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
                     <span className="text-[11px] text-moon-muted/80">跳过原因：</span>
-                    {previewSummary.skipReasons.map((reason) => (
+                    {previewSummary.skipItems.map((item) => (
                       <span
-                        key={reason}
-                        className="rounded-full border border-amber-400/25 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-200"
+                        key={item.key}
+                        className={clsx(
+                          "rounded-full border px-2 py-0.5 text-[11px]",
+                          item.tone === "danger" &&
+                            "border-red-400/35 bg-red-500/15 text-red-200",
+                          item.tone === "warn" &&
+                            "border-amber-400/30 bg-amber-500/12 text-amber-200",
+                          item.tone === "muted" &&
+                            "border-[var(--border)] bg-white/[0.05] text-moon-muted",
+                        )}
                       >
-                        {reason}
+                        {item.label}
                       </span>
                     ))}
                   </div>
                 )}
               </div>
+
+              {/* 源文件缺失单独列出前 10 条路径并提供修复引导 */}
+              {previewSummary.needsRelocateHint && (
+                <div className="rounded-lg border border-red-400/35 bg-red-500/10 px-3.5 py-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-medium text-red-200">
+                      发现 {previewSummary.missingCount} 张照片源文件缺失（离线），导出时将自动跳过
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleJumpToRelocate}
+                      className="rounded-md border border-gold/50 bg-gold/15 px-2.5 py-1 text-[11px] font-medium text-gold transition-colors hover:bg-gold/25"
+                    >
+                      先去修复失效路径 →
+                    </button>
+                  </div>
+                  <p className="mt-1 text-[11px] text-red-100/80">
+                    若你在磁盘中把照片移动到了子文件夹，可前往「照片库健康检查」按 BLAKE3 内容哈希预览并一键修复路径后再导出。
+                  </p>
+                  {previewSummary.missingSamples.length > 0 && (
+                    <ul className="mt-2 max-h-32 space-y-1 overflow-y-auto rounded border border-red-400/20 bg-black/35 px-2.5 py-1.5 font-mono text-[11px] text-red-100/90">
+                      {previewSummary.missingSamples.map((m) => (
+                        <li key={`${m.photo_id}-${m.file_path}`} className="break-all">
+                          • {m.file_path}
+                        </li>
+                      ))}
+                      {previewSummary.missingCount > previewSummary.missingSamples.length && (
+                        <li className="text-moon-muted">
+                          …仅列出前 {previewSummary.missingSamples.length} /{" "}
+                          {previewSummary.missingCount} 条缺失路径
+                        </li>
+                      )}
+                    </ul>
+                  )}
+                </div>
+              )}
 
               {/* 将生成的分类目录预览 */}
               {preview.folders.length > 0 && (
@@ -995,6 +1049,57 @@ export function OrganizeExportModal({
                       </div>
                     </div>
                   </div>
+
+                  {/* 跳过原因分类统计 + 缺失项前 10 条路径 */}
+                  {report.skipped > 0 && reportSkipItems.length > 0 && (
+                    <div className="rounded-lg border border-[var(--border)] bg-black/25 px-3.5 py-2.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-moon-muted">跳过原因明细：</span>
+                          {reportSkipItems.map((item) => (
+                            <span
+                              key={item.key}
+                              className={clsx(
+                                "rounded-full border px-2 py-0.5 text-[11px]",
+                                item.tone === "danger" &&
+                                  "border-red-400/35 bg-red-500/15 text-red-200",
+                                item.tone === "warn" &&
+                                  "border-amber-400/30 bg-amber-500/12 text-amber-200",
+                                item.tone === "muted" &&
+                                  "border-[var(--border)] bg-white/[0.05] text-moon-muted",
+                              )}
+                            >
+                              {item.label}
+                            </span>
+                          ))}
+                        </div>
+                        {(report.skip_breakdown?.missing ?? 0) > 0 && (
+                          <button
+                            type="button"
+                            onClick={handleJumpToRelocate}
+                            className="rounded-md border border-gold/45 bg-gold/12 px-2.5 py-1 text-[11px] font-medium text-gold transition-colors hover:bg-gold/22"
+                          >
+                            去修复失效路径 →
+                          </button>
+                        )}
+                      </div>
+
+                      {reportMissingSamples.length > 0 && (
+                        <div className="mt-2">
+                          <p className="mb-1 text-[11px] text-red-200">
+                            源文件缺失路径（前 {reportMissingSamples.length} 条）：
+                          </p>
+                          <ul className="max-h-32 space-y-1 overflow-y-auto rounded border border-red-400/20 bg-black/35 px-2.5 py-1.5 font-mono text-[11px] text-red-100/90">
+                            {reportMissingSamples.map((m) => (
+                              <li key={`${m.photo_id}-${m.file_path}`} className="break-all">
+                                • {m.file_path}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {report.failures.length > 0 && (
                     <div>

@@ -2,6 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+fn default_file_status() -> String {
+    "ok".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhotoSummary {
     pub id: i64,
@@ -13,6 +17,9 @@ pub struct PhotoSummary {
     pub thumb_path: Option<String>,
     pub decode_status: String,
     pub is_favorite: bool,
+    /// 原文件可用性状态：`ok`（存在）| `offline`（路径失效/缺失）
+    #[serde(default = "default_file_status")]
+    pub file_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +57,9 @@ pub struct ScanResult {
     pub elapsed_ms: u128,
     #[serde(default)]
     pub video_skipped: usize,
+    /// 哈希已存在但记录的原路径已失效且本次在新路径发现的文件数（疑似用户手动移动了目录）
+    #[serde(default)]
+    pub suspected_moved: usize,
     #[serde(default)]
     pub total_files: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,6 +85,8 @@ pub struct LibraryStats {
     pub video_skipped: i64,
     pub earliest_taken_at: Option<i64>,
     pub latest_taken_at: Option<i64>,
+    #[serde(default)]
+    pub offline_count: i64,
 }
 
 /// 移动/复制/整理导出遇到同名文件时的冲突策略（默认禁止静默覆盖；仅当用户显式选择 Overwrite 时才原子替换）
@@ -349,14 +361,27 @@ pub struct OrganizeRequest {
     pub conflict_policy: ConflictPolicy,
 }
 
-/// 预览阶段跳过条目的分类统计
+/// 预览与执行阶段跳过条目的分类统计
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OrganizeSkipBreakdown {
     pub video: usize,
     pub decode_failed: usize,
     pub missing: usize,
+    #[serde(default)]
+    pub permission_denied: usize,
     pub same_path: usize,
     pub conflict_skip: usize,
+}
+
+impl OrganizeSkipBreakdown {
+    pub fn total(&self) -> usize {
+        self.video
+            + self.decode_failed
+            + self.missing
+            + self.permission_denied
+            + self.same_path
+            + self.conflict_skip
+    }
 }
 
 /// 预览阶段将生成的子目录摘要
@@ -395,6 +420,9 @@ pub struct OrganizePreview {
     pub conflict_count: usize,
     pub skipped_count: usize,
     pub skip_breakdown: OrganizeSkipBreakdown,
+    /// 源文件缺失样例路径（最多前 10 条，便于用户直接定位与修复）
+    #[serde(default)]
+    pub missing_samples: Vec<PhotoOpFailure>,
     pub total_bytes: u64,
     pub folder_count: usize,
     pub folders: Vec<OrganizeFolderPreview>,
@@ -446,10 +474,156 @@ pub struct OrganizeExportReport {
     pub renamed: usize,
     pub overwritten: usize,
     pub skipped: usize,
+    #[serde(default)]
+    pub skip_breakdown: OrganizeSkipBreakdown,
+    /// 源文件缺失样例路径（最多前 10 条）
+    #[serde(default)]
+    pub missing_samples: Vec<PhotoOpFailure>,
     pub failed: usize,
     pub written_bytes: u64,
     pub elapsed_ms: u128,
     pub failures: Vec<PhotoOpFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+// ───────────────────────── 照片库健康检查与自动重定位 ─────────────────────────
+
+/// 照片库当前可用性摘要（纯 DB 读取，用于设置页卡片初始展示）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LibraryHealthSummary {
+    pub total_photos: usize,
+    pub online_count: usize,
+    pub offline_count: usize,
+    pub last_verified_at: Option<i64>,
+}
+
+/// 轻量可用性校验报告（仅执行 `stat`，不读文件内容、绝不删除记录）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LibraryAvailabilityReport {
+    pub total_photos: usize,
+    pub online_count: usize,
+    pub offline_count: usize,
+    pub newly_marked_offline: usize,
+    pub newly_restored_online: usize,
+    pub verified_at: i64,
+    pub elapsed_ms: u128,
+}
+
+/// 唯一 content_hash 匹配的可自动修复样例
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelocateMatchSample {
+    pub photo_id: i64,
+    pub old_path: String,
+    pub new_path: String,
+    pub old_file_name: String,
+    pub new_file_name: String,
+    pub content_hash: String,
+}
+
+/// 同一 content_hash 命中多个候选文件的待确认样例（不自动改路径）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelocateAmbiguousSample {
+    pub photo_id: i64,
+    pub old_path: String,
+    pub file_name: String,
+    pub content_hash: String,
+    pub candidate_paths: Vec<String>,
+}
+
+/// 在已注册库根中找不到的失效记录样例（标为 offline，绝不删除）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelocateMissingSample {
+    pub photo_id: i64,
+    pub old_path: String,
+    pub file_name: String,
+    pub file_size: i64,
+    pub content_hash: String,
+    pub taken_at: Option<i64>,
+}
+
+/// 自动重定位 Dry-run 预览报告（只读，不修改数据库路径、不移动/删除任何文件）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelocatePreview {
+    pub total_photos: usize,
+    pub missing_count: usize,
+    pub fixable_count: usize,
+    pub ambiguous_count: usize,
+    pub unfound_count: usize,
+    pub scanned_roots: Vec<String>,
+    pub unreadable_roots: Vec<String>,
+    pub scanned_files: usize,
+    pub hashed_files: usize,
+    pub elapsed_ms: u128,
+    pub fixable_samples: Vec<RelocateMatchSample>,
+    pub ambiguous_samples: Vec<RelocateAmbiguousSample>,
+    pub unfound_samples: Vec<RelocateMissingSample>,
+}
+
+/// 自动重定位执行报告（仅更新唯一匹配项的路径并将找不到项标为 offline）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelocateApplyReport {
+    pub relocated_count: usize,
+    pub ambiguous_count: usize,
+    pub unfound_count: usize,
+    pub marked_offline_count: usize,
+    pub restored_online_count: usize,
+    pub skipped_conflicts: usize,
+    pub updated_ids: Vec<i64>,
+    pub elapsed_ms: u128,
+    pub samples: Vec<RelocateMatchSample>,
+    pub ambiguous_samples: Vec<RelocateAmbiguousSample>,
+    pub unfound_samples: Vec<RelocateMissingSample>,
+}
+
+/// 导出离线清单结果
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfflinePhotoExportReport {
+    pub exported_count: usize,
+    pub target_path: String,
+}
+
+// ───────────────────────── 缩略图陈旧检测与强制重建 ─────────────────────────
+
+/// 缩略图陈旧检测摘要（不依赖全局 thumb_version，基于版本后缀 + 实际像素长边双重判定）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThumbStaleSummary {
+    /// 参与检查的可解码照片总数（decode_status = 'ok'）
+    pub total_checked: usize,
+    /// 陈旧缩略图总数（= rebuildable_count + missing_source_count）
+    pub stale_count: usize,
+    /// 其中源文件存在、当前可直接重建的数量
+    pub rebuildable_count: usize,
+    /// 其中源文件缺失的数量（路径修复后可重建，不会反复重试）
+    pub missing_source_count: usize,
+    /// 细分：缩略图文件名版本后缀低于 THUMB_VERSION（如 `_t.jpg`）
+    pub outdated_version_count: usize,
+    /// 细分：版本后缀达标但实际像素长边低于期望值
+    pub undersized_count: usize,
+    /// 细分：缩略图缓存文件缺失或无法读取尺寸
+    pub missing_cache_count: usize,
+}
+
+/// 单张缩略图重建失败/跳过记录
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThumbRebuildFailure {
+    pub photo_id: i64,
+    pub file_name: String,
+    pub file_path: String,
+    /// missing_source | decode_failed | db_error | io_error
+    pub kind: String,
+    pub reason: String,
+}
+
+/// 缩略图重建结果（也是 `thumbs://complete` 事件载荷）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThumbRebuildResult {
+    pub rebuilt: usize,
+    pub failed: usize,
+    pub still_stale: usize,
+    pub missing_source: usize,
+    #[serde(default)]
+    pub cleaned_old_files: usize,
+    #[serde(default)]
+    pub failures: Vec<ThumbRebuildFailure>,
 }

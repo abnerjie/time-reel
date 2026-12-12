@@ -43,7 +43,7 @@ pub fn inspect_transfer_conflicts(
                 });
                 continue;
             }
-            FilePresence::Error(reason) => {
+            FilePresence::PermissionDenied(reason) | FilePresence::Error(reason) => {
                 preflight.missing.push(PhotoOpFailure {
                     photo_id: rec.id,
                     file_name: rec.file_name.clone(),
@@ -115,7 +115,7 @@ pub fn copy_photos_to_dir(
                 });
                 continue;
             }
-            FilePresence::Error(reason) => {
+            FilePresence::PermissionDenied(reason) | FilePresence::Error(reason) => {
                 result.failed.push(PhotoOpFailure {
                     photo_id: rec.id,
                     file_name: rec.file_name.clone(),
@@ -283,7 +283,7 @@ pub fn move_single_photo(
                 reason: "原文件已丢失，无法移动".into(),
             });
         }
-        FilePresence::Error(reason) => {
+        FilePresence::PermissionDenied(reason) | FilePresence::Error(reason) => {
             return SingleMoveOutcome::Failed(PhotoOpFailure {
                 photo_id: rec.id,
                 file_name: rec.file_name.clone(),
@@ -454,7 +454,7 @@ where
                     plan.cache_paths_to_clean.push(p.clone());
                 }
             }
-            FilePresence::Error(reason) => {
+            FilePresence::PermissionDenied(reason) | FilePresence::Error(reason) => {
                 plan.failed.push(PhotoOpFailure {
                     photo_id: rec.id,
                     file_name: rec.file_name.clone(),
@@ -524,12 +524,14 @@ pub fn copy_files_to_system_clipboard(
                 file_path: rec.file_path.clone(),
                 reason: "原文件已丢失".into(),
             }),
-            FilePresence::Error(reason) => missing.push(PhotoOpFailure {
-                photo_id: rec.id,
-                file_name: rec.file_name.clone(),
-                file_path: rec.file_path.clone(),
-                reason,
-            }),
+            FilePresence::PermissionDenied(reason) | FilePresence::Error(reason) => {
+                missing.push(PhotoOpFailure {
+                    photo_id: rec.id,
+                    file_name: rec.file_name.clone(),
+                    file_path: rec.file_path.clone(),
+                    reason,
+                });
+            }
         }
     }
 

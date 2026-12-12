@@ -1,7 +1,7 @@
 //! 照片扫描：遍历 → 查重哈希 → EXIF → 缩略图
 //! 本模块不依赖 Tauri，可独立单元测试。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -89,10 +89,21 @@ pub struct NewPhoto {
     pub preview_path: Option<String>,
 }
 
+/// 扫描过程中发现的「疑似移动」条目（哈希已存在库中、记录的原路径已失效、在新路径找到同哈希文件）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuspectedMove {
+    pub content_hash: String,
+    pub old_path: String,
+    pub new_path: String,
+    pub file_name: String,
+}
+
 pub struct ScanOutcome {
     pub photos: Vec<NewPhoto>,
     pub result: ScanResult,
     pub video_skipped: usize,
+    /// 疑似已移动的文件列表（哈希已存在且原路径已失效，交由重定位模块预览并确认更新）
+    pub suspected_moves: Vec<SuspectedMove>,
     /// 解码失败的文件路径（供 UI 展示与排查）
     pub failed_files: Vec<String>,
     /// 遍历过程中因权限不足或其他 I/O 错误无法读取的条目数
@@ -204,6 +215,91 @@ pub fn scan_dir_with_paths(
     existing_paths: &HashSet<String>,
     on_progress: impl Fn(ScanProgress),
 ) -> anyhow::Result<ScanOutcome> {
+    let empty_index: HashMap<String, String> = HashMap::new();
+    scan_dir_internal(
+        root,
+        thumbs_dir,
+        existing_hashes,
+        existing_paths,
+        &empty_index,
+        on_progress,
+    )
+}
+
+/// 扫描目录（传入 `content_hash -> recorded_file_path` 索引，精准区分「真实重复」与「原路径已失效的疑似移动」）
+pub fn scan_dir_with_index(
+    root: &Path,
+    thumbs_dir: &Path,
+    existing_by_hash: &HashMap<String, String>,
+    existing_paths: &HashSet<String>,
+    on_progress: impl Fn(ScanProgress),
+) -> anyhow::Result<ScanOutcome> {
+    let empty_hashes: HashSet<String> = HashSet::new();
+    scan_dir_internal(
+        root,
+        thumbs_dir,
+        &empty_hashes,
+        existing_paths,
+        existing_by_hash,
+        on_progress,
+    )
+}
+
+fn same_path_for_scan(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let na = normalize_folder_path(a).replace('\\', "/");
+    let nb = normalize_folder_path(b).replace('\\', "/");
+    if cfg!(windows)
+        || (na.len() >= 2 && na.as_bytes()[1] == b':')
+        || (nb.len() >= 2 && nb.as_bytes()[1] == b':')
+    {
+        na.eq_ignore_ascii_case(&nb)
+    } else {
+        na == nb
+    }
+}
+
+enum ExistingMatch {
+    New,
+    Duplicate,
+    SuspectedMove { old_path: String },
+}
+
+fn classify_existing_hash(
+    hash: &str,
+    path_str: &str,
+    existing_hashes: &HashSet<String>,
+    existing_paths: &HashSet<String>,
+    existing_by_hash: &HashMap<String, String>,
+) -> ExistingMatch {
+    if let Some(old_path) = existing_by_hash.get(hash) {
+        if same_path_for_scan(old_path, path_str) {
+            return ExistingMatch::Duplicate;
+        }
+        // 原路径已经不在磁盘上 → 疑似用户把文件移到了新目录；若原路径仍在磁盘上 → 真实副本重复
+        if !Path::new(old_path).exists() {
+            return ExistingMatch::SuspectedMove {
+                old_path: old_path.clone(),
+            };
+        }
+        return ExistingMatch::Duplicate;
+    }
+    if existing_hashes.contains(hash) || existing_paths.contains(path_str) {
+        return ExistingMatch::Duplicate;
+    }
+    ExistingMatch::New
+}
+
+fn scan_dir_internal(
+    root: &Path,
+    thumbs_dir: &Path,
+    existing_hashes: &HashSet<String>,
+    existing_paths: &HashSet<String>,
+    existing_by_hash: &HashMap<String, String>,
+    on_progress: impl Fn(ScanProgress),
+) -> anyhow::Result<ScanOutcome> {
     validate_folder_readable(root).map_err(|msg| anyhow::anyhow!(msg))?;
 
     let started = std::time::Instant::now();
@@ -242,6 +338,8 @@ pub fn scan_dir_with_paths(
     let total = entries.len();
     let mut photos = Vec::new();
     let mut video_skipped = 0usize;
+    let mut suspected_moves: Vec<SuspectedMove> = Vec::new();
+    let mut seen_moved_hashes: HashSet<String> = HashSet::new();
     let mut failed_files: Vec<String> = Vec::new();
     let mut heic_codec_unavailable = false;
     let mut result = ScanResult {
@@ -251,6 +349,7 @@ pub fn scan_dir_with_paths(
         failed: 0,
         elapsed_ms: 0,
         video_skipped: 0,
+        suspected_moved: 0,
         total_files: total,
         folder_path: Some(root.to_string_lossy().into_owned()),
         error: None,
@@ -286,12 +385,35 @@ pub fn scan_dir_with_paths(
                         continue;
                     }
                 };
-                if existing_hashes.contains(&hash)
-                    || existing_paths.contains(&path_str)
-                    || !seen_this_run.insert(hash.clone())
-                {
-                    result.skipped_duplicate += 1;
-                    continue;
+                match classify_existing_hash(
+                    &hash,
+                    &path_str,
+                    existing_hashes,
+                    existing_paths,
+                    existing_by_hash,
+                ) {
+                    ExistingMatch::SuspectedMove { old_path } => {
+                        if seen_moved_hashes.insert(hash.clone()) {
+                            result.suspected_moved += 1;
+                        }
+                        suspected_moves.push(SuspectedMove {
+                            content_hash: hash,
+                            old_path,
+                            new_path: path_str,
+                            file_name,
+                        });
+                        continue;
+                    }
+                    ExistingMatch::Duplicate => {
+                        result.skipped_duplicate += 1;
+                        continue;
+                    }
+                    ExistingMatch::New => {
+                        if !seen_this_run.insert(hash.clone()) {
+                            result.skipped_duplicate += 1;
+                            continue;
+                        }
+                    }
                 }
                 let meta = match std::fs::metadata(path) {
                     Ok(m) => m,
@@ -329,7 +451,7 @@ pub fn scan_dir_with_paths(
                 result.unsupported += 1;
             }
             FileKind::Image => {
-                // 先计算内容哈希查重，命中重复时跳过耗时的图像解码与缩略图生成
+                // 先计算内容哈希查重，命中重复或疑似移动时跳过耗时的图像解码与缩略图生成
                 let hash = match hash_file(path) {
                     Ok(h) => h,
                     Err(err) => {
@@ -339,12 +461,35 @@ pub fn scan_dir_with_paths(
                         continue;
                     }
                 };
-                if existing_hashes.contains(&hash)
-                    || existing_paths.contains(&path_str)
-                    || !seen_this_run.insert(hash.clone())
-                {
-                    result.skipped_duplicate += 1;
-                    continue;
+                match classify_existing_hash(
+                    &hash,
+                    &path_str,
+                    existing_hashes,
+                    existing_paths,
+                    existing_by_hash,
+                ) {
+                    ExistingMatch::SuspectedMove { old_path } => {
+                        if seen_moved_hashes.insert(hash.clone()) {
+                            result.suspected_moved += 1;
+                        }
+                        suspected_moves.push(SuspectedMove {
+                            content_hash: hash,
+                            old_path,
+                            new_path: path_str,
+                            file_name,
+                        });
+                        continue;
+                    }
+                    ExistingMatch::Duplicate => {
+                        result.skipped_duplicate += 1;
+                        continue;
+                    }
+                    ExistingMatch::New => {
+                        if !seen_this_run.insert(hash.clone()) {
+                            result.skipped_duplicate += 1;
+                            continue;
+                        }
+                    }
                 }
                 match process_image_with_hash(path, thumbs_dir, hash.clone()) {
                     Ok(mut p) => {
@@ -385,6 +530,7 @@ pub fn scan_dir_with_paths(
         photos,
         result,
         video_skipped,
+        suspected_moves,
         failed_files,
         unreadable_entries,
         first_walk_error,

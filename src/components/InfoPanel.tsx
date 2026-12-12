@@ -1,9 +1,11 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { useNavigate } from "react-router-dom";
 import clsx from "clsx";
 import type { MatchReason, PhotoDetail, TagWithCount } from "@/types";
 import { getPhoto, tagsForPhoto } from "@/services/api";
 import { useLibrary } from "@/stores/library";
 import { extractErrorMessage } from "@/utils/importFeedback";
+import { isPhotoOffline } from "@/utils/libraryHealth";
 import { formatMatchReason } from "@/utils/search";
 import { isLongTagName, tagChipClass, tagDotClass } from "@/utils/tags";
 
@@ -38,6 +40,7 @@ export function InfoPanel({
   const addTagToPhotos = useLibrary((s) => s.addTagToPhotos);
   const removeTagFromPhotos = useLibrary((s) => s.removeTagFromPhotos);
   const setOpFeedback = useLibrary((s) => s.setOpFeedback);
+  const navigate = useNavigate();
 
   const [detail, setDetail] = useState<PhotoDetail | null>(null);
   const [photoTags, setPhotoTags] = useState<TagWithCount[]>([]);
@@ -107,12 +110,43 @@ export function InfoPanel({
     );
   }
 
+  const detailOffline = isPhotoOffline(detail);
+
   return (
     <aside className="w-72 shrink-0 overflow-y-auto border-l border-[var(--border)] bg-ink-navy/40 p-5">
-      <h3 className="mb-1 truncate font-serif text-lg text-moon" title={detail?.file_name}>
-        {detail?.file_name ?? "…"}
-      </h3>
+      <div className="mb-1 flex items-center gap-2">
+        <h3 className="min-w-0 flex-1 truncate font-serif text-lg text-moon" title={detail?.file_name}>
+          {detail?.file_name ?? "…"}
+        </h3>
+        {detailOffline && (
+          <span
+            data-offline-badge="true"
+            className="shrink-0 rounded-full border border-red-400/50 bg-red-950/80 px-2 py-0.5 text-[10px] font-medium text-red-200"
+          >
+            离线
+          </span>
+        )}
+      </div>
       <p className="mb-4 text-xs text-gold/80">{fmtTime(detail?.taken_at ?? null)}</p>
+
+      {detailOffline && (
+        <div
+          role="status"
+          className="mb-4 rounded-lg border border-red-400/35 bg-red-500/10 p-2.5 text-[11px] leading-relaxed text-red-200"
+        >
+          <p className="font-medium">原文件离线（路径已失效）</p>
+          <p className="mt-0.5 text-red-100/80">
+            记录路径下找不到原文件，当前展示的缩略图来自本地缓存。
+          </p>
+          <button
+            type="button"
+            onClick={() => navigate("/settings?health=preview")}
+            className="mt-2 rounded border border-gold/45 bg-gold/15 px-2 py-0.5 text-[11px] text-gold transition-colors hover:bg-gold/25"
+          >
+            去修复路径 →
+          </button>
+        </div>
+      )}
 
       {/* 搜索命中依据（仅在搜索页单选照片时展示，满足可追溯约束） */}
       {matchReasons && matchReasons.length > 0 && (

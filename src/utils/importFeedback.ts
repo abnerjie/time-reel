@@ -46,6 +46,9 @@ export function formatScanFeedback(
 
   if (result.imported > 0) {
     const parts: string[] = [`已导入 ${result.imported} 张新照片`];
+    if ((result.suspected_moved ?? 0) > 0) {
+      parts.push(`发现 ${result.suspected_moved} 张疑似已移动`);
+    }
     if (result.skipped_duplicate > 0) {
       parts.push(`跳过 ${result.skipped_duplicate} 张重复`);
     }
@@ -59,6 +62,15 @@ export function formatScanFeedback(
       parts.push(result.notice.trim());
     }
     return { kind: "success", text: parts.join(" · ") };
+  }
+
+  if ((result.suspected_moved ?? 0) > 0) {
+    return {
+      kind: "notice",
+      text:
+        result.notice?.trim() ||
+        `发现 ${result.suspected_moved} 张疑似已移动的照片（原路径已失效），请前往「设置 → 照片库健康检查」修复路径`,
+    };
   }
 
   if (result.notice?.trim()) {

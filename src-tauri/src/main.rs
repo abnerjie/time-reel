@@ -12,13 +12,15 @@ mod heic;
 mod models;
 mod ops;
 mod organize;
+mod relocate;
 mod scanner;
 mod search;
+mod thumbs;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 pub struct AppState {
     pub pool: sqlx::SqlitePool,
@@ -89,6 +91,31 @@ fn main() {
                 }
             });
 
+            // 启动后异步执行一次轻量文件可用性校验（仅 stat，不读内容、不阻塞启动）
+            let pool_for_health = pool.clone();
+            let handle_for_health = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                match relocate::verify_library_availability(&pool_for_health).await {
+                    Ok(report) => {
+                        if report.newly_marked_offline > 0 || report.newly_restored_online > 0 {
+                            tracing::info!(
+                                "启动可用性校验完成：total={} online={} offline={} (+offline={} +online={}) {}ms",
+                                report.total_photos,
+                                report.online_count,
+                                report.offline_count,
+                                report.newly_marked_offline,
+                                report.newly_restored_online,
+                                report.elapsed_ms
+                            );
+                            let _ = handle_for_health.emit("library://availability-updated", report);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("启动可用性校验失败（不影响正常使用）: {e:#}");
+                    }
+                }
+            });
+
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let ver = match db::get_setting(&pool, "thumb_version").await {
@@ -105,8 +132,34 @@ fn main() {
                         return;
                     }
                 };
-                let need_thumb_upgrade =
-                    photo_count > 0 && !commands::is_thumb_version_current(ver.as_deref());
+
+                let stale_summary = if photo_count > 0 {
+                    match thumbs::inspect_stale_thumbnails(&pool).await {
+                        Ok(ins) => {
+                            if ins.summary.stale_count > 0 {
+                                tracing::info!(
+                                    "启动检测到陈旧缩略图: stale={}, rebuildable={}, missing_source={}",
+                                    ins.summary.stale_count,
+                                    ins.summary.rebuildable_count,
+                                    ins.summary.missing_source_count
+                                );
+                            }
+                            let _ = handle.emit("thumbs://stale-detected", ins.summary.clone());
+                            ins.summary
+                        }
+                        Err(e) => {
+                            tracing::warn!("启动检测陈旧缩略图失败（不影响正常使用）: {e:#}");
+                            models::ThumbStaleSummary::default()
+                        }
+                    }
+                } else {
+                    models::ThumbStaleSummary::default()
+                };
+
+                // 老库大版本首次升级时自动后台重建（仅当存在可重建项，源文件缺失项绝不反复重试）
+                let need_thumb_upgrade = photo_count > 0
+                    && !commands::is_thumb_version_current(ver.as_deref())
+                    && stale_summary.rebuildable_count > 0;
 
                 let pending_heic_count = match db::list_recoverable_heic_jobs(&pool).await {
                     Ok(jobs) => jobs.len(),
@@ -139,7 +192,10 @@ fn main() {
 
                 if need_thumb_upgrade {
                     tracing::info!(
-                        "检测到老库缩略图版本需升级（共 {photo_count} 条记录），开始后台重建"
+                        "检测到老库缩略图版本需升级（陈旧 {} 张，可重建 {} 张，缺失 {} 张），开始后台重建",
+                        stale_summary.stale_count,
+                        stale_summary.rebuildable_count,
+                        stale_summary.missing_source_count
                     );
                     if let Err(e) = commands::run_thumb_rebuild(handle.clone(), pool.clone()).await
                     {
@@ -174,6 +230,7 @@ fn main() {
             commands::import_folder,
             commands::rescan_all_folders,
             commands::list_library_folders,
+            commands::inspect_stale_thumbnails,
             commands::rebuild_thumbnails,
             commands::list_photos,
             commands::get_photo,
@@ -223,6 +280,12 @@ fn main() {
             commands::start_organize_export,
             commands::cancel_organize_export,
             commands::open_directory_in_explorer,
+            commands::get_library_health_summary,
+            commands::verify_library_availability,
+            commands::preview_relocate_missing,
+            commands::apply_relocate_missing,
+            commands::list_offline_photos,
+            commands::export_offline_photos_list,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Time Reel");

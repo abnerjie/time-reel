@@ -14,9 +14,12 @@ import type {
   ScanResult,
   TagWithCount,
   ThumbComplete,
+  ThumbRebuildResult,
+  ThumbStaleSummary,
 } from "@/types";
 import * as api from "@/services/api";
 import { extractErrorMessage, formatAutoTagFeedback } from "@/utils/importFeedback";
+import { formatThumbRebuildFeedback } from "@/utils/thumbMaintenance";
 import type { OpFeedback } from "@/utils/photoOpsFeedback";
 import type { TagFilterMode } from "@/utils/tags";
 
@@ -40,6 +43,14 @@ interface LibraryState {
   progress: ScanProgress | null;
   /** 后台缩略图重建 / 历史 HEIC 自动恢复进度 */
   thumbMaintenance: ScanProgress | null;
+  /** 全库陈旧缩略图检测摘要（不依赖全局 thumb_version） */
+  staleThumbs: ThumbStaleSummary | null;
+  /** 用户手动关闭当次顶栏陈旧缩略图可点提示 */
+  staleThumbsBannerDismissed: boolean;
+  /** 手动/自动触发缩略图重建运行中 */
+  rebuildingThumbs: boolean;
+  /** 最近一次缩略图重建结构化结果 */
+  lastThumbRebuild: ThumbRebuildResult | null;
   /** 自动分类（含导入后后台自动分类与手动触发）运行中状态 */
   autoTagging: boolean;
   /** 自动分类触发来源（import / rescan / manual / heic_recovery） */
@@ -88,12 +99,16 @@ interface LibraryState {
   ) => Promise<BatchTransferResult>;
   setOpFeedback: (feedback: OpFeedback | null) => void;
   clearFeedback: () => void;
+  refreshStaleThumbs: (resetDismiss?: boolean) => Promise<ThumbStaleSummary | null>;
+  rebuildThumbnails: () => Promise<ThumbRebuildResult>;
+  dismissStaleThumbsBanner: () => void;
   openImportModal: () => void;
   closeImportModal: () => void;
   _onProgress: (p: ScanProgress) => void;
   _onComplete: (r: ScanResult) => void;
   _onThumbProgress: (p: ScanProgress) => void;
   _onThumbComplete: (r: ThumbComplete) => void;
+  _onThumbsStaleDetected: (summary: ThumbStaleSummary) => void;
   _onAutoTagStart: (e: AutoTagStartEvent) => void;
   _onAutoTagComplete: (e: AutoTagCompleteEvent) => void;
 }
@@ -131,6 +146,10 @@ export const useLibrary = create<LibraryState>((set, get) => ({
   scanning: false,
   progress: null,
   thumbMaintenance: null,
+  staleThumbs: null,
+  staleThumbsBannerDismissed: false,
+  rebuildingThumbs: false,
+  lastThumbRebuild: null,
   autoTagging: false,
   autoTagTrigger: null,
   lastScan: null,
@@ -151,6 +170,8 @@ export const useLibrary = create<LibraryState>((set, get) => ({
       initialized: true,
     });
     await get().refresh();
+    // 启动后异步检测陈旧缩略图（不阻塞首屏渲染）
+    void get().refreshStaleThumbs();
   },
 
   startScan: async (path) => get().importFolder(path),
@@ -403,6 +424,48 @@ export const useLibrary = create<LibraryState>((set, get) => ({
   setOpFeedback: (opFeedback) => set({ opFeedback }),
 
   clearFeedback: () => set({ lastScan: null, scanError: null, opFeedback: null }),
+
+  refreshStaleThumbs: async (resetDismiss = false) => {
+    try {
+      const summary = await api.inspectStaleThumbnails();
+      set((s) => ({
+        staleThumbs: summary,
+        staleThumbsBannerDismissed:
+          resetDismiss || summary.stale_count === 0
+            ? false
+            : s.staleThumbs &&
+                (s.staleThumbs.stale_count !== summary.stale_count ||
+                  s.staleThumbs.missing_source_count !== summary.missing_source_count)
+              ? false
+              : s.staleThumbsBannerDismissed,
+      }));
+      return summary;
+    } catch {
+      return null;
+    }
+  },
+
+  rebuildThumbnails: async () => {
+    set({ rebuildingThumbs: true, lastThumbRebuild: null });
+    try {
+      const result = await api.rebuildThumbnails();
+      set({
+        rebuildingThumbs: false,
+        thumbMaintenance: null,
+        lastThumbRebuild: result,
+        opFeedback: formatThumbRebuildFeedback(result),
+      });
+      await get().refresh();
+      await get().refreshStaleThumbs(false);
+      return result;
+    } catch (err) {
+      set({ rebuildingThumbs: false, thumbMaintenance: null });
+      throw err;
+    }
+  },
+
+  dismissStaleThumbsBanner: () => set({ staleThumbsBannerDismissed: true }),
+
   openImportModal: () => set({ importModalOpen: true }),
   closeImportModal: () => set({ importModalOpen: false }),
 
@@ -415,6 +478,7 @@ export const useLibrary = create<LibraryState>((set, get) => ({
       scanError: lastScan.error ?? null,
     });
     void get().refresh();
+    void get().refreshStaleThumbs(true);
   },
   _onThumbProgress: (thumbMaintenance) => {
     set({ thumbMaintenance });
@@ -429,9 +493,27 @@ export const useLibrary = create<LibraryState>((set, get) => ({
         });
     }
   },
-  _onThumbComplete: () => {
-    set({ thumbMaintenance: null });
+  _onThumbComplete: (result) => {
+    set({
+      thumbMaintenance: null,
+      rebuildingThumbs: false,
+      lastThumbRebuild: result,
+    });
     void get().refresh();
+    void get().refreshStaleThumbs(false);
+  },
+  _onThumbsStaleDetected: (summary) => {
+    set((s) => ({
+      staleThumbs: summary,
+      staleThumbsBannerDismissed:
+        summary.stale_count === 0
+          ? false
+          : s.staleThumbs &&
+              (s.staleThumbs.stale_count !== summary.stale_count ||
+                s.staleThumbs.missing_source_count !== summary.missing_source_count)
+            ? false
+            : s.staleThumbsBannerDismissed,
+    }));
   },
   _onAutoTagStart: (event) => {
     set({ autoTagging: true, autoTagTrigger: event.trigger });
@@ -464,24 +546,38 @@ export const useLibrary = create<LibraryState>((set, get) => ({
   },
 }));
 
-/** 在 App 挂载时调用一次：初始化 + 订阅扫描、缩略图恢复与自动分类事件 */
+/** 在 App 挂载时调用一次：初始化 + 订阅扫描、缩略图恢复、可用性校验与自动分类事件 */
 export async function bootstrapLibrary(): Promise<() => void> {
-  const [unProg, unDone, unThumbProg, unThumbDone, unAutoTagStart, unAutoTagDone] =
-    await Promise.all([
-      api.onScanProgress((p) => useLibrary.getState()._onProgress(p)),
-      api.onScanComplete((r) => useLibrary.getState()._onComplete(r)),
-      api.onThumbsProgress((p) => useLibrary.getState()._onThumbProgress(p)),
-      api.onThumbsComplete((r) => useLibrary.getState()._onThumbComplete(r)),
-      api.onAutoTagStart((e) => useLibrary.getState()._onAutoTagStart(e)),
-      api.onAutoTagComplete((e) => useLibrary.getState()._onAutoTagComplete(e)),
-    ]);
+  const [
+    unProg,
+    unDone,
+    unThumbProg,
+    unThumbDone,
+    unThumbStale,
+    unAutoTagStart,
+    unAutoTagDone,
+    unAvailUpdated,
+  ] = await Promise.all([
+    api.onScanProgress((p) => useLibrary.getState()._onProgress(p)),
+    api.onScanComplete((r) => useLibrary.getState()._onComplete(r)),
+    api.onThumbsProgress((p) => useLibrary.getState()._onThumbProgress(p)),
+    api.onThumbsComplete((r) => useLibrary.getState()._onThumbComplete(r)),
+    api.onThumbsStaleDetected((s) => useLibrary.getState()._onThumbsStaleDetected(s)),
+    api.onAutoTagStart((e) => useLibrary.getState()._onAutoTagStart(e)),
+    api.onAutoTagComplete((e) => useLibrary.getState()._onAutoTagComplete(e)),
+    api.onLibraryAvailabilityUpdated(() => {
+      void useLibrary.getState().refresh();
+    }),
+  ]);
   await useLibrary.getState().init();
   return () => {
     unProg();
     unDone();
     unThumbProg();
     unThumbDone();
+    unThumbStale();
     unAutoTagStart();
     unAutoTagDone();
+    unAvailUpdated();
   };
 }

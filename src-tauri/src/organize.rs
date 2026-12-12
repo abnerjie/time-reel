@@ -28,6 +28,7 @@ static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAX_PREVIEW_FOLDERS: usize = 60;
 const MAX_PREVIEW_SAMPLES: usize = 40;
+const MAX_MISSING_SAMPLES: usize = 10;
 const MAX_REPORT_FAILURES: usize = 50;
 
 pub const SUPPORTED_PLACEHOLDERS: &[&str] = &[
@@ -36,11 +37,12 @@ pub const SUPPORTED_PLACEHOLDERS: &[&str] = &[
 
 // ───────────────────────── 公共文件状态与路径安全原语 ─────────────────────────
 
-/// 区分“文件确实不存在（NotFound）”与“权限/磁盘离线等其他 I/O 异常”
+/// 区分“文件确实不存在（NotFound）”、“无权限访问（PermissionDenied）”与“磁盘离线等其他 I/O 异常”
 #[derive(Debug)]
 pub enum FilePresence {
     Exists,
     Missing,
+    PermissionDenied(String),
     Error(String),
 }
 
@@ -48,7 +50,25 @@ pub fn check_file_presence(path: &Path) -> FilePresence {
     match fs::symlink_metadata(path) {
         Ok(_) => FilePresence::Exists,
         Err(e) if e.kind() == io::ErrorKind::NotFound => FilePresence::Missing,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            FilePresence::PermissionDenied(format!("无权限访问文件：{e}"))
+        }
         Err(e) => FilePresence::Error(format!("无法访问文件：{e}")),
+    }
+}
+
+/// 校验源文件存在且具备读取权限（在 Unix/Windows 上补充探测 `File::open`，准确识别无权限文件）
+pub fn check_source_readable(path: &Path) -> FilePresence {
+    match check_file_presence(path) {
+        FilePresence::Exists => match fs::File::open(path) {
+            Ok(_) => FilePresence::Exists,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => FilePresence::Missing,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                FilePresence::PermissionDenied(format!("无权限读取源文件：{e}"))
+            }
+            Err(e) => FilePresence::Error(format!("无法读取源文件：{e}")),
+        },
+        other => other,
     }
 }
 
@@ -216,7 +236,7 @@ pub fn pick_non_conflicting_dest(
         match check_file_presence(&dest) {
             FilePresence::Missing => return Ok((dest, candidate, true)),
             FilePresence::Exists => continue,
-            FilePresence::Error(e) => return Err(e),
+            FilePresence::PermissionDenied(e) | FilePresence::Error(e) => return Err(e),
         }
     }
     Err(format!("无法为「{file_name}」生成不冲突的新文件名"))
@@ -1025,6 +1045,7 @@ pub enum PlannedSkipKind {
     Video,
     DecodeFailed,
     Missing,
+    PermissionDenied,
     SamePath,
     ConflictSkip,
 }
@@ -1093,6 +1114,7 @@ pub fn plan_organize_export(
     let mut reserved_by_dir: HashMap<String, HashSet<String>> = HashMap::new();
     let mut folder_stats: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     let mut sample_items: Vec<OrganizeItemPreview> = Vec::new();
+    let mut missing_samples: Vec<PhotoOpFailure> = Vec::new();
 
     for photo in photos {
         let src = PathBuf::from(&photo.file_path);
@@ -1169,12 +1191,20 @@ pub fn plan_organize_export(
             continue;
         }
 
-        // 3. 原文件存在性检查
-        let disk_size = match check_file_presence(&src) {
+        // 3. 原文件存在性与读取权限检查
+        let disk_size = match check_source_readable(&src) {
             FilePresence::Exists => fs::metadata(&src).map(|m| m.len()).unwrap_or(fallback_size),
             FilePresence::Missing => {
                 skip_breakdown.missing += 1;
-                let reason = "原文件已丢失，磁盘上找不到该文件".to_string();
+                let reason = "源文件缺失，磁盘上找不到该文件（可能被移动、改名或删除）".to_string();
+                if missing_samples.len() < MAX_MISSING_SAMPLES {
+                    missing_samples.push(PhotoOpFailure {
+                        photo_id: photo.id,
+                        file_name: file_name.clone(),
+                        file_path: photo.file_path.clone(),
+                        reason: reason.clone(),
+                    });
+                }
                 let entry = PlannedExportEntry {
                     photo_id: photo.id,
                     src_path: src,
@@ -1201,8 +1231,44 @@ pub fn plan_organize_export(
                 entries.push(entry);
                 continue;
             }
+            FilePresence::PermissionDenied(reason) => {
+                skip_breakdown.permission_denied += 1;
+                let entry = PlannedExportEntry {
+                    photo_id: photo.id,
+                    src_path: src,
+                    file_name: file_name.clone(),
+                    relative_dir: rel_dir,
+                    dest_path: direct_dest,
+                    final_file_name: file_name.clone(),
+                    action: PlannedAction::Skip(PlannedSkipKind::PermissionDenied),
+                    conflict: false,
+                    skip_reason: Some(reason.clone()),
+                    file_size: fallback_size,
+                };
+                if sample_items.len() < MAX_PREVIEW_SAMPLES {
+                    sample_items.push(OrganizeItemPreview {
+                        photo_id: photo.id,
+                        file_name,
+                        relative_target: format!("{rel_dir_str}/{}", entry.final_file_name),
+                        action: "skip".into(),
+                        conflict: false,
+                        skip_reason: Some(reason),
+                        file_size: fallback_size,
+                    });
+                }
+                entries.push(entry);
+                continue;
+            }
             FilePresence::Error(reason) => {
                 skip_breakdown.missing += 1;
+                if missing_samples.len() < MAX_MISSING_SAMPLES {
+                    missing_samples.push(PhotoOpFailure {
+                        photo_id: photo.id,
+                        file_name: file_name.clone(),
+                        file_path: photo.file_path.clone(),
+                        reason: reason.clone(),
+                    });
+                }
                 let entry = PlannedExportEntry {
                     photo_id: photo.id,
                     src_path: src,
@@ -1362,11 +1428,7 @@ pub fn plan_organize_export(
         });
     }
 
-    let skipped_count = skip_breakdown.video
-        + skip_breakdown.decode_failed
-        + skip_breakdown.missing
-        + skip_breakdown.same_path
-        + skip_breakdown.conflict_skip;
+    let skipped_count = skip_breakdown.total();
     let folder_count = folder_stats.len();
     let folders = folder_stats
         .into_iter()
@@ -1390,6 +1452,7 @@ pub fn plan_organize_export(
         conflict_count,
         skipped_count,
         skip_breakdown,
+        missing_samples,
         total_bytes,
         folder_count,
         folders,
@@ -1441,6 +1504,8 @@ where
     let mut renamed = 0usize;
     let mut overwritten = 0usize;
     let mut skipped = 0usize;
+    let mut skip_breakdown = OrganizeSkipBreakdown::default();
+    let mut missing_samples: Vec<PhotoOpFailure> = Vec::new();
     let mut failed = 0usize;
     let mut written_bytes = 0u64;
     let mut failures: Vec<PhotoOpFailure> = Vec::new();
@@ -1471,7 +1536,28 @@ where
         let rel_dir_str = path_to_slash_string(&entry.relative_dir);
         let rel_target_display = format!("{rel_dir_str}/{}", entry.final_file_name);
 
-        if let PlannedAction::Skip(_) = entry.action {
+        if let PlannedAction::Skip(kind) = entry.action {
+            match kind {
+                PlannedSkipKind::Video => skip_breakdown.video += 1,
+                PlannedSkipKind::DecodeFailed => skip_breakdown.decode_failed += 1,
+                PlannedSkipKind::Missing => {
+                    skip_breakdown.missing += 1;
+                    if missing_samples.len() < MAX_MISSING_SAMPLES {
+                        missing_samples.push(PhotoOpFailure {
+                            photo_id: entry.photo_id,
+                            file_name: entry.file_name.clone(),
+                            file_path: entry.src_path.to_string_lossy().into_owned(),
+                            reason: entry
+                                .skip_reason
+                                .clone()
+                                .unwrap_or_else(|| "源文件缺失".into()),
+                        });
+                    }
+                }
+                PlannedSkipKind::PermissionDenied => skip_breakdown.permission_denied += 1,
+                PlannedSkipKind::SamePath => skip_breakdown.same_path += 1,
+                PlannedSkipKind::ConflictSkip => skip_breakdown.conflict_skip += 1,
+            }
             skipped += 1;
             done += 1;
             on_progress(&OrganizeProgress {
@@ -1489,10 +1575,37 @@ where
             continue;
         }
 
-        // 执行前再次校验原文件仍在磁盘上
-        match check_file_presence(&entry.src_path) {
+        // 执行前再次校验原文件仍在磁盘上且可读
+        match check_source_readable(&entry.src_path) {
             FilePresence::Exists => {}
             FilePresence::Missing => {
+                skip_breakdown.missing += 1;
+                if missing_samples.len() < MAX_MISSING_SAMPLES {
+                    missing_samples.push(PhotoOpFailure {
+                        photo_id: entry.photo_id,
+                        file_name: entry.file_name.clone(),
+                        file_path: entry.src_path.to_string_lossy().into_owned(),
+                        reason: "源文件缺失，磁盘上找不到该文件".into(),
+                    });
+                }
+                skipped += 1;
+                done += 1;
+                on_progress(&OrganizeProgress {
+                    phase: "running".into(),
+                    mode: plan.mode,
+                    total,
+                    done,
+                    succeeded,
+                    skipped,
+                    failed,
+                    written_bytes,
+                    current_file: entry.file_name.clone(),
+                    current_target: rel_target_display,
+                });
+                continue;
+            }
+            FilePresence::PermissionDenied(_) => {
+                skip_breakdown.permission_denied += 1;
                 skipped += 1;
                 done += 1;
                 on_progress(&OrganizeProgress {
@@ -1601,7 +1714,11 @@ where
                             current_target: format!("{rel_dir_str}/{final_name}"),
                         });
                     }
-                    SingleExecOutcome::Skipped => {
+                    SingleExecOutcome::Skipped(kind) => {
+                        match kind {
+                            PlannedSkipKind::SamePath => skip_breakdown.same_path += 1,
+                            _ => skip_breakdown.conflict_skip += 1,
+                        }
                         skipped += 1;
                         done += 1;
                         on_progress(&OrganizeProgress {
@@ -1714,7 +1831,11 @@ where
                             }
                         }
                     }
-                    SingleMoveStagedOutcome::Skipped => {
+                    SingleMoveStagedOutcome::Skipped(kind) => {
+                        match kind {
+                            PlannedSkipKind::SamePath => skip_breakdown.same_path += 1,
+                            _ => skip_breakdown.conflict_skip += 1,
+                        }
                         skipped += 1;
                         done += 1;
                         on_progress(&OrganizeProgress {
@@ -1781,6 +1902,8 @@ where
         renamed,
         overwritten,
         skipped,
+        skip_breakdown,
+        missing_samples,
         failed,
         written_bytes,
         elapsed_ms: started.elapsed().as_millis(),
@@ -1796,7 +1919,7 @@ enum SingleExecOutcome {
         was_overwritten: bool,
         final_name: String,
     },
-    Skipped,
+    Skipped(PlannedSkipKind),
     Failed(String),
 }
 
@@ -1809,7 +1932,7 @@ fn execute_single_copy(
 ) -> SingleExecOutcome {
     let direct_dest = dest_dir.join(file_name);
     if is_same_path(src, &direct_dest) {
-        return SingleExecOutcome::Skipped;
+        return SingleExecOutcome::Skipped(PlannedSkipKind::SamePath);
     }
 
     if policy == ConflictPolicy::Overwrite {
@@ -1835,7 +1958,7 @@ fn execute_single_copy(
                 if reserved.contains(&key)
                     || !matches!(check_file_presence(&direct_dest), FilePresence::Missing)
                 {
-                    return SingleExecOutcome::Skipped;
+                    return SingleExecOutcome::Skipped(PlannedSkipKind::ConflictSkip);
                 }
                 (direct_dest.clone(), file_name.to_string(), false)
             }
@@ -1859,7 +1982,7 @@ fn execute_single_copy(
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 if policy == ConflictPolicy::Skip {
-                    return SingleExecOutcome::Skipped;
+                    return SingleExecOutcome::Skipped(PlannedSkipKind::ConflictSkip);
                 }
                 continue;
             }
@@ -1877,7 +2000,7 @@ enum SingleMoveStagedOutcome {
         was_renamed: bool,
         was_overwritten: bool,
     },
-    Skipped,
+    Skipped(PlannedSkipKind),
     Failed(String),
 }
 
@@ -1891,7 +2014,7 @@ fn execute_single_move_staged(
 ) -> SingleMoveStagedOutcome {
     let direct_dest = dest_dir.join(file_name);
     if is_same_path(src, &direct_dest) {
-        return SingleMoveStagedOutcome::Skipped;
+        return SingleMoveStagedOutcome::Skipped(PlannedSkipKind::SamePath);
     }
 
     if policy == ConflictPolicy::Overwrite {
@@ -1917,7 +2040,7 @@ fn execute_single_move_staged(
                 if reserved.contains(&key)
                     || !matches!(check_file_presence(&direct_dest), FilePresence::Missing)
                 {
-                    return SingleMoveStagedOutcome::Skipped;
+                    return SingleMoveStagedOutcome::Skipped(PlannedSkipKind::ConflictSkip);
                 }
                 (direct_dest.clone(), file_name.to_string(), false)
             }
@@ -1945,7 +2068,7 @@ fn execute_single_move_staged(
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 if policy == ConflictPolicy::Skip {
-                    return SingleMoveStagedOutcome::Skipped;
+                    return SingleMoveStagedOutcome::Skipped(PlannedSkipKind::ConflictSkip);
                 }
                 continue;
             }

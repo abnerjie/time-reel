@@ -18,13 +18,17 @@ use crate::heic;
 use crate::models::{
     AutoTagCompleteEvent, AutoTagReport, AutoTagStartEvent, BatchFavoriteResult,
     BatchTransferResult, BatchTrashResult, ClipboardCopyResult, ConflictPolicy, FaceScanProgress,
-    FaceScanReport, FaceScanStatus, LibraryFolder, LibraryStats, OrganizePreview,
-    OrganizeProgress, OrganizeRequest, PersonSummary, PhotoDetail, PhotoOpFailure, PhotoSummary,
-    PlacesOverview, ScanProgress, ScanResult, TagWithCount, TransferPreflight, TransferredPhoto,
+    FaceScanReport, FaceScanStatus, LibraryAvailabilityReport, LibraryFolder, LibraryHealthSummary,
+    LibraryStats, OfflinePhotoExportReport, OrganizePreview, OrganizeProgress, OrganizeRequest,
+    PersonSummary, PhotoDetail, PhotoOpFailure, PhotoSummary, PlacesOverview, RelocateApplyReport,
+    RelocateMissingSample, RelocatePreview, ScanProgress, ScanResult, TagWithCount,
+    ThumbRebuildResult, ThumbStaleSummary, TransferPreflight, TransferredPhoto,
 };
 use crate::ops;
 use crate::organize::{self, ExecuteOptions, OrganizeExportCoordinator};
+use crate::relocate;
 use crate::scanner;
+use crate::thumbs;
 use crate::search::{
     self, ParsedSearchQuery, PersonAlias, SearchEngine, SearchRequest, SearchResponse,
     SearchSuggestions, SemanticIndexCoordinator, SemanticIndexProgress, SemanticIndexReport,
@@ -153,10 +157,26 @@ struct ThumbProgress {
     current: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct ThumbComplete {
-    rebuilt: usize,
-    failed: usize,
+/// 在后台异步执行一次缩略图陈旧检测并向前端推送 `thumbs://stale-detected`（非阻塞、不弹原生窗）
+pub(crate) fn spawn_stale_thumb_check(app: AppHandle, pool: SqlitePool) {
+    tauri::async_runtime::spawn(async move {
+        match thumbs::inspect_stale_thumbnails(&pool).await {
+            Ok(inspection) => {
+                if inspection.summary.stale_count > 0 {
+                    tracing::info!(
+                        "检测到陈旧缩略图: stale={}, rebuildable={}, missing_source={}",
+                        inspection.summary.stale_count,
+                        inspection.summary.rebuildable_count,
+                        inspection.summary.missing_source_count
+                    );
+                }
+                let _ = app.emit("thumbs://stale-detected", inspection.summary);
+            }
+            Err(e) => {
+                tracing::warn!("检测陈旧缩略图失败（不影响正常使用）: {e:#}");
+            }
+        }
+    });
 }
 
 /// 判断库中记录的 `thumb_version` 是否已达到当前 `THUMB_VERSION`
@@ -221,8 +241,8 @@ async fn start_single_folder_scan(
     tauri::async_runtime::spawn(async move {
         let guard = ScanGuard(lock2);
 
-        let (existing_hashes, existing_paths) =
-            match db::list_existing_hashes_and_paths(&pool).await {
+        let (existing_by_hash, existing_paths) =
+            match db::list_existing_hash_path_map(&pool).await {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = app.emit(
@@ -240,10 +260,10 @@ async fn start_single_folder_scan(
         let root_clone = root.clone();
         let outcome = tauri::async_runtime::spawn_blocking(move || {
             let thumbs_dir = app_data.join("thumbs");
-            scanner::scan_dir_with_paths(
+            scanner::scan_dir_with_index(
                 &root_clone,
                 &thumbs_dir,
-                &existing_hashes,
+                &existing_by_hash,
                 &existing_paths,
                 move |p: ScanProgress| {
                     let _ = app2.emit("scan://progress", p);
@@ -291,7 +311,8 @@ async fn start_single_folder_scan(
 
         let r = &mut outcome.result;
         r.folder_path = Some(normalized.clone());
-        let total_recognized = r.imported + r.skipped_duplicate + r.unsupported + r.failed;
+        let total_recognized =
+            r.imported + r.skipped_duplicate + r.suspected_moved + r.unsupported + r.failed;
 
         if total_recognized > 0 || was_registered {
             if let Err(e) =
@@ -315,6 +336,11 @@ async fn start_single_folder_scan(
             r.notice = Some(
                 "该文件夹为空或未找到支持的图片文件（支持 JPG、PNG、WebP、TIFF、HEIC）".into(),
             );
+        } else if r.suspected_moved > 0 {
+            r.notice = Some(format!(
+                "发现 {} 张疑似已移动的照片（原路径已失效），请前往「设置 → 照片库健康检查」预览并修复路径",
+                r.suspected_moved
+            ));
         } else if outcome.unreadable_entries > 0 {
             r.notice = Some(format!(
                 "部分内容无权限读取，已跳过 {} 个条目",
@@ -340,9 +366,10 @@ async fn start_single_folder_scan(
             tracing::warn!("解码失败，已跳过: {f}");
         }
         let has_error = outcome.result.error.is_some();
-        // 先释放 ScanLock 并通知前端导入完成，使界面立即可用；再在后台异步执行自动分类
+        // 先释放 ScanLock 并通知前端导入完成，使界面立即可用；再在后台异步执行陈旧缩略图检测与自动分类
         drop(guard);
         let _ = app.emit("scan://complete", outcome.result);
+        spawn_stale_thumb_check(app.clone(), pool.clone());
 
         if !has_error
             && (inserted_count > 0 || db::needs_initial_auto_tag(&pool).await.unwrap_or(false))
@@ -404,8 +431,8 @@ pub async fn rescan_all_folders(
         let guard = ScanGuard(lock2);
         let started = std::time::Instant::now();
 
-        let (mut existing_hashes, mut existing_paths) =
-            match db::list_existing_hashes_and_paths(&pool).await {
+        let (mut existing_by_hash, mut existing_paths) =
+            match db::list_existing_hash_path_map(&pool).await {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = app.emit(
@@ -423,11 +450,13 @@ pub async fn rescan_all_folders(
             failed: 0,
             elapsed_ms: 0,
             video_skipped: 0,
+            suspected_moved: 0,
             total_files: 0,
             folder_path: None,
             error: None,
             notice: None,
         };
+        let mut seen_moved_hashes: HashSet<String> = HashSet::new();
         let mut inaccessible: Vec<String> = Vec::new();
         let mut total_unreadable_entries = 0usize;
         let mut any_heic_codec_unavailable = false;
@@ -444,7 +473,7 @@ pub async fn rescan_all_folders(
 
             let app2 = app.clone();
             let thumbs_dir = app_data.join("thumbs");
-            let hashes_snapshot = existing_hashes.clone();
+            let index_snapshot = existing_by_hash.clone();
             let paths_snapshot = existing_paths.clone();
             let prefix = if folder_total > 1 {
                 format!("[{}/{}] ", idx + 1, folder_total)
@@ -453,10 +482,10 @@ pub async fn rescan_all_folders(
             };
 
             let outcome = tauri::async_runtime::spawn_blocking(move || {
-                scanner::scan_dir_with_paths(
+                scanner::scan_dir_with_index(
                     &root,
                     &thumbs_dir,
-                    &hashes_snapshot,
+                    &index_snapshot,
                     &paths_snapshot,
                     move |mut p: ScanProgress| {
                         if !prefix.is_empty() {
@@ -492,7 +521,7 @@ pub async fn rescan_all_folders(
                                 outcome.result.imported.saturating_sub(ignored);
                         }
                         for p in &outcome.photos {
-                            existing_hashes.insert(p.content_hash.clone());
+                            existing_by_hash.insert(p.content_hash.clone(), p.file_path.clone());
                             existing_paths.insert(p.file_path.clone());
                         }
                     }
@@ -510,6 +539,12 @@ pub async fn rescan_all_folders(
                 db::upsert_library_folder(&pool, &folder, outcome.video_skipped as i64).await
             {
                 tracing::warn!("更新库目录时间戳失败 {folder}: {e:#}");
+            }
+
+            for mv in &outcome.suspected_moves {
+                if seen_moved_hashes.insert(mv.content_hash.clone()) {
+                    agg.suspected_moved += 1;
+                }
             }
 
             agg.imported += outcome.result.imported;
@@ -533,6 +568,11 @@ pub async fn rescan_all_folders(
                 "有 {} 个历史文件夹不可访问：{}",
                 inaccessible.len(),
                 inaccessible[0]
+            ));
+        } else if agg.suspected_moved > 0 {
+            agg.notice = Some(format!(
+                "发现 {} 张疑似已移动的照片（原路径已失效），请前往「设置 → 照片库健康检查」预览并修复路径",
+                agg.suspected_moved
             ));
         } else if total_unreadable_entries > 0 {
             agg.notice = Some(format!(
@@ -563,6 +603,7 @@ pub async fn rescan_all_folders(
         let has_error = agg.error.is_some();
         drop(guard);
         let _ = app.emit("scan://complete", agg);
+        spawn_stale_thumb_check(app.clone(), pool.clone());
 
         if !has_error
             && (total_inserted > 0 || db::needs_initial_auto_tag(&pool).await.unwrap_or(false))
@@ -591,6 +632,7 @@ fn err_result(folder_path: Option<String>, msg: String) -> ScanResult {
         failed: 1,
         elapsed_ms: 0,
         video_skipped: 0,
+        suspected_moved: 0,
         total_files: 0,
         folder_path,
         error: Some(msg),
@@ -598,74 +640,49 @@ fn err_result(folder_path: Option<String>, msg: String) -> ScanResult {
     }
 }
 
-/// 批量重建库中所有可解码照片的缩略图/预览图，返回 (重建成功数, 失败数)
-pub async fn run_thumb_rebuild(app: AppHandle, pool: SqlitePool) -> Result<(usize, usize), String> {
+/// 检测全库缩略图陈旧情况（不依赖全局 thumb_version，按版本后缀 + 实际像素长边双重判定）
+#[tauri::command]
+pub async fn inspect_stale_thumbnails(
+    state: State<'_, AppState>,
+) -> Result<ThumbStaleSummary, String> {
+    thumbs::inspect_stale_thumbnails(&state.pool)
+        .await
+        .map(|ins| ins.summary)
+        .map_err(|e| format!("检测缩略图状态失败：{e}"))
+}
+
+/// 按陈旧判定批量重建缩略图/预览图（即使全局 `thumb_version` 已达标也会处理 stale 项），
+/// 返回结构化 `{ rebuilt, failed, still_stale, missing_source, ... }`。
+pub async fn run_thumb_rebuild(
+    app: AppHandle,
+    pool: SqlitePool,
+) -> Result<ThumbRebuildResult, String> {
     let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let thumbs_dir = app_data.join("thumbs");
+    let app_for_progress = app.clone();
 
-    let jobs = db::list_thumb_jobs(&pool)
-        .await
-        .map_err(|e| e.to_string())?;
-    let total = jobs.len();
-    let mut rebuilt = 0usize;
-    let mut failed = 0usize;
+    let result = thumbs::rebuild_stale_thumbnails(&pool, &thumbs_dir, move |p: ScanProgress| {
+        let _ = app_for_progress.emit("thumbs://progress", p);
+    })
+    .await
+    .map_err(|e| format!("重建缩略图失败：{e}"))?;
 
-    for (i, job) in jobs.into_iter().enumerate() {
-        let current = Path::new(&job.file_path)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| job.file_path.clone());
-
-        let file_path = PathBuf::from(&job.file_path);
-        let thumbs_dir_clone = thumbs_dir.clone();
-        let content_hash = job.content_hash.clone();
-
-        let res = tauri::async_runtime::spawn_blocking(move || {
-            scanner::regenerate_thumbs(&file_path, &thumbs_dir_clone, &content_hash)
-        })
-        .await;
-
-        match res {
-            Ok(Ok((thumb, preview))) => {
-                match db::update_thumb_paths(&pool, job.id, &thumb, &preview).await {
-                    Ok(()) => rebuilt += 1,
-                    Err(e) => {
-                        tracing::warn!("更新缩略图路径失败 id={}: {e:#}", job.id);
-                        failed += 1;
-                    }
-                }
-            }
-            Ok(Err(e)) => {
-                tracing::warn!("重建缩略图失败 {}: {e:#}", job.file_path);
-                failed += 1;
-            }
-            Err(e) => {
-                tracing::warn!("重建缩略图任务异常 {}: {e}", job.file_path);
-                failed += 1;
-            }
-        }
-
-        let _ = app.emit(
-            "thumbs://progress",
-            ThumbProgress {
-                total,
-                done: i + 1,
-                current,
-            },
-        );
+    let _ = app.emit("thumbs://complete", result.clone());
+    if let Ok(after) = thumbs::inspect_stale_thumbnails(&pool).await {
+        let _ = app.emit("thumbs://stale-detected", after.summary);
     }
 
-    db::set_setting(&pool, "thumb_version", &scanner::THUMB_VERSION.to_string())
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let _ = app.emit("thumbs://complete", ThumbComplete { rebuilt, failed });
     tracing::info!(
-        "缩略图重建完成: rebuilt={rebuilt}, failed={failed}, version={}",
+        "缩略图重建完成: rebuilt={}, failed={}, still_stale={}, missing_source={}, cleaned_old_files={}, version={}",
+        result.rebuilt,
+        result.failed,
+        result.still_stale,
+        result.missing_source,
+        result.cleaned_old_files,
         scanner::THUMB_VERSION
     );
 
-    Ok((rebuilt, failed))
+    Ok(result)
 }
 
 /// 批量自动恢复库中历史标记为 `unsupported` 的 HEIC/HEIF 照片：
@@ -753,9 +770,13 @@ pub async fn run_heic_recovery(app: AppHandle, pool: SqlitePool) -> Result<(usiz
 
     let _ = app.emit(
         "thumbs://complete",
-        ThumbComplete {
+        ThumbRebuildResult {
             rebuilt: recovered_count,
             failed: failed_count,
+            still_stale: 0,
+            missing_source: 0,
+            cleaned_old_files: 0,
+            failures: Vec::new(),
         },
     );
     tracing::info!(
@@ -770,40 +791,31 @@ pub async fn rebuild_thumbnails(
     app: AppHandle,
     state: State<'_, AppState>,
     lock: State<'_, ScanLock>,
-) -> Result<(), String> {
+) -> Result<ThumbRebuildResult, String> {
     if lock.0.swap(true, Ordering::SeqCst) {
-        return Err("已有任务进行中".into());
+        return Err("已有扫描或重建任务进行中，请稍候".into());
     }
-    let guard = ScanGuard::new(lock.0.clone());
-
-    let ver = db::get_setting(&state.pool, "thumb_version")
-        .await
-        .map_err(|e| e.to_string())?;
-    let need_version_rebuild = !is_thumb_version_current(ver.as_deref());
-    let pending_heic = db::list_recoverable_heic_jobs(&state.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-    let need_heic_recovery = !pending_heic.is_empty() && heic::is_codec_available();
-    if !need_version_rebuild && !need_heic_recovery {
-        return Ok(());
-    }
+    let _guard = ScanGuard::new(lock.0.clone());
 
     let pool = state.pool.clone();
-    tauri::async_runtime::spawn(async move {
-        let _guard = guard;
-        if need_version_rebuild {
-            if let Err(e) = run_thumb_rebuild(app.clone(), pool.clone()).await {
-                tracing::warn!("缩略图重建失败: {e}");
+    let mut result = run_thumb_rebuild(app.clone(), pool.clone()).await?;
+
+    let pending_heic = db::list_recoverable_heic_jobs(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !pending_heic.is_empty() && heic::is_codec_available() {
+        match run_heic_recovery(app, pool).await {
+            Ok((recovered, heic_failed)) => {
+                result.rebuilt += recovered;
+                result.failed += heic_failed;
             }
-        }
-        if need_heic_recovery {
-            if let Err(e) = run_heic_recovery(app, pool).await {
+            Err(e) => {
                 tracing::warn!("历史 HEIC 自动恢复失败: {e}");
             }
         }
-    });
+    }
 
-    Ok(())
+    Ok(result)
 }
 
 #[tauri::command]
@@ -871,7 +883,7 @@ pub async fn open_photo_file(
         ops::FilePresence::Missing => {
             return Err(format!("原文件不存在（可能已被移动或删除）：{}", rec.file_path));
         }
-        ops::FilePresence::Error(reason) => {
+        ops::FilePresence::PermissionDenied(reason) | ops::FilePresence::Error(reason) => {
             return Err(format!("无法访问原文件 {}：{reason}", rec.file_path));
         }
     }
@@ -902,7 +914,7 @@ pub async fn reveal_photo_in_folder(
         ops::FilePresence::Missing => {
             return Err(format!("原文件不存在（可能已被移动或删除）：{}", rec.file_path));
         }
-        ops::FilePresence::Error(reason) => {
+        ops::FilePresence::PermissionDenied(reason) | ops::FilePresence::Error(reason) => {
             return Err(format!("无法访问原文件 {}：{reason}", rec.file_path));
         }
     }
@@ -1437,9 +1449,13 @@ pub async fn photos_by_person(
     limit: i64,
     state: State<'_, AppState>,
 ) -> Result<Vec<PhotoSummary>, String> {
-    face_db::photos_by_person(&state.pool, person_id, offset, limit)
+    let mut photos = face_db::photos_by_person(&state.pool, person_id, offset, limit)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Err(e) = db::hydrate_photo_file_statuses(&state.pool, &mut photos).await {
+        tracing::warn!("回填人物照片离线状态失败（不影响展示）: {e:#}");
+    }
+    Ok(photos)
 }
 
 /// 人物改名（空串清除名字）；同步「人物:名字」标签。名字与其他人物重复时报错并提示合并
@@ -1903,6 +1919,8 @@ pub async fn start_organize_export(
                 renamed: 0,
                 overwritten: 0,
                 skipped: 0,
+                skip_breakdown: Default::default(),
+                missing_samples: Vec::new(),
                 failed: 0,
                 written_bytes: 0,
                 elapsed_ms: 0,
@@ -1947,4 +1965,79 @@ pub async fn open_directory_in_explorer(path: String, app: AppHandle) -> Result<
     app.opener()
         .open_path(valid.to_string_lossy().as_ref(), None::<&str>)
         .map_err(|e| format!("无法打开文件夹：{e}"))
+}
+
+// ───────────────────────── 照片库健康检查与自动重定位 ─────────────────────────
+
+/// 读取照片库当前可用性摘要（纯 DB 读取，用于设置页卡片初始化）
+#[tauri::command]
+pub async fn get_library_health_summary(
+    state: State<'_, AppState>,
+) -> Result<LibraryHealthSummary, String> {
+    relocate::get_library_health_summary(&state.pool)
+        .await
+        .map_err(|e| format!("读取照片库健康状态失败：{e}"))
+}
+
+/// 轻量校验全库原文件可用性（仅 `stat`，不读内容，绝不删除记录）
+#[tauri::command]
+pub async fn verify_library_availability(
+    state: State<'_, AppState>,
+) -> Result<LibraryAvailabilityReport, String> {
+    relocate::verify_library_availability(&state.pool)
+        .await
+        .map_err(|e| format!("检查原文件可用性失败：{e}"))
+}
+
+/// 自动重定位 Dry-run 预览（递归库根，size 快筛 + BLAKE3 匹配，只读不改库不改盘）
+#[tauri::command]
+pub async fn preview_relocate_missing(
+    state: State<'_, AppState>,
+) -> Result<RelocatePreview, String> {
+    relocate::preview_relocate_missing(&state.pool)
+        .await
+        .map_err(|e| format!("预览路径修复失败：{e}"))
+}
+
+/// 执行自动重定位（仅更新唯一 BLAKE3 匹配项，多义项保持待确认、找不到项标为 offline 绝不删除，并同步 FTS 索引）
+#[tauri::command]
+pub async fn apply_relocate_missing(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RelocateApplyReport, String> {
+    let report = relocate::apply_relocate_missing(&state.pool)
+        .await
+        .map_err(|e| format!("执行路径修复失败：{e}"))?;
+    if !report.updated_ids.is_empty() {
+        if let Err(e) = search::sync_photos_fts(&state.pool, Some(&report.updated_ids)).await {
+            tracing::warn!("重定位后刷新 FTS 全量字段失败（不影响主库路径）: {e:#}");
+        }
+    }
+    spawn_stale_thumb_check(app, state.pool.clone());
+    Ok(report)
+}
+
+/// 列出所有标记为离线的照片记录
+#[tauri::command]
+pub async fn list_offline_photos(
+    state: State<'_, AppState>,
+) -> Result<Vec<RelocateMissingSample>, String> {
+    relocate::list_offline_photos(&state.pool)
+        .await
+        .map_err(|e| format!("查询离线照片清单失败：{e}"))
+}
+
+/// 将离线照片记录导出为 UTF-8（含 BOM）CSV 清单
+#[tauri::command]
+pub async fn export_offline_photos_list(
+    target_path: String,
+    state: State<'_, AppState>,
+) -> Result<OfflinePhotoExportReport, String> {
+    let trimmed = target_path.trim();
+    if trimmed.is_empty() {
+        return Err("请选择有效的清单导出路径".into());
+    }
+    relocate::export_offline_photos_csv(&state.pool, Path::new(trimmed))
+        .await
+        .map_err(|e| format!("导出离线清单失败：{e}"))
 }

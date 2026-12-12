@@ -195,7 +195,7 @@ pub async fn list_photos(
 ) -> anyhow::Result<Vec<PhotoSummary>> {
     let rows = sqlx::query(
         r#"SELECT p.id, p.file_path, p.file_name, p.width, p.height, p.taken_at,
-                  p.thumb_path, p.decode_status,
+                  p.thumb_path, p.decode_status, p.file_status,
                   EXISTS(SELECT 1 FROM favorites f WHERE f.photo_id = p.id) AS is_favorite
            FROM photos p
            ORDER BY p.taken_at DESC NULLS LAST, p.id DESC
@@ -237,7 +237,11 @@ pub async fn get_photo(pool: &SqlitePool, id: i64) -> anyhow::Result<Option<Phot
 
 pub async fn get_stats(pool: &SqlitePool) -> anyhow::Result<LibraryStats> {
     let row = sqlx::query(
-        "SELECT COUNT(*) AS c, MIN(taken_at) AS earliest, MAX(taken_at) AS latest FROM photos",
+        r#"SELECT COUNT(*) AS c,
+                  MIN(taken_at) AS earliest,
+                  MAX(taken_at) AS latest,
+                  COALESCE(SUM(CASE WHEN file_status = 'offline' THEN 1 ELSE 0 END), 0) AS offline_count
+           FROM photos"#,
     )
     .fetch_one(pool)
     .await?;
@@ -259,6 +263,7 @@ pub async fn get_stats(pool: &SqlitePool) -> anyhow::Result<LibraryStats> {
         video_skipped,
         earliest_taken_at: row.get("earliest"),
         latest_taken_at: row.get("latest"),
+        offline_count: row.get("offline_count"),
     })
 }
 
@@ -308,6 +313,54 @@ pub async fn list_existing_hashes_and_paths(
         paths.insert(r.get::<String, _>("file_path"));
     }
     Ok((hashes, paths))
+}
+
+/// 查询库中已有的 `content_hash -> file_path` 映射与 `file_path` 集合，用于扫描时区分真实重复与疑似移动
+pub async fn list_existing_hash_path_map(
+    pool: &SqlitePool,
+) -> anyhow::Result<(HashMap<String, String>, HashSet<String>)> {
+    let rows = sqlx::query("SELECT content_hash, file_path FROM photos")
+        .fetch_all(pool)
+        .await?;
+    let mut by_hash = HashMap::with_capacity(rows.len());
+    let mut paths = HashSet::with_capacity(rows.len());
+    for r in rows {
+        let h: String = r.get("content_hash");
+        let p: String = r.get("file_path");
+        by_hash.insert(h, p.clone());
+        paths.insert(p);
+    }
+    Ok((by_hash, paths))
+}
+
+/// 批量回填 `PhotoSummary.file_status`（供未直接 select `file_status` 的查询如 `face_db::photos_by_person` 补全离线状态）
+pub async fn hydrate_photo_file_statuses(
+    pool: &SqlitePool,
+    photos: &mut [PhotoSummary],
+) -> anyhow::Result<()> {
+    if photos.is_empty() {
+        return Ok(());
+    }
+    let mut status_map: HashMap<i64, String> = HashMap::with_capacity(photos.len());
+    let ids: Vec<i64> = photos.iter().map(|p| p.id).collect();
+    for chunk in ids.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!("SELECT id, file_status FROM photos WHERE id IN ({placeholders})");
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(*id);
+        }
+        let rows = q.fetch_all(pool).await?;
+        for r in rows {
+            status_map.insert(r.get::<i64, _>("id"), r.get::<String, _>("file_status"));
+        }
+    }
+    for p in photos.iter_mut() {
+        if let Some(st) = status_map.get(&p.id) {
+            p.file_status = st.clone();
+        }
+    }
+    Ok(())
 }
 
 /// 列出所有已导入的照片库目录（按首次添加时间正序）
@@ -484,6 +537,7 @@ pub struct ThumbJob {
 }
 
 /// 列出所有可解码照片（decode_status='ok'），用于批量重建缩略图
+#[allow(dead_code)]
 pub async fn list_thumb_jobs(pool: &SqlitePool) -> anyhow::Result<Vec<ThumbJob>> {
     let rows = sqlx::query(
         r#"SELECT id, file_path, content_hash
@@ -586,6 +640,7 @@ pub async fn mark_photo_decode_failed(pool: &SqlitePool, id: i64) -> anyhow::Res
 }
 
 /// 更新单张照片的缩略图与预览图路径
+#[allow(dead_code)]
 pub async fn update_thumb_paths(
     pool: &SqlitePool,
     id: i64,
@@ -739,6 +794,9 @@ pub(crate) fn row_to_summary(r: &sqlx::sqlite::SqliteRow) -> PhotoSummary {
         thumb_path: r.get("thumb_path"),
         decode_status: r.get("decode_status"),
         is_favorite: r.get::<i64, _>("is_favorite") != 0,
+        file_status: r
+            .try_get::<String, _>("file_status")
+            .unwrap_or_else(|_| "ok".to_string()),
     }
 }
 
@@ -777,7 +835,7 @@ pub async fn photos_by_tag(
     let safe_limit = limit.max(0);
     let rows = sqlx::query(
         r#"SELECT p.id, p.file_path, p.file_name, p.width, p.height, p.taken_at,
-                  p.thumb_path, p.decode_status,
+                  p.thumb_path, p.decode_status, p.file_status,
                   EXISTS(SELECT 1 FROM favorites f WHERE f.photo_id = p.id) AS is_favorite
            FROM photos p
            INNER JOIN photo_tags pt ON pt.photo_id = p.id

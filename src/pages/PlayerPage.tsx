@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { useLibrary } from "@/stores/library";
 import { getPhoto, thumbUrl } from "@/services/api";
+import { isPhotoOffline } from "@/utils/libraryHealth";
 import type { PhotoDetail } from "@/types";
 
 interface PlayerLocationState {
@@ -85,6 +86,7 @@ export function PlayerPage() {
   }, [go, navigate]);
 
   const src = detail ? (thumbUrl(detail.preview_path) ?? thumbUrl(detail.thumb_path)) : null;
+  const offline = isPhotoOffline(detail ?? currentSummary);
 
   return (
     <div className="relative flex h-full flex-col bg-black">
@@ -97,7 +99,18 @@ export function PlayerPage() {
           ← 返回 (Esc)
         </button>
         <div className="text-center">
-          <p className="truncate text-sm text-moon">{detail?.file_name ?? "…"}</p>
+          <div className="flex items-center justify-center gap-2">
+            <p className="truncate text-sm text-moon">{detail?.file_name ?? "…"}</p>
+            {offline && (
+              <span
+                data-offline-badge="true"
+                title="原文件离线（路径已失效），当前预览图来自本地缓存"
+                className="shrink-0 rounded-full border border-red-400/50 bg-red-950/85 px-2 py-0.5 text-[10px] font-medium text-red-200"
+              >
+                离线
+              </span>
+            )}
+          </div>
           <p className="font-mono text-[10px] text-gold/70">
             {index >= 0 ? index + 1 : 0} / {scopedIds.length}
           </p>

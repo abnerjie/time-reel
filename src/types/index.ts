@@ -10,6 +10,8 @@ export interface PhotoSummary {
   thumb_path: string | null; // 256px 缩略图绝对路径
   decode_status: "ok" | "unsupported" | "failed";
   is_favorite: boolean;
+  /** 原文件可用性状态：`ok`（存在）| `offline`（路径失效/缺失） */
+  file_status?: "ok" | "offline" | string;
 }
 
 export interface PhotoDetail extends PhotoSummary {
@@ -34,10 +36,34 @@ export interface ScanProgress {
   current: string;
 }
 
-export interface ThumbComplete {
+export interface ThumbStaleSummary {
+  total_checked: number;
+  stale_count: number;
+  rebuildable_count: number;
+  missing_source_count: number;
+  outdated_version_count: number;
+  undersized_count: number;
+  missing_cache_count: number;
+}
+
+export interface ThumbRebuildFailure {
+  photo_id: number;
+  file_name: string;
+  file_path: string;
+  kind: "missing_source" | "decode_failed" | "db_error" | "io_error" | string;
+  reason: string;
+}
+
+export interface ThumbRebuildResult {
   rebuilt: number;
   failed: number;
+  still_stale: number;
+  missing_source: number;
+  cleaned_old_files?: number;
+  failures?: ThumbRebuildFailure[];
 }
+
+export type ThumbComplete = ThumbRebuildResult;
 
 export interface ScanResult {
   imported: number;
@@ -46,6 +72,7 @@ export interface ScanResult {
   failed: number;
   elapsed_ms: number;
   video_skipped?: number;
+  suspected_moved?: number;
   total_files?: number;
   folder_path?: string;
   error?: string;
@@ -65,6 +92,7 @@ export interface LibraryStats {
   video_skipped: number;
   earliest_taken_at: number | null;
   latest_taken_at: number | null;
+  offline_count?: number;
 }
 
 export type ConflictPolicy = "skip" | "overwrite" | "rename";
@@ -500,6 +528,7 @@ export interface OrganizeSkipBreakdown {
   video: number;
   decode_failed: number;
   missing: number;
+  permission_denied?: number;
   same_path: number;
   conflict_skip: number;
 }
@@ -532,6 +561,7 @@ export interface OrganizePreview {
   conflict_count: number;
   skipped_count: number;
   skip_breakdown: OrganizeSkipBreakdown;
+  missing_samples?: PhotoOpFailure[];
   total_bytes: number;
   folder_count: number;
   folders: OrganizeFolderPreview[];
@@ -560,9 +590,91 @@ export interface OrganizeExportReport {
   renamed: number;
   overwritten: number;
   skipped: number;
+  skip_breakdown?: OrganizeSkipBreakdown;
+  missing_samples?: PhotoOpFailure[];
   failed: number;
   written_bytes: number;
   elapsed_ms: number;
   failures: PhotoOpFailure[];
   error?: string | null;
+}
+
+// ───────────────────────── 照片库健康检查与自动重定位 ─────────────────────────
+
+export interface LibraryHealthSummary {
+  total_photos: number;
+  online_count: number;
+  offline_count: number;
+  last_verified_at: number | null;
+}
+
+export interface LibraryAvailabilityReport {
+  total_photos: number;
+  online_count: number;
+  offline_count: number;
+  newly_marked_offline: number;
+  newly_restored_online: number;
+  verified_at: number;
+  elapsed_ms: number;
+}
+
+export interface RelocateMatchSample {
+  photo_id: number;
+  old_path: string;
+  new_path: string;
+  old_file_name: string;
+  new_file_name: string;
+  content_hash: string;
+}
+
+export interface RelocateAmbiguousSample {
+  photo_id: number;
+  old_path: string;
+  file_name: string;
+  content_hash: string;
+  candidate_paths: string[];
+}
+
+export interface RelocateMissingSample {
+  photo_id: number;
+  old_path: string;
+  file_name: string;
+  file_size: number;
+  content_hash: string;
+  taken_at: number | null;
+}
+
+export interface RelocatePreview {
+  total_photos: number;
+  missing_count: number;
+  fixable_count: number;
+  ambiguous_count: number;
+  unfound_count: number;
+  scanned_roots: string[];
+  unreadable_roots: string[];
+  scanned_files: number;
+  hashed_files: number;
+  elapsed_ms: number;
+  fixable_samples: RelocateMatchSample[];
+  ambiguous_samples: RelocateAmbiguousSample[];
+  unfound_samples: RelocateMissingSample[];
+}
+
+export interface RelocateApplyReport {
+  relocated_count: number;
+  ambiguous_count: number;
+  unfound_count: number;
+  marked_offline_count: number;
+  restored_online_count: number;
+  skipped_conflicts: number;
+  updated_ids: number[];
+  elapsed_ms: number;
+  samples: RelocateMatchSample[];
+  ambiguous_samples: RelocateAmbiguousSample[];
+  unfound_samples: RelocateMissingSample[];
+}
+
+export interface OfflinePhotoExportReport {
+  exported_count: number;
+  target_path: string;
 }

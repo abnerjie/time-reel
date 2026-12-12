@@ -1,6 +1,6 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AutoTagCompleteEvent,
   AutoTagReport,
@@ -11,8 +11,11 @@ import type {
   ClipboardCopyResult,
   ConflictPolicy,
   FaceScanStatus,
+  LibraryAvailabilityReport,
   LibraryFolder,
+  LibraryHealthSummary,
   LibraryStats,
+  OfflinePhotoExportReport,
   OrganizeExportReport,
   OrganizePreview,
   OrganizeProgress,
@@ -23,6 +26,9 @@ import type {
   PhotoDetail,
   PhotoSummary,
   PlacesOverview,
+  RelocateApplyReport,
+  RelocateMissingSample,
+  RelocatePreview,
   ScanProgress,
   ScanResult,
   SearchRequest,
@@ -34,6 +40,8 @@ import type {
   SemanticSettingsPatch,
   TagWithCount,
   ThumbComplete,
+  ThumbRebuildResult,
+  ThumbStaleSummary,
   TransferPreflight,
 } from "@/types";
 
@@ -327,6 +335,20 @@ export function onThumbsComplete(cb: (r: ThumbComplete) => void): Promise<Unlist
   return listen<ThumbComplete>("thumbs://complete", (e) => cb(e.payload));
 }
 
+export function inspectStaleThumbnails(): Promise<ThumbStaleSummary> {
+  return invoke("inspect_stale_thumbnails");
+}
+
+export function rebuildThumbnails(): Promise<ThumbRebuildResult> {
+  return invoke("rebuild_thumbnails");
+}
+
+export function onThumbsStaleDetected(
+  cb: (s: ThumbStaleSummary) => void,
+): Promise<UnlistenFn> {
+  return listen<ThumbStaleSummary>("thumbs://stale-detected", (e) => cb(e.payload));
+}
+
 export function onAutoTagStart(cb: (e: AutoTagStartEvent) => void): Promise<UnlistenFn> {
   return listen<AutoTagStartEvent>("autotag://start", (e) => cb(e.payload));
 }
@@ -359,6 +381,52 @@ export function onOrganizeProgress(cb: (p: OrganizeProgress) => void): Promise<U
 
 export function onOrganizeComplete(cb: (r: OrganizeExportReport) => void): Promise<UnlistenFn> {
   return listen<OrganizeExportReport>("organize://complete", (e) => cb(e.payload));
+}
+
+// ───────────────────────── 照片库健康检查与自动重定位 ─────────────────────────
+
+export function getLibraryHealthSummary(): Promise<LibraryHealthSummary> {
+  return invoke("get_library_health_summary");
+}
+
+export function verifyLibraryAvailability(): Promise<LibraryAvailabilityReport> {
+  return invoke("verify_library_availability");
+}
+
+export function previewRelocateMissing(): Promise<RelocatePreview> {
+  return invoke("preview_relocate_missing");
+}
+
+export function applyRelocateMissing(): Promise<RelocateApplyReport> {
+  return invoke("apply_relocate_missing");
+}
+
+export function listOfflinePhotos(): Promise<RelocateMissingSample[]> {
+  return invoke("list_offline_photos");
+}
+
+export function exportOfflinePhotosList(targetPath: string): Promise<OfflinePhotoExportReport> {
+  return invoke("export_offline_photos_list", { targetPath });
+}
+
+export async function pickOfflineManifestSavePath(
+  defaultPath = "time-reel-offline-photos.csv",
+): Promise<string | null> {
+  const selected = await save({
+    title: "导出离线照片清单",
+    defaultPath,
+    filters: [{ name: "CSV 清单", extensions: ["csv"] }],
+  });
+  if (typeof selected === "string" && selected.trim()) {
+    return selected;
+  }
+  return null;
+}
+
+export function onLibraryAvailabilityUpdated(
+  cb: (r: LibraryAvailabilityReport) => void,
+): Promise<UnlistenFn> {
+  return listen<LibraryAvailabilityReport>("library://availability-updated", (e) => cb(e.payload));
 }
 
 /** 本地缩略图路径 → WebView 可加载的 asset:// URL */

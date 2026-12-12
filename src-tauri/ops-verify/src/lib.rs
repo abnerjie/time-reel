@@ -1,11 +1,23 @@
-//! Linux 独立验证入口：直接编译并测试真实 crate 中的 `src-tauri/src/models.rs` 与 `src-tauri/src/organize.rs`
+//! Linux 独立验证入口：直接编译并测试真实 crate 中的 `models.rs`、`organize.rs`、`relocate.rs`、`heic.rs`、`scanner.rs`
 //! 不复制业务代码、不依赖 `tauri` / `webkit2gtk`。
+
+#[path = "../../src/heic.rs"]
+pub mod heic;
 
 #[path = "../../src/models.rs"]
 pub mod models;
 
 #[path = "../../src/organize.rs"]
 pub mod organize;
+
+#[path = "../../src/relocate.rs"]
+pub mod relocate;
+
+#[path = "../../src/scanner.rs"]
+pub mod scanner;
+
+#[path = "../../src/thumbs.rs"]
+pub mod thumbs;
 
 #[cfg(test)]
 mod tests {
@@ -1218,6 +1230,801 @@ mod tests {
                 .join(format!("photo_{pid}.jpg"))
                 .exists());
         }
+
+        pool.close().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    async fn create_migrated_temp_pool(db_path: &Path) -> sqlx::SqlitePool {
+        let opts = SqliteConnectOptions::new()
+            .filename(db_path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(opts)
+            .await
+            .expect("open temp sqlite");
+        sqlx::migrate!("../migrations")
+            .run(&pool)
+            .await
+            .expect("apply migrations 0001..0007");
+        pool
+    }
+
+    async fn insert_test_photo(
+        pool: &sqlx::SqlitePool,
+        file_path: &Path,
+        thumb_path: &Path,
+        preview_path: &Path,
+    ) -> (i64, String) {
+        let hash = crate::relocate::hash_file_blake3(file_path).expect("hash file");
+        let size = fs::metadata(file_path).expect("meta").len() as i64;
+        let file_name = file_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let now = chrono::Utc::now().timestamp();
+        let res = sqlx::query(
+            r#"INSERT INTO photos
+               (file_path, file_name, file_size, content_hash, format, decode_status,
+                thumb_path, preview_path, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'jpg', 'ok', ?, ?, ?, ?)"#,
+        )
+        .bind(file_path.to_string_lossy().as_ref())
+        .bind(&file_name)
+        .bind(size)
+        .bind(&hash)
+        .bind(thumb_path.to_string_lossy().as_ref())
+        .bind(preview_path.to_string_lossy().as_ref())
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await
+        .expect("insert test photo");
+        (res.last_insert_rowid(), hash)
+    }
+
+    #[tokio::test]
+    async fn relocate_end_to_end_real_files_preserves_hash_thumbs_and_count() {
+        let base = temp_dir("relocate-e2e");
+        let root_dir = base.join("library");
+        let work_dir = root_dir.join("work");
+        let life_dir = root_dir.join("life");
+        let thumbs_dir = base.join("thumbs");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&life_dir).unwrap();
+        fs::create_dir_all(&thumbs_dir).unwrap();
+
+        let db_path = base.join("test.db");
+        let pool = create_migrated_temp_pool(&db_path).await;
+
+        // 模拟真实库场景：同时注册父目录与子目录作为库根，验证不会把同一文件误判为 2 个候选
+        let now = chrono::Utc::now().timestamp();
+        for dir in [&root_dir, &work_dir, &life_dir] {
+            sqlx::query(
+                "INSERT INTO library_folders (path, added_at, last_scanned_at, video_skipped) VALUES (?, ?, ?, 0)",
+            )
+            .bind(dir.to_string_lossy().as_ref())
+            .bind(now)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // 入库 5 条真实文件（各自不同的内容、大小和缩略图）
+        let mut records: Vec<(i64, PathBuf, String, String, String)> = Vec::new();
+        for idx in 1..=5usize {
+            let src = root_dir.join(format!("photo_{idx}.jpg"));
+            let mut payload = vec![(idx as u8).wrapping_mul(37); 500 + idx * 111];
+            payload.extend_from_slice(format!("UNIQUE_CONTENT_{idx}").as_bytes());
+            fs::write(&src, &payload).unwrap();
+
+            let thumb = thumbs_dir.join(format!("t_{idx}.jpg"));
+            let prev = thumbs_dir.join(format!("p_{idx}.jpg"));
+            fs::write(&thumb, b"THUMB").unwrap();
+            fs::write(&prev, b"PREVIEW").unwrap();
+
+            let (id, hash) = insert_test_photo(&pool, &src, &thumb, &prev).await;
+            records.push((
+                id,
+                src,
+                hash,
+                thumb.to_string_lossy().into_owned(),
+                prev.to_string_lossy().into_owned(),
+            ));
+        }
+
+        // 建立模拟 photos_fts 表验证重定位后 file_name 索引同步刷新
+        let has_fts = sqlx::query(
+            r#"CREATE VIRTUAL TABLE IF NOT EXISTS photos_fts USING fts5(
+                photo_id UNINDEXED,
+                file_name,
+                location_text,
+                people_text,
+                tags_text,
+                camera_text,
+                tokenize = 'trigram'
+            )"#,
+        )
+        .execute(&pool)
+        .await
+        .is_ok();
+        if has_fts {
+            for (id, src, _, _, _) in &records {
+                let fname = src.file_name().unwrap().to_string_lossy().into_owned();
+                sqlx::query(
+                    "INSERT INTO photos_fts (photo_id, file_name, location_text, people_text, tags_text, camera_text) VALUES (?, ?, '北京', '', '', '')",
+                )
+                .bind(*id)
+                .bind(&fname)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+
+        // 把前 3 条移动到子目录（其中第 3 条同时改名）
+        let moved_1 = work_dir.join("photo_1.jpg");
+        let moved_2 = life_dir.join("photo_2.jpg");
+        let moved_3 = work_dir.join("renamed_trip_photo_3.jpg");
+        fs::rename(&records[0].1, &moved_1).unwrap();
+        fs::rename(&records[1].1, &moved_2).unwrap();
+        fs::rename(&records[2].1, &moved_3).unwrap();
+
+        // 1. Dry-run 预览：可修复 3 / 待确认 0 / 找不到 0，且不修改数据库路径
+        let preview = crate::relocate::preview_relocate_missing(&pool)
+            .await
+            .expect("preview relocate");
+        assert_eq!(preview.total_photos, 5);
+        assert_eq!(preview.missing_count, 3);
+        assert_eq!(preview.fixable_count, 3);
+        assert_eq!(preview.ambiguous_count, 0);
+        assert_eq!(preview.unfound_count, 0);
+        assert_eq!(preview.fixable_samples.len(), 3);
+        assert_eq!(preview.scanned_roots.len(), 1, "嵌套子目录应被去重为 1 个根");
+
+        // Dry-run 后 DB 仍保持旧路径
+        let old_p1: String = sqlx::query_scalar("SELECT file_path FROM photos WHERE id = ?")
+            .bind(records[0].0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(old_p1, records[0].1.to_string_lossy());
+
+        // 2. 执行重定位
+        let report = crate::relocate::apply_relocate_missing(&pool)
+            .await
+            .expect("apply relocate");
+        assert_eq!(report.relocated_count, 3);
+        assert_eq!(report.ambiguous_count, 0);
+        assert_eq!(report.unfound_count, 0);
+        assert_eq!(report.marked_offline_count, 0);
+        assert_eq!(report.updated_ids.len(), 3);
+
+        // 3. 断言记录数不变、路径已更新、content_hash / thumb_path / preview_path 不变、状态全 ok
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM photos")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 5, "重定位绝不新增或删除照片记录");
+
+        let expected_paths = [
+            moved_1.to_string_lossy().into_owned(),
+            moved_2.to_string_lossy().into_owned(),
+            moved_3.to_string_lossy().into_owned(),
+            records[3].1.to_string_lossy().into_owned(),
+            records[4].1.to_string_lossy().into_owned(),
+        ];
+        for (idx, (id, _, orig_hash, orig_thumb, orig_preview)) in records.iter().enumerate() {
+            let row = sqlx::query(
+                "SELECT file_path, file_name, content_hash, thumb_path, preview_path, file_status FROM photos WHERE id = ?",
+            )
+            .bind(*id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(row.get::<String, _>("file_path"), expected_paths[idx]);
+            assert_eq!(row.get::<String, _>("content_hash"), *orig_hash);
+            assert_eq!(row.get::<Option<String>, _>("thumb_path").as_deref(), Some(orig_thumb.as_str()));
+            assert_eq!(row.get::<Option<String>, _>("preview_path").as_deref(), Some(orig_preview.as_str()));
+            assert_eq!(row.get::<String, _>("file_status"), "ok");
+        }
+
+        if has_fts {
+            let fts_name: String =
+                sqlx::query_scalar("SELECT file_name FROM photos_fts WHERE photo_id = ?")
+                    .bind(records[2].0)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(fts_name, "renamed_trip_photo_3.jpg");
+            let fts_loc: String =
+                sqlx::query_scalar("SELECT location_text FROM photos_fts WHERE photo_id = ?")
+                    .bind(records[2].0)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(fts_loc, "北京", "FTS 其他索引列应保持不变");
+        }
+
+        pool.close().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn relocate_rejects_ambiguous_and_same_name_wrong_hash_and_marks_offline_without_delete() {
+        let base = temp_dir("relocate-edge");
+        let root_dir = base.join("library");
+        let sub_a = root_dir.join("sub_a");
+        let sub_b = root_dir.join("sub_b");
+        let trash_dir = root_dir.join(".dtrash");
+        let thumbs_dir = base.join("thumbs");
+        fs::create_dir_all(&sub_a).unwrap();
+        fs::create_dir_all(&sub_b).unwrap();
+        fs::create_dir_all(&trash_dir).unwrap();
+        fs::create_dir_all(&thumbs_dir).unwrap();
+
+        let db_path = base.join("edge.db");
+        let pool = create_migrated_temp_pool(&db_path).await;
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO library_folders (path, added_at, last_scanned_at, video_skipped) VALUES (?, ?, ?, 0)",
+        )
+        .bind(root_dir.to_string_lossy().as_ref())
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 1. 多义候选：删掉原路径，在 sub_a 和 sub_b 放两份完全相同的拷贝
+        let amb_orig = root_dir.join("amb.jpg");
+        let amb_bytes = b"AMBIGUOUS_PHOTO_BYTES_001122334455";
+        fs::write(&amb_orig, amb_bytes).unwrap();
+        let amb_thumb = thumbs_dir.join("amb_t.jpg");
+        fs::write(&amb_thumb, b"THUMB_AMB").unwrap();
+        let (amb_id, _) = insert_test_photo(&pool, &amb_orig, &amb_thumb, &amb_thumb).await;
+        fs::remove_file(&amb_orig).unwrap();
+        fs::write(sub_a.join("amb_1.jpg"), amb_bytes).unwrap();
+        fs::write(sub_b.join("amb_2.jpg"), amb_bytes).unwrap();
+
+        // 2. 同名不同图：删掉原路径，在 sub_a 放一张同名但内容不同的图（绝不能按文件名误匹配！）
+        let gone_orig = root_dir.join("same_name.jpg");
+        fs::write(&gone_orig, b"ORIGINAL_IMAGE_CONTENT_AAA").unwrap();
+        let gone_thumb = thumbs_dir.join("gone_t.jpg");
+        fs::write(&gone_thumb, b"THUMB_GONE").unwrap();
+        let (gone_id, _) = insert_test_photo(&pool, &gone_orig, &gone_thumb, &gone_thumb).await;
+        fs::remove_file(&gone_orig).unwrap();
+        fs::write(sub_a.join("same_name.jpg"), b"DIFFERENT_IMAGE_CONTENT_ZZZ").unwrap();
+
+        // 3. 进了 .dtrash 的文件：应被忽略，标为 offline 而不重定位回库
+        let trashed_orig = root_dir.join("trashed.jpg");
+        let trashed_bytes = b"TRASHED_IMAGE_CONTENT_999";
+        fs::write(&trashed_orig, trashed_bytes).unwrap();
+        let trashed_thumb = thumbs_dir.join("trashed_t.jpg");
+        fs::write(&trashed_thumb, b"THUMB_TRASH").unwrap();
+        let (trashed_id, _) =
+            insert_test_photo(&pool, &trashed_orig, &trashed_thumb, &trashed_thumb).await;
+        fs::rename(&trashed_orig, trash_dir.join("trashed.jpg")).unwrap();
+
+        // Preview 检查
+        let preview = crate::relocate::preview_relocate_missing(&pool)
+            .await
+            .unwrap();
+        assert_eq!(preview.missing_count, 3);
+        assert_eq!(preview.fixable_count, 0);
+        assert_eq!(preview.ambiguous_count, 1);
+        assert_eq!(preview.unfound_count, 2);
+        assert_eq!(preview.ambiguous_samples[0].photo_id, amb_id);
+        assert_eq!(preview.ambiguous_samples[0].candidate_paths.len(), 2);
+
+        // Apply 执行
+        let apply = crate::relocate::apply_relocate_missing(&pool).await.unwrap();
+        assert_eq!(apply.relocated_count, 0);
+        assert_eq!(apply.ambiguous_count, 1);
+        assert_eq!(apply.unfound_count, 2);
+        assert_eq!(apply.marked_offline_count, 3);
+
+        // 断言：记录一条都没删，缩略图一条都没删，原路径都没被误改，全部标 offline
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM photos")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(total, 3);
+        assert!(amb_thumb.exists());
+        assert!(gone_thumb.exists());
+        assert!(trashed_thumb.exists());
+
+        for (id, orig) in [
+            (amb_id, &amb_orig),
+            (gone_id, &gone_orig),
+            (trashed_id, &trashed_orig),
+        ] {
+            let row = sqlx::query("SELECT file_path, file_status FROM photos WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(row.get::<String, _>("file_path"), orig.to_string_lossy());
+            assert_eq!(row.get::<String, _>("file_status"), "offline");
+        }
+
+        // 轻量 stat 校验 + 离线清单 CSV 导出验证
+        let avail = crate::relocate::verify_library_availability(&pool)
+            .await
+            .unwrap();
+        assert_eq!(avail.total_photos, 3);
+        assert_eq!(avail.online_count, 0);
+        assert_eq!(avail.offline_count, 3);
+
+        let csv_path = base.join("offline_manifest.csv");
+        let csv_rep = crate::relocate::export_offline_photos_csv(&pool, &csv_path)
+            .await
+            .unwrap();
+        assert_eq!(csv_rep.exported_count, 3);
+        let csv_bytes = fs::read(&csv_path).unwrap();
+        assert!(csv_bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "应带 UTF-8 BOM");
+        let csv_text = String::from_utf8_lossy(&csv_bytes[3..]);
+        assert!(csv_text.contains("same_name.jpg"));
+        assert!(csv_text.contains("amb.jpg"));
+
+        // 若原文件恢复，轻量 stat 校验自动恢复为 ok
+        fs::write(&gone_orig, b"ORIGINAL_IMAGE_CONTENT_AAA").unwrap();
+        let avail2 = crate::relocate::verify_library_availability(&pool)
+            .await
+            .unwrap();
+        assert_eq!(avail2.online_count, 1);
+        assert_eq!(avail2.offline_count, 2);
+        assert_eq!(avail2.newly_restored_online, 1);
+
+        pool.close().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scanner_detects_suspected_move_separately_from_duplicate() {
+        let base = temp_dir("scanner-move");
+        let lib_dir = base.join("photos");
+        let sub_dir = lib_dir.join("work");
+        let thumbs = base.join("thumbs");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::create_dir_all(&thumbs).unwrap();
+
+        let img_a = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            32,
+            32,
+            image::Rgb([11, 22, 33]),
+        ));
+        let img_b = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            32,
+            32,
+            image::Rgb([220, 120, 40]),
+        ));
+        let img_c = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            48,
+            32,
+            image::Rgb([30, 180, 90]),
+        ));
+
+        let path_a = lib_dir.join("a.png");
+        let path_b = lib_dir.join("b.png");
+        let path_c = lib_dir.join("c.png");
+        img_a.save(&path_a).unwrap();
+        img_b.save(&path_b).unwrap();
+        img_c.save(&path_c).unwrap();
+
+        // 首次扫描入库 3 张
+        let first = crate::scanner::scan_dir_with_index(
+            &lib_dir,
+            &thumbs,
+            &std::collections::HashMap::new(),
+            &std::collections::HashSet::new(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(first.result.imported, 3);
+        assert_eq!(first.result.suspected_moved, 0);
+
+        let existing_by_hash: std::collections::HashMap<String, String> = first
+            .photos
+            .iter()
+            .map(|p| (p.content_hash.clone(), p.file_path.clone()))
+            .collect();
+        let existing_paths: std::collections::HashSet<String> = first
+            .photos
+            .iter()
+            .map(|p| p.file_path.clone())
+            .collect();
+
+        // 把 a.png 移入子目录（原位置消失）；把 b.png 复制一份进子目录（原位置仍在）；c.png 保持原位
+        let moved_a = sub_dir.join("a.png");
+        fs::rename(&path_a, &moved_a).unwrap();
+        fs::copy(&path_b, sub_dir.join("b_copy.png")).unwrap();
+
+        // 再次扫描：应精准识别 1 条疑似移动，且不计入 skipped_duplicate
+        let second = crate::scanner::scan_dir_with_index(
+            &lib_dir,
+            &thumbs,
+            &existing_by_hash,
+            &existing_paths,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(second.result.imported, 0);
+        assert_eq!(second.result.suspected_moved, 1);
+        assert_eq!(second.suspected_moves.len(), 1);
+        assert_eq!(second.suspected_moves[0].old_path, path_a.to_string_lossy());
+        assert_eq!(
+            second.suspected_moves[0].new_path,
+            moved_a.to_string_lossy()
+        );
+        // b.png 原位 + b_copy.png 副本 + c.png 原位 = 3 条真实重复
+        assert_eq!(second.result.skipped_duplicate, 3);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn organize_preview_and_report_break_down_skip_reasons_and_cap_missing_samples_at_10() {
+        let base = temp_dir("skip-breakdown");
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let f_ok = src_dir.join("ok.jpg");
+        let f_conflict = src_dir.join("conflict.jpg");
+        let f_video = src_dir.join("clip.mp4");
+        fs::write(&f_ok, b"OK_BYTES").unwrap();
+        fs::write(&f_conflict, b"CONFLICT_BYTES").unwrap();
+        fs::write(&f_video, b"VIDEO_BYTES").unwrap();
+
+        let target_cat = dst_dir.join("相机").join("Canon");
+        fs::create_dir_all(&target_cat).unwrap();
+        fs::write(target_cat.join("conflict.jpg"), b"EXISTING").unwrap();
+
+        let mut photos = vec![
+            make_photo(1, &f_ok, None, vec![(1, "相机:Canon", "auto")]),
+            make_photo(2, &f_conflict, None, vec![(1, "相机:Canon", "auto")]),
+        ];
+        let mut p_video = make_photo(3, &f_video, None, vec![(1, "相机:Canon", "auto")]);
+        p_video.format = "mp4".into();
+        photos.push(p_video);
+
+        // 构造 12 条源文件缺失照片，验证统计为 12 且 missing_samples 截断为前 10 条
+        for idx in 1..=12i64 {
+            let missing_path = src_dir.join(format!("missing_{idx:02}.jpg"));
+            photos.push(make_photo(
+                100 + idx,
+                &missing_path,
+                None,
+                vec![(1, "相机:Canon", "auto")],
+            ));
+        }
+
+        // 在非 root Unix 上再构造 1 条无权限源文件，验证 permission_denied 单独计数
+        let mut expected_perm_denied = 0usize;
+        let f_noperm = src_dir.join("noperm.jpg");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&f_noperm, b"SECRET_BYTES").unwrap();
+            let _ = fs::set_permissions(&f_noperm, fs::Permissions::from_mode(0o000));
+            if matches!(
+                fs::File::open(&f_noperm),
+                Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied
+            ) {
+                expected_perm_denied = 1;
+                photos.push(make_photo(
+                    200,
+                    &f_noperm,
+                    None,
+                    vec![(1, "相机:Canon", "auto")],
+                ));
+            }
+        }
+
+        let ctx = OrganizeRenderContext {
+            preferred_tag_ids: vec![1],
+            ..Default::default()
+        };
+
+        let plan = plan_organize_export(
+            &photos,
+            &ctx,
+            &dst_dir,
+            &[src_dir.to_string_lossy().into_owned()],
+            OrganizeMode::Copy,
+            "<分类>/<标签>/",
+            ConflictPolicy::Skip,
+        )
+        .unwrap();
+
+        assert_eq!(plan.preview.will_write_count, 1);
+        assert_eq!(plan.preview.skipped_count, 14 + expected_perm_denied);
+        assert_eq!(plan.preview.skip_breakdown.missing, 12);
+        assert_eq!(plan.preview.skip_breakdown.conflict_skip, 1);
+        assert_eq!(plan.preview.skip_breakdown.video, 1);
+        assert_eq!(
+            plan.preview.skip_breakdown.permission_denied,
+            expected_perm_denied
+        );
+        assert_eq!(plan.preview.missing_samples.len(), 10);
+        assert!(plan.preview.missing_samples[0].file_path.contains("missing_01.jpg"));
+
+        let cancel = AtomicBool::new(false);
+        let report = execute_organize_plan(
+            &plan,
+            &cancel,
+            ExecuteOptions::default(),
+            |_| {},
+            |_, _, _| Ok(()),
+        );
+        assert_eq!(report.succeeded, 1);
+        assert_eq!(report.skipped, 14 + expected_perm_denied);
+        assert_eq!(report.skip_breakdown.missing, 12);
+        assert_eq!(report.skip_breakdown.conflict_skip, 1);
+        assert_eq!(report.skip_breakdown.video, 1);
+        assert_eq!(report.skip_breakdown.permission_denied, expected_perm_denied);
+        assert_eq!(report.skip_breakdown.total(), report.skipped);
+        assert_eq!(report.missing_samples.len(), 10);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&f_noperm, fs::Permissions::from_mode(0o644));
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn thumbs_decode_failure_records_reason_and_preserves_old_cache() {
+        let base = temp_dir("thumbs-decode-fail");
+        let photos_dir = base.join("photos");
+        let thumbs_dir = base.join("thumbs");
+        fs::create_dir_all(&photos_dir).unwrap();
+        fs::create_dir_all(&thumbs_dir).unwrap();
+
+        let db_path = base.join("test.db");
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            r#"CREATE TABLE photos (
+                 id INTEGER PRIMARY KEY,
+                 file_path TEXT NOT NULL UNIQUE,
+                 file_name TEXT NOT NULL,
+                 file_size INTEGER NOT NULL DEFAULT 100,
+                 content_hash TEXT NOT NULL UNIQUE,
+                 format TEXT NOT NULL DEFAULT 'png',
+                 width INTEGER,
+                 height INTEGER,
+                 decode_status TEXT NOT NULL DEFAULT 'ok',
+                 thumb_path TEXT,
+                 preview_path TEXT,
+                 file_status TEXT NOT NULL DEFAULT 'ok',
+                 last_verified_at INTEGER,
+                 created_at INTEGER NOT NULL DEFAULT 1,
+                 updated_at INTEGER NOT NULL DEFAULT 1
+               )"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"CREATE TABLE user_settings (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+               )"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO user_settings (key, value, updated_at) VALUES ('thumb_version', '2', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 损坏的源文件 + 已有旧 v1 缩略图
+        let corrupt_src = photos_dir.join("corrupt.png");
+        fs::write(&corrupt_src, b"not a valid png payload").unwrap();
+        let old_thumb = thumbs_dir.join("corrupt_hash_t.jpg");
+        image::DynamicImage::new_rgb8(118, 256)
+            .save(&old_thumb)
+            .unwrap();
+
+        sqlx::query(
+            r#"INSERT INTO photos (id, file_path, file_name, content_hash, width, height, decode_status, thumb_path)
+               VALUES (1, ?, 'corrupt.png', 'corrupt_hash', 1320, 2868, 'ok', ?)"#,
+        )
+        .bind(corrupt_src.to_string_lossy().into_owned())
+        .bind(old_thumb.to_string_lossy().into_owned())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let report = crate::thumbs::rebuild_stale_thumbnails(&pool, &thumbs_dir, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(report.rebuilt, 0);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.still_stale, 1);
+        assert_eq!(report.missing_source, 0);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].kind, "decode_failed");
+        assert!(!report.failures[0].reason.trim().is_empty());
+        assert!(old_thumb.exists(), "解码失败时必须保留旧缩略图");
+
+        pool.close().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 端到端联动：模拟用户真机场景（`thumb_version=2` + 截图被移至子目录导致 v1 `_t.jpg` 滞留）→
+    /// 1) 初始检测出 stale + missing_source，重建跳过且不重试；
+    /// 2) 跑 `relocate::apply_relocate_missing` 修复路径；
+    /// 3) 再跑 `thumbs::rebuild_stale_thumbnails` → 升级到 295×640 `_t2.jpg` 并删除旧 `_t.jpg`。
+    #[tokio::test]
+    async fn relocate_then_rebuild_stale_thumbnails_upgrades_v1_screenshots_to_640() {
+        let base = temp_dir("relocate-thumbs-e2e");
+        let lib_root = base.join("library");
+        let sub_dir = lib_root.join("screenshots");
+        let thumbs_dir = base.join("thumbs");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::create_dir_all(&thumbs_dir).unwrap();
+
+        // 真实移动后的 PNG 截图（与 1320×2868 同比例，长边 > 640 → 目标 295×640）
+        let moved_src = sub_dir.join("IMG_1943.PNG");
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            660,
+            1434,
+            image::Rgb([230, 235, 240]),
+        ))
+        .save(&moved_src)
+        .unwrap();
+        let file_size = fs::metadata(&moved_src).unwrap().len() as i64;
+        let content_hash = crate::relocate::hash_file_blake3(&moved_src).unwrap();
+
+        // 旧 v1 缩略图 118×256
+        let old_thumb = thumbs_dir.join(format!("{content_hash}_t.jpg"));
+        image::DynamicImage::new_rgb8(118, 256)
+            .save(&old_thumb)
+            .unwrap();
+
+        let db_path = base.join("time-reel.db");
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            r#"CREATE TABLE library_folders (
+                 id INTEGER PRIMARY KEY,
+                 path TEXT NOT NULL UNIQUE,
+                 added_at INTEGER NOT NULL,
+                 last_scanned_at INTEGER,
+                 video_skipped INTEGER NOT NULL DEFAULT 0
+               )"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"CREATE TABLE user_settings (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+               )"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"CREATE TABLE photos (
+                 id INTEGER PRIMARY KEY,
+                 file_path TEXT NOT NULL UNIQUE,
+                 file_name TEXT NOT NULL,
+                 file_size INTEGER NOT NULL,
+                 content_hash TEXT NOT NULL UNIQUE,
+                 format TEXT NOT NULL DEFAULT 'png',
+                 width INTEGER,
+                 height INTEGER,
+                 taken_at INTEGER,
+                 decode_status TEXT NOT NULL DEFAULT 'ok',
+                 thumb_path TEXT,
+                 preview_path TEXT,
+                 file_status TEXT NOT NULL DEFAULT 'ok',
+                 last_verified_at INTEGER,
+                 created_at INTEGER NOT NULL DEFAULT 1,
+                 updated_at INTEGER NOT NULL DEFAULT 1
+               )"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query("INSERT INTO library_folders (path, added_at, last_scanned_at) VALUES (?, 1, 1)")
+            .bind(lib_root.to_string_lossy().into_owned())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO user_settings (key, value, updated_at) VALUES ('thumb_version', '2', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // DB 里记录的是移动前的失效路径
+        let old_recorded_path = lib_root.join("IMG_1943.PNG");
+        sqlx::query(
+            r#"INSERT INTO photos (id, file_path, file_name, file_size, content_hash, format, width, height, decode_status, thumb_path)
+               VALUES (1, ?, 'IMG_1943.PNG', ?, ?, 'png', 660, 1434, 'ok', ?)"#,
+        )
+        .bind(old_recorded_path.to_string_lossy().into_owned())
+        .bind(file_size)
+        .bind(&content_hash)
+        .bind(old_thumb.to_string_lossy().into_owned())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 1. 修复路径前：识别出 stale + missing_source
+        let before = crate::thumbs::inspect_stale_thumbnails(&pool).await.unwrap();
+        assert_eq!(before.summary.stale_count, 1);
+        assert_eq!(before.summary.missing_source_count, 1);
+        assert_eq!(before.summary.rebuildable_count, 0);
+
+        let pre_rebuild = crate::thumbs::rebuild_stale_thumbnails(&pool, &thumbs_dir, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(pre_rebuild.rebuilt, 0);
+        assert_eq!(pre_rebuild.missing_source, 1);
+        assert_eq!(pre_rebuild.still_stale, 1);
+        assert!(old_thumb.exists());
+
+        // 2. 执行 tr-relocalize-001 路径修复
+        let reloc = crate::relocate::apply_relocate_missing(&pool).await.unwrap();
+        assert_eq!(reloc.relocated_count, 1);
+
+        // 3. 修复后立即检测变为可重建，执行重建升至 295×640 并清理旧 _t.jpg
+        let mid = crate::thumbs::inspect_stale_thumbnails(&pool).await.unwrap();
+        assert_eq!(mid.summary.stale_count, 1);
+        assert_eq!(mid.summary.rebuildable_count, 1);
+        assert_eq!(mid.summary.missing_source_count, 0);
+
+        let post_rebuild = crate::thumbs::rebuild_stale_thumbnails(&pool, &thumbs_dir, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(post_rebuild.rebuilt, 1);
+        assert_eq!(post_rebuild.failed, 0);
+        assert_eq!(post_rebuild.still_stale, 0);
+        assert_eq!(post_rebuild.missing_source, 0);
+        assert_eq!(post_rebuild.cleaned_old_files, 1);
+        assert!(!old_thumb.exists(), "重建成功后旧 _t.jpg 必须被清理");
+        assert!(moved_src.exists(), "用户原图绝不能受影响");
+
+        let new_thumb = thumbs_dir.join(format!("{content_hash}_t2.jpg"));
+        assert!(new_thumb.exists());
+        assert_eq!(image::image_dimensions(&new_thumb).unwrap(), (295, 640));
+
+        let final_check = crate::thumbs::inspect_stale_thumbnails(&pool).await.unwrap();
+        assert_eq!(final_check.summary.stale_count, 0);
 
         pool.close().await;
         let _ = fs::remove_dir_all(&base);

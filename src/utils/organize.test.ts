@@ -5,6 +5,8 @@ import {
   formatConflictPreviewText,
   formatOrganizeReportFeedback,
   formatPreviewStats,
+  formatSkipBreakdownItems,
+  formatSkipBreakdownSummary,
   getOrganizeTemplatePresets,
   renderOrganizeDirPreview,
   renderOrganizeTemplatePreview,
@@ -228,5 +230,96 @@ describe("dynamic template presets & mixed dimension rule hints", () => {
       buildOrganizeMixRuleHint({ categories: ["地点"], selectedItemCount: 1 }),
     ).toBeNull();
     expect(buildOrganizeMixRuleHint({ categories: [], selectedItemCount: 0 })).toBeNull();
+  });
+});
+
+describe("export skip reason breakdown & missing path guidance", () => {
+  it("splits missing, permission_denied, conflict_skip, and video skip reasons clearly", () => {
+    const items = formatSkipBreakdownItems({
+      missing: 2,
+      permission_denied: 1,
+      conflict_skip: 3,
+      video: 4,
+      decode_failed: 0,
+      same_path: 0,
+    });
+    expect(items.map((i) => i.label)).toEqual([
+      "源文件缺失 2",
+      "无权限 1",
+      "同名冲突 3",
+      "视频跳过 4",
+    ]);
+    expect(formatSkipBreakdownSummary({
+      missing: 1,
+      permission_denied: 0,
+      conflict_skip: 2,
+      video: 0,
+      decode_failed: 0,
+      same_path: 0,
+    })).toBe("源文件缺失 1 / 同名冲突 2");
+  });
+
+  it("caps missing samples to 10 in preview stats and flags relocate hint", () => {
+    const samples = Array.from({ length: 12 }, (_, idx) => ({
+      photo_id: idx + 1,
+      file_name: `m_${idx + 1}.jpg`,
+      file_path: `D:\\照片\\m_${idx + 1}.jpg`,
+      reason: "源文件缺失",
+    }));
+    const stats = formatPreviewStats(
+      makePreview({
+        skip_breakdown: {
+          video: 0,
+          decode_failed: 0,
+          missing: 12,
+          permission_denied: 1,
+          same_path: 0,
+          conflict_skip: 0,
+        },
+        missing_samples: samples,
+      }),
+    );
+    expect(stats.needsRelocateHint).toBe(true);
+    expect(stats.missingCount).toBe(12);
+    expect(stats.missingSamples).toHaveLength(10);
+    expect(stats.skipItems.map((i) => i.label)).toEqual(["源文件缺失 12", "无权限 1"]);
+  });
+
+  it("includes skip breakdown and missing file path in final organize feedback", () => {
+    const report: OrganizeExportReport = {
+      status: "done",
+      mode: "copy",
+      target_root: "D:\\解楠植",
+      total: 30,
+      succeeded: 29,
+      renamed: 0,
+      overwritten: 0,
+      skipped: 1,
+      skip_breakdown: {
+        video: 0,
+        decode_failed: 0,
+        missing: 1,
+        permission_denied: 0,
+        same_path: 0,
+        conflict_skip: 0,
+      },
+      missing_samples: [
+        {
+          photo_id: 3,
+          file_name: "2f2bb57d.jpg",
+          file_path: "D:\\照片\\2f2bb57d.jpg",
+          reason: "源文件缺失",
+        },
+      ],
+      failed: 0,
+      written_bytes: 50 * 1024 * 1024,
+      elapsed_ms: 420,
+      failures: [],
+    };
+    const fb = formatOrganizeReportFeedback(report);
+    expect(fb.kind).toBe("notice");
+    expect(fb.text).toContain("成功 29 张");
+    expect(fb.text).toContain("跳过 1 张（源文件缺失 1）");
+    expect(fb.details?.[0]).toContain("D:\\照片\\2f2bb57d.jpg");
   });
 });

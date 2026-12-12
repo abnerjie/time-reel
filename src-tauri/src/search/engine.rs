@@ -1000,8 +1000,7 @@ async fn fetch_photo_summaries_by_ids(
     let mut out = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(400) {
         let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
-            r#"SELECT p.id, p.file_path, p.file_name, p.width, p.height, p.taken_at,
-                      p.thumb_path, p.decode_status,
+            r#"SELECT p.*,
                       EXISTS(SELECT 1 FROM favorites f WHERE f.photo_id = p.id) AS is_favorite
                FROM photos p
                WHERE p.id IN ("#,
@@ -1023,6 +1022,9 @@ async fn fetch_photo_summaries_by_ids(
                 thumb_path: r.get("thumb_path"),
                 decode_status: r.get("decode_status"),
                 is_favorite: r.get::<i64, _>("is_favorite") != 0,
+                file_status: r
+                    .try_get::<String, _>("file_status")
+                    .unwrap_or_else(|_| "ok".to_string()),
             });
         }
     }
