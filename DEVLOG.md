@@ -5,6 +5,36 @@
 
 ---
 
+## 2026-12-12 · 智能搜索技术方案设计（不改业务代码）
+
+### 做了什么
+
+- 核对仓库搜索现状（`src/components/TopBar.tsx:41-47` 搜索框为 `disabled`，`0001_init.sql` ~ `0005_faces.sql` 无 FTS/语义向量表，`auto_tag.rs` 仅 7 条 EXIF/地点规则，无视觉内容理解；`Cargo.lock` 实测 `sqlx 0.8.6` / `libsqlite3-sys 0.30.1` / `tract-onnx 0.23.11`）
+- 产出完整可施工技术方案：[docs/search-design.md](docs/search-design.md)，覆盖：
+  1. **查询理解**：对比「规则/本库动态词典解析」与「本地 SLM（Qwen2.5-0.5B / Qwen3-0.6B）」，推荐默认走前者（<1 ms、零额外权重、槽位剥离后残余词送语义通道，预留 `QueryParser` trait）
+  2. **语义模型选型与许可合规**：核验 9 个图文跨模态模型官方许可链接，默认首选 **`OFA-Sys/Chinese-CLIP RN50`**（代码 MIT / HF 权重 README frontmatter 明写 Apache 2.0，1024 维，原生中文对齐，BERT WordPiece 易纯 Rust 实现且 `tract-onnx` 风险最低），高精度备选 **`Google SigLIP 2 (siglip2-base-patch16-224)`**（Apache 2.0，768 维）；实测确认 **`Chinese-CLIP ViT-B-16`** 仅代码 MIT、HF 权重无公开许可声明（`cardData.license=null`、无 LICENSE 文件），对齐同一条许可底线降为仅自用/待授权可选项，与许可受限的 `jina-clip-v2`（CC-BY-NC-4.0）、`MobileCLIP`（Apple Research License）一并排除出默认清单
+  3. **存储与检索**：采用 SQLite BLOB 持久化 + Rust 进程内紧凑向量缓存（按默认 RN50 1024 维计，10 万张 `f16` 约 205 MB、端到端搜索预计 35–75 ms）+ SQLite FTS5 `trigram` 关键词兜底，并预留 `VectorIndex` trait（可接 `sqlite-vec`）
+  4. **迁移与管线草案**：设计 `0006_search.sql`（`photo_embeddings`、`semantic_scans`、`person_aliases`、`search_history`、`photos_fts`），复用 `face_scan.rs` 的多线程/取消/断点续跑/BLAKE3 校验模式；仍优先解码既有长边 640px `thumb_path`（`scanner.rs:21`，不改读 2048px `preview_path`）并按 640px 基线估算建库耗时
+  5. **UI 与分阶段实施**：启用顶栏搜索、结果页提供可编辑筛选芯片与**网格 / 时间轴**双视图（不引入胶片视图），拆分 Phase S1（零模型结构化）→ S2（含 `tract-onnx` 冒烟门禁 + 语义搜图）→ S3（亲属别名/简繁归一/可追溯）→ S4（10 万级性能调优）
+
+### 为什么这么定
+
+- 个人相册 90%+ 结构化槽位（时间/地点/人物/标签）闭合于本机 SQLite 实体词典，规则解析+语义残余词召回可在不额外常驻 500 MB LLM 的前提下覆盖「时间+地点+人物+画面内容」组合查询
+- 许可合规优先：从一开始就避开许可受限的权重，避免重蹈人脸 `buffalo_l` 的后期替换成本；所有 AI 子模块经 trait 解耦，确保失败不影响照片管理
+
+### 怎么验证的
+
+- 逐文件核验仓库 schema（`0001_init.sql` ~ `0005_faces.sql`）、源码行号与 `Cargo.lock` 精确版本
+- 通过联网检索逐一核实所有候选模型与扩展的官方许可链接与参数规模
+- 执行 `git status --short` 确认仅新增 `docs/search-design.md` 与更新 `DEVLOG.md`，未触碰任何 `src/`、`src-tauri/`、`package.json`、`Cargo.toml`
+
+### 遗留与风险
+
+- 需在 Phase S2 正式开发前，于 Windows 构建机执行 1 天 `tract-onnx 0.23` 冒烟门禁（验证 `Chinese-CLIP RN50` 静态 ONNX 的算子、INT8 兼容性与单张耗时）
+- 若干产品形态拍板项（是否引入本地 SLM、模型档位偏好、`tract-onnx` 退路选择、默认索引触发策略）已汇总于 `docs/search-design.md` 第十二节与任务交接结果文件
+
+---
+
 ## 2026-12-12 · 移除胶片浏览器 & 人脸模型许可核验
 
 ### 做了什么
