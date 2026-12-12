@@ -57,13 +57,25 @@ export async function pickFolder(title = "选择要导入的照片文件夹"): P
   return null;
 }
 
+const ALL_PHOTOS_PAGE_SIZE = 5000;
+
 export function listPhotos(offset: number, limit: number): Promise<PhotoSummary[]> {
   return invoke("list_photos", { offset, limit });
 }
 
-/** 胶片轨道：一次取回全部摘要（MVP 量级 OK） */
-export function listFilmstrip(): Promise<PhotoSummary[]> {
-  return invoke("list_filmstrip");
+/** 分页拉取全部照片摘要（按拍摄时间倒序） */
+export async function listAllPhotos(): Promise<PhotoSummary[]> {
+  const all: PhotoSummary[] = [];
+  let offset = 0;
+  while (true) {
+    const batch = await listPhotos(offset, ALL_PHOTOS_PAGE_SIZE);
+    all.push(...batch);
+    if (batch.length < ALL_PHOTOS_PAGE_SIZE) {
+      break;
+    }
+    offset += batch.length;
+  }
+  return all;
 }
 
 export function getPhoto(id: number): Promise<PhotoDetail> {

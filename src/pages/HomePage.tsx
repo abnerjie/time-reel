@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { useLibrary } from "@/stores/library";
 import { PhotoGrid } from "@/components/PhotoGrid";
 import { InfoPanel } from "@/components/InfoPanel";
-import { Filmstrip } from "@/features/filmstrip/Filmstrip";
 import type { PhotoSummary } from "@/types";
 
 export function HomePage() {
@@ -14,29 +13,19 @@ export function HomePage() {
   const pickAndImportFolder = useLibrary((s) => s.pickAndImportFolder);
   const clearTagFilter = useLibrary((s) => s.clearTagFilter);
   const navigate = useNavigate();
-  const [centerPhoto, setCenterPhoto] = useState<PhotoSummary | null>(null);
-  const [focusId, setFocusId] = useState<number | null>(null);
 
-  // 确保删除或移动后，右侧信息面板立即同步最新记录（已删除则清空）
-  const activeCenterPhoto = useMemo(
-    () => (centerPhoto ? photos.find((p) => p.id === centerPhoto.id) ?? null : null),
-    [centerPhoto, photos],
-  );
-
-  // 单选网格照片时优先在右侧展示该照片信息与标签，否则沿用底部胶片中心照片
+  // 单选网格照片时在右侧展示该照片信息与标签（删除或移动后自动同步）
   const infoPhoto = useMemo(() => {
     if (selectedPhotoIds.length === 1) {
-      return photos.find((p) => p.id === selectedPhotoIds[0]) ?? activeCenterPhoto;
+      return photos.find((p) => p.id === selectedPhotoIds[0]) ?? null;
     }
-    return activeCenterPhoto;
-  }, [activeCenterPhoto, photos, selectedPhotoIds]);
+    return null;
+  }, [photos, selectedPhotoIds]);
 
   const openPlayer = useCallback(
     (p: PhotoSummary) => navigate(`/player/${p.id}`),
     [navigate],
   );
-
-  const locate = useCallback((p: PhotoSummary) => setFocusId(p.id), []);
 
   // Esc 清除标签筛选（原侧栏标签面板的快捷键，现由首页承担）：
   // 输入框编辑、弹窗/菜单打开、或网格中有选中照片时，Esc 优先用于它们
@@ -75,21 +64,9 @@ export function HomePage() {
             tagFilterMode={tagFilterMode}
             grouped
             onOpen={openPlayer}
-            onLocate={locate}
             onImport={() => void pickAndImportFolder()}
           />
         </div>
-        {photos.length > 0 && (
-          <div className="shrink-0 border-t border-[var(--border)]">
-            <Filmstrip
-              photos={photos}
-              height={168}
-              onPhotoClick={openPlayer}
-              onCenterChange={setCenterPhoto}
-              focusId={focusId}
-            />
-          </div>
-        )}
       </div>
       <InfoPanel
         photoId={infoPhoto?.id ?? null}

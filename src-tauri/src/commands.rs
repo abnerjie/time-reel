@@ -805,11 +805,6 @@ pub async fn list_photos(
 }
 
 #[tauri::command]
-pub async fn list_filmstrip(state: State<'_, AppState>) -> Result<Vec<PhotoSummary>, String> {
-    db::list_filmstrip(&state.pool).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 pub async fn get_photo(id: i64, state: State<'_, AppState>) -> Result<Option<PhotoDetail>, String> {
     db::get_photo(&state.pool, id).await.map_err(|e| e.to_string())
 }

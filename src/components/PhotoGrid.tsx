@@ -53,7 +53,6 @@ interface Props {
   /** 多选标签时的组合方式：and=交集 / or=并集 */
   tagFilterMode?: TagFilterMode;
   onOpen: (photo: PhotoSummary) => void;
-  onLocate?: (photo: PhotoSummary) => void;
   /** 空库状态下可触发导入文件夹 */
   onImport?: () => void;
   /** 是否按拍摄年-月分组展示时间轴（默认平铺） */
@@ -225,7 +224,6 @@ export function PhotoGrid({
   activeTagIds,
   tagFilterMode = "and",
   onOpen,
-  onLocate,
   onImport,
   grouped = false,
 }: Props) {
@@ -783,13 +781,6 @@ export function PhotoGrid({
           onSelect: () => void handleRevealInFolder(single),
         },
       ];
-      if (onLocate) {
-        viewItems.push({
-          id: "locate-filmstrip",
-          label: "在底部胶片中定位",
-          onSelect: () => onLocate(single),
-        });
-      }
       sections.push({ id: "view", items: viewItems });
     }
 
@@ -916,7 +907,6 @@ export function PhotoGrid({
     handleRevealInFolder,
     handleSelectAll,
     handleTransferStart,
-    onLocate,
     onOpen,
     orderedIds.length,
     requestTrashConfirm,

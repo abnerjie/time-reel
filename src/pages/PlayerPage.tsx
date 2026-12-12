@@ -2,10 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useLibrary } from "@/stores/library";
 import { getPhoto, thumbUrl } from "@/services/api";
-import { Filmstrip } from "@/features/filmstrip/Filmstrip";
-import type { PhotoDetail, PhotoSummary } from "@/types";
+import type { PhotoDetail } from "@/types";
 
-/** 全屏胶片播放器：大图 + 底部胶片条，键盘/播放控制 */
+/** 全屏照片播放器：大图展示、键盘左右切换与自动放映控制 */
 export function PlayerPage() {
   const { id } = useParams<{ id: string }>();
   const photoId = Number(id);
@@ -13,7 +12,6 @@ export function PlayerPage() {
   const navigate = useNavigate();
 
   const [detail, setDetail] = useState<PhotoDetail | null>(null);
-  const [focusId, setFocusId] = useState<number | null>(photoId);
   const [playing, setPlaying] = useState(false);
 
   const index = useMemo(
@@ -29,7 +27,6 @@ export function PlayerPage() {
     getPhoto(photoId)
       .then((d) => alive && setDetail(d))
       .catch(() => alive && setDetail(null));
-    setFocusId(photoId);
     return () => {
       alive = false;
     };
@@ -107,17 +104,6 @@ export function PlayerPage() {
             <p className="text-sm">该格式暂不支持预览（{detail?.format.toUpperCase()}）</p>
           </div>
         )}
-      </div>
-
-      {/* 底部胶片条 */}
-      <div className="shrink-0 border-t border-white/10">
-        <Filmstrip
-          photos={photos}
-          height={120}
-          keyboard={false}
-          focusId={focusId}
-          onPhotoClick={(p: PhotoSummary) => navigate(`/player/${p.id}`, { replace: true })}
-        />
       </div>
     </div>
   );

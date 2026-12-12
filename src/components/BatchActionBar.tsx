@@ -22,7 +22,7 @@ interface BatchActionBarProps {
   onAddTag: (name: string) => Promise<boolean>;
 }
 
-/** 网格多选时的批量操作栏（参考 digiKam 批量操作划分，常驻网格顶部不遮挡底部胶片） */
+/** 网格多选时的批量操作栏（参考 digiKam 批量操作划分，常驻网格顶部） */
 export function BatchActionBar({
   selectedCount,
   totalCount,

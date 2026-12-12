@@ -207,19 +207,6 @@ pub async fn list_photos(
     Ok(rows.iter().map(row_to_summary).collect())
 }
 
-pub async fn list_filmstrip(pool: &SqlitePool) -> anyhow::Result<Vec<PhotoSummary>> {
-    let rows = sqlx::query(
-        r#"SELECT p.id, p.file_path, p.file_name, p.width, p.height, p.taken_at,
-                  p.thumb_path, p.decode_status,
-                  EXISTS(SELECT 1 FROM favorites f WHERE f.photo_id = p.id) AS is_favorite
-           FROM photos p
-           ORDER BY p.taken_at DESC NULLS LAST, p.id DESC"#,
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows.iter().map(row_to_summary).collect())
-}
-
 pub async fn get_photo(pool: &SqlitePool, id: i64) -> anyhow::Result<Option<PhotoDetail>> {
     let row = sqlx::query(
         r#"SELECT p.*, EXISTS(SELECT 1 FROM favorites f WHERE f.photo_id = p.id) AS is_favorite
@@ -1514,7 +1501,7 @@ mod tests {
             .await
             .unwrap();
 
-            let all = list_filmstrip(&pool).await.unwrap();
+            let all = list_photos(&pool, 0, 100).await.unwrap();
             assert_eq!(all.len(), 3);
             let ids: Vec<i64> = all.iter().map(|p| p.id).collect();
 
@@ -1593,7 +1580,7 @@ mod tests {
             p2.gps_longitude = Some(116.4);
 
             insert_photos(&pool, &[p1, p2]).await.unwrap();
-            let photos = list_filmstrip(&pool).await.unwrap();
+            let photos = list_photos(&pool, 0, 100).await.unwrap();
             assert_eq!(photos.len(), 2);
             let ids: Vec<i64> = photos.iter().map(|p| p.id).collect();
 

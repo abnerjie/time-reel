@@ -99,7 +99,7 @@ export function InfoPanel({
   if (photoId == null) {
     return (
       <aside className="flex w-72 shrink-0 flex-col border-l border-[var(--border)] bg-ink-navy/40 p-5">
-        <p className="text-xs text-moon-muted/60">拖动胶片，照片信息将在此显现</p>
+        <p className="text-xs text-moon-muted/60">选择一张照片，详细信息将在此显现</p>
       </aside>
     );
   }

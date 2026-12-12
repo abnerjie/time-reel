@@ -5,6 +5,41 @@
 
 ---
 
+## 2026-12-12 · 移除胶片浏览器 & 人脸模型许可核验
+
+### 做了什么
+
+1. **删除胶片浏览器及其引用链**
+   - 删除 `src/features/filmstrip/` 目录（`Filmstrip.tsx`、`physics.ts`、`physics.test.ts`）
+   - `src/pages/HomePage.tsx`：移除底部胶片轨道与仅服务于胶片的 `centerPhoto`/`focusId`/`locate` 状态，右侧 `InfoPanel` 改为仅响应网格单选照片
+   - `src/pages/PlayerPage.tsx`：移除底部胶片条与 `focusId`，完整保留全屏大图、`ArrowLeft`/`ArrowRight` 键盘切换、`Esc` 返回及 `Space`/按钮自动放映
+   - `src/components/PhotoGrid.tsx`：移除 `onLocate` 属性与右键菜单「在底部胶片中定位」项；同步更新 `src/components/InfoPanel.tsx` 空态文案与 `src/components/BatchActionBar.tsx` 注释
+   - `src/services/api.ts` & `src/stores/library.ts`：移除 `listFilmstrip()`，改为基于既有 `listPhotos(offset, limit)` 分页封装的 `listAllPhotos()`（每页 5000，中小库仍为单次 IPC）
+   - Rust 侧清理无调用的 `list_filmstrip`（`src-tauri/src/db.rs`、`src-tauri/src/commands.rs`、`src-tauri/src/main.rs`），`db.rs` 两条单测改调 `list_photos(&pool, 0, 100)`
+   - `src/stores/library.test.ts`：补充 `refresh()` 调用 `listAllPhotos()` 的单元测试
+2. **人脸模型许可核验与改造方案**
+   - 核验当前 `buffalo_l` 两个模型（`det_10g.onnx` / `w600k_r50.onnx`）的实际许可与上游训练数据条款
+   - 核心结论：**两模型权重均限非商业研究**（InsightFace 仅源码 MIT，预训练权重与 WIDER FACE / WebFace600K 数据均限非商业研究）
+   - 记录四条可选路线（换许可清晰的权重 YuNet/BlazeFace + `fal/AuraFace-v1`、分阶段单环节替换、MIT 源码+合规数据自训、向 InsightFace 申请授权）及本仓库 6 处精确落地接口点与缓存/迁移避坑点；本轮按需求不换模型、不改 `face*.rs`
+
+### 为什么这么定
+
+- 胶片轨道视觉与交互未达预期，用户明确要求移除但保留播放页大图/键盘/自动放映；使用 `listPhotos` 分页封装 `listAllPhotos()` 既彻底清掉 `filmstrip` 命名耦合，又避免新增 Rust 命令或硬编码上限截断大库。
+- 人脸模型权重须在公开发行前定型识别向量空间，先形成可核对的核对清单，避免误用许可受限的权重或踩中 `AuraFace-v1` 仓库内混装 SCRFD、DigiFace-1M 非商、`ensure_models` 未校验磁盘旧文件哈希等暗坑。
+
+### 怎么验证的
+
+- 全仓库源码检索（排除 `.bak-*`）：`src/` 与 `src-tauri/src/` 已无任何 `Filmstrip` / `physics` / `list_filmstrip` 引用
+- `npm run build:web`（`tsc --noEmit && vite build`）：退出码 0
+- `npx vitest run`：9 个测试文件、72 条用例全部通过（原 10 文件 78 条移除 `physics.test.ts` 7 条 + 新增 `library.test.ts` 1 条）
+
+### 遗留与风险
+
+- Linux 开发机缺 `webkit2gtk`，本次未执行 `cargo check` / `cargo test`；下次在 Windows 构建机上需跑一次 `cargo test` 复核 `db.rs` / `commands.rs` / `main.rs` 清理项
+- 公开发布前需完成候选权重在 `tract-onnx` 上的算子与聚类质量冒烟验证
+
+---
+
 ## 2026-12-08 · 地点标签：GPS 坐标 → 真实地名
 
 ### 背景

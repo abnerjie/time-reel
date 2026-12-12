@@ -209,7 +209,7 @@ export const useLibrary = create<LibraryState>((set, get) => ({
 
   refresh: async () => {
     const [photos, stats, folders, libraryPath, tags] = await Promise.all([
-      api.listFilmstrip(),
+      api.listAllPhotos(),
       api.getStats(),
       api.listLibraryFolders().catch(() => get().folders),
       api.getLibraryPath().catch(() => get().libraryPath),

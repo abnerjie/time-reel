@@ -133,7 +133,6 @@ fn main() {
             commands::list_library_folders,
             commands::rebuild_thumbnails,
             commands::list_photos,
-            commands::list_filmstrip,
             commands::get_photo,
             commands::get_stats,
             commands::toggle_favorite,

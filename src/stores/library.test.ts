@@ -5,6 +5,10 @@ import type { TagWithCount } from "@/types";
 
 vi.mock("@/services/api", async () => {
   return {
+    listAllPhotos: vi.fn(),
+    getStats: vi.fn(),
+    listLibraryFolders: vi.fn(),
+    getLibraryPath: vi.fn(),
     listTagsWithCounts: vi.fn(),
     deleteTag: vi.fn(),
   };
@@ -85,5 +89,37 @@ describe("useLibrary tag filter state", () => {
     expect(useLibrary.getState().tagLastUsedAt[1]).toBeUndefined();
     expect(useLibrary.getState().tags.map((t) => t.id)).toEqual([2, 3]);
     expect(useLibrary.getState().tagsRevision).toBe(1);
+  });
+
+  it("refresh 通过 listAllPhotos 拉取全库照片并同步状态", async () => {
+    const samplePhotos = [
+      {
+        id: 10,
+        file_path: "/lib/a.jpg",
+        file_name: "a.jpg",
+        width: 1600,
+        height: 1200,
+        taken_at: 1700000000,
+        thumb_path: "/thumbs/a.jpg",
+        decode_status: "ok" as const,
+        is_favorite: false,
+      },
+    ];
+    vi.mocked(api.listAllPhotos).mockResolvedValueOnce(samplePhotos);
+    vi.mocked(api.getStats).mockResolvedValueOnce({
+      photo_count: 1,
+      video_skipped: 0,
+      earliest_taken_at: 1700000000,
+      latest_taken_at: 1700000000,
+    });
+    vi.mocked(api.listLibraryFolders).mockResolvedValueOnce([]);
+    vi.mocked(api.getLibraryPath).mockResolvedValueOnce("/lib");
+    vi.mocked(api.listTagsWithCounts).mockResolvedValueOnce([makeTag(1, "旅行")]);
+
+    await useLibrary.getState().refresh();
+
+    expect(api.listAllPhotos).toHaveBeenCalledTimes(1);
+    expect(useLibrary.getState().photos).toEqual(samplePhotos);
+    expect(useLibrary.getState().libraryPath).toBe("/lib");
   });
 });
