@@ -10,6 +10,9 @@ pub mod models;
 #[path = "../../src/organize.rs"]
 pub mod organize;
 
+#[path = "../../src/paths.rs"]
+pub mod paths;
+
 #[path = "../../src/relocate.rs"]
 pub mod relocate;
 
@@ -3257,6 +3260,374 @@ mod tests {
         assert_eq!(entries[1]["target_name"], "妈妈");
         assert_eq!(entries[1]["target_photo_count"], 2);
         assert_eq!(entries[1]["result_name"], "妈妈");
+
+        pool.close().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // ───────────────────────── 便携模式（paths.rs）验收测试 ─────────────────────────
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    async fn open_migrated_db(db_path: &Path) -> sqlx::SqlitePool {
+        let opts = SqliteConnectOptions::new()
+            .filename(db_path)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(opts)
+            .await
+            .expect("open sqlite db");
+        sqlx::migrate!("../migrations")
+            .run(&pool)
+            .await
+            .expect("run migrations");
+        pool
+    }
+
+    #[tokio::test]
+    async fn portable_env_override_writes_db_to_custom_dir_and_leaves_profile_untouched() {
+        let base = temp_dir("portable-env");
+        let custom_dir = base.join("custom-data");
+        let exe_dir = base.join("app-bin");
+        let profile_dir = base.join("mock-appdata");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&profile_dir).unwrap();
+
+        let resolved = {
+            let _guard = ENV_LOCK.lock().unwrap();
+            let prev = std::env::var(crate::paths::ENV_DATA_DIR).ok();
+            std::env::set_var(crate::paths::ENV_DATA_DIR, &custom_dir);
+            let res =
+                crate::paths::AppPaths::resolve_from_env_and_dirs(Some(&exe_dir), &profile_dir);
+            match prev {
+                Some(v) => std::env::set_var(crate::paths::ENV_DATA_DIR, v),
+                None => std::env::remove_var(crate::paths::ENV_DATA_DIR),
+            }
+            res.expect("resolve with TIMEREEL_DATA_DIR")
+        };
+
+        assert_eq!(resolved.mode, crate::paths::StorageMode::Portable);
+        assert_eq!(resolved.source, crate::paths::DataDirSource::EnvOverride);
+        assert_eq!(resolved.data_root(), custom_dir.as_path());
+        assert!(resolved.fallback_reason.is_none());
+        assert!(resolved
+            .format_startup_log_line()
+            .contains("mode=portable"));
+
+        let db_path = resolved.db_path();
+        assert_eq!(db_path, custom_dir.join("time-reel.db"));
+        let pool = open_migrated_db(&db_path).await;
+        resolved.append_startup_log();
+
+        assert!(db_path.is_file(), "time-reel.db 应落在 TIMEREEL_DATA_DIR 下");
+        assert!(resolved.startup_log_path().is_file(), "启动日志应落在 data_root/logs 下");
+
+        // 模拟的 %APPDATA% 目录里不应出现任何新文件
+        let profile_entries: Vec<_> = fs::read_dir(&profile_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            profile_entries.is_empty(),
+            "设置 TIMEREEL_DATA_DIR 时 profile 目录不能有任何新文件: {profile_entries:?}"
+        );
+
+        pool.close().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn portable_flag_and_existing_data_dir_resolve_next_to_exe() {
+        let base = temp_dir("portable-flag");
+        let exe_with_flag = base.join("exe-flag");
+        let exe_with_data = base.join("exe-data");
+        let profile_dir = base.join("mock-appdata");
+        fs::create_dir_all(&exe_with_flag).unwrap();
+        fs::create_dir_all(exe_with_data.join("data")).unwrap();
+        fs::create_dir_all(&profile_dir).unwrap();
+
+        // 情况 A：无环境变量，但 exe 同级有空 portable.flag → 自动创建并落入 exe/data
+        fs::write(exe_with_flag.join("portable.flag"), b"").unwrap();
+        let p_flag = crate::paths::AppPaths::resolve_with_inputs(
+            None,
+            Some(&exe_with_flag),
+            &profile_dir,
+        )
+        .expect("resolve with portable.flag");
+        assert_eq!(p_flag.mode, crate::paths::StorageMode::Portable);
+        assert_eq!(p_flag.source, crate::paths::DataDirSource::PortableFlag);
+        assert_eq!(p_flag.data_root(), exe_with_flag.join("data").as_path());
+        assert!(exe_with_flag.join("data").is_dir());
+
+        let pool = open_migrated_db(&p_flag.db_path()).await;
+        assert!(exe_with_flag.join("data").join("time-reel.db").is_file());
+        pool.close().await;
+
+        // 情况 B：无环境变量、无 portable.flag，但已存在 exe/data 目录 → 同样进入便携模式
+        let p_data = crate::paths::AppPaths::resolve_with_inputs(
+            None,
+            Some(&exe_with_data),
+            &profile_dir,
+        )
+        .expect("resolve with existing data/");
+        assert_eq!(p_data.mode, crate::paths::StorageMode::Portable);
+        assert_eq!(p_data.source, crate::paths::DataDirSource::PortableDataDir);
+        assert_eq!(p_data.data_root(), exe_with_data.join("data").as_path());
+
+        // profile 目录依然完全干净
+        assert_eq!(fs::read_dir(&profile_dir).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn profile_default_when_no_env_no_flag_and_no_data_dir() {
+        let base = temp_dir("profile-default");
+        let exe_dir = base.join("exe-clean");
+        let profile_dir = base.join("mock-appdata");
+        fs::create_dir_all(&exe_dir).unwrap();
+
+        // 空白环境变量字符串应被视为未设置
+        let resolved = crate::paths::AppPaths::resolve_with_inputs(
+            Some("   "),
+            Some(&exe_dir),
+            &profile_dir,
+        )
+        .expect("resolve default profile");
+
+        assert_eq!(resolved.mode, crate::paths::StorageMode::Profile);
+        assert_eq!(resolved.source, crate::paths::DataDirSource::ProfileDefault);
+        assert_eq!(resolved.data_root(), profile_dir.as_path());
+        assert!(resolved.fallback_reason.is_none());
+        assert!(resolved.format_startup_log_line().contains("mode=profile"));
+
+        let info = resolved.to_storage_info();
+        assert!(!info.fallback_occurred);
+        assert!(info.can_convert_to_portable);
+
+        let pool = open_migrated_db(&resolved.db_path()).await;
+        assert!(profile_dir.join("time-reel.db").is_file());
+        assert!(
+            !exe_dir.join("data").exists(),
+            "非便携模式不应在 exe 旁边创建 data 目录"
+        );
+        pool.close().await;
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn portable_unwritable_data_dir_falls_back_to_profile_with_clear_error() {
+        let base = temp_dir("portable-readonly");
+        let profile_dir = base.join("mock-appdata");
+        fs::create_dir_all(&profile_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // 场景 1：exe 目录只读（含 portable.flag，无法创建 data/）
+            let ro_exe = base.join("program-files-sim");
+            fs::create_dir_all(&ro_exe).unwrap();
+            fs::write(ro_exe.join("portable.flag"), b"").unwrap();
+            fs::set_permissions(&ro_exe, fs::Permissions::from_mode(0o555)).unwrap();
+
+            let res1 = crate::paths::AppPaths::resolve_with_inputs(
+                None,
+                Some(&ro_exe),
+                &profile_dir,
+            )
+            .expect("should fallback instead of crashing");
+
+            // 先恢复权限以便清理
+            fs::set_permissions(&ro_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+            assert_eq!(res1.mode, crate::paths::StorageMode::Profile);
+            assert_eq!(res1.source, crate::paths::DataDirSource::ProfileFallback);
+            assert_eq!(res1.data_root(), profile_dir.as_path());
+            let reason1 = res1.fallback_reason.as_deref().unwrap_or("");
+            assert!(
+                reason1.contains("不可写") && reason1.contains("回退"),
+                "应返回清晰的回退原因: {reason1}"
+            );
+            let info1 = res1.to_storage_info();
+            assert!(info1.fallback_occurred);
+            assert_eq!(
+                info1.attempted_dir.as_deref(),
+                Some(ro_exe.join("data").to_string_lossy().as_ref())
+            );
+
+            // 场景 2：data/ 已存在但本身只读（chmod 0555）→ 探针写入失败并回退
+            let exe2 = base.join("exe-ro-data");
+            let ro_data = exe2.join("data");
+            fs::create_dir_all(&ro_data).unwrap();
+            fs::write(exe2.join("portable.flag"), b"").unwrap();
+            fs::set_permissions(&ro_data, fs::Permissions::from_mode(0o555)).unwrap();
+
+            let res2 = crate::paths::AppPaths::resolve_with_inputs(
+                None,
+                Some(&exe2),
+                &profile_dir,
+            )
+            .expect("should fallback on read-only existing data/");
+
+            fs::set_permissions(&ro_data, fs::Permissions::from_mode(0o755)).unwrap();
+
+            assert_eq!(res2.mode, crate::paths::StorageMode::Profile);
+            assert_eq!(res2.source, crate::paths::DataDirSource::ProfileFallback);
+            assert_eq!(res2.data_root(), profile_dir.as_path());
+            assert!(res2.fallback_reason.is_some());
+
+            // 回退后的 profile 库应可正常初始化
+            let pool = open_migrated_db(&res2.db_path()).await;
+            assert!(profile_dir.join("time-reel.db").is_file());
+            pool.close().await;
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn convert_profile_to_portable_copies_everything_rebases_caches_and_preserves_original() {
+        let base = temp_dir("convert-portable");
+        let exe_dir = base.join("app");
+        let profile_dir = base.join("mock-appdata");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&profile_dir).unwrap();
+
+        let paths = crate::paths::AppPaths::resolve_with_inputs(
+            None,
+            Some(&exe_dir),
+            &profile_dir,
+        )
+        .unwrap();
+        assert_eq!(paths.mode, crate::paths::StorageMode::Profile);
+
+        // 准备真实 profile 库 + thumbs + faces + models/face
+        let pool = open_migrated_db(&paths.db_path()).await;
+        let orig_thumb = paths.thumbs_dir().join("abc123_v2.jpg");
+        let orig_preview = paths.thumbs_dir().join("abc123_preview_v2.jpg");
+        let orig_face = paths.faces_dir().join("face_1.jpg");
+        let orig_model = paths.face_models_dir().join("det_10g.onnx");
+        fs::create_dir_all(paths.thumbs_dir()).unwrap();
+        fs::create_dir_all(paths.faces_dir()).unwrap();
+        fs::create_dir_all(paths.face_models_dir()).unwrap();
+        fs::write(&orig_thumb, b"THUMB_BYTES").unwrap();
+        fs::write(&orig_preview, b"PREVIEW_BYTES").unwrap();
+        fs::write(&orig_face, b"FACE_CROP_BYTES").unwrap();
+        fs::write(&orig_model, b"MOCK_ONNX_MODEL").unwrap();
+
+        let now = 1_750_000_000i64;
+        let photo_id: i64 = sqlx::query(
+            r#"INSERT INTO photos (
+                file_path, file_name, file_size, format, content_hash,
+                decode_status, thumb_path, preview_path, created_at, updated_at
+            ) VALUES (?, 'a.jpg', 123, 'jpg', 'abc123', 'ok', ?, ?, ?, ?)"#,
+        )
+        .bind("/photos/a.jpg")
+        .bind(orig_thumb.to_string_lossy().into_owned())
+        .bind(orig_preview.to_string_lossy().into_owned())
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        sqlx::query(
+            r#"INSERT INTO faces (
+                photo_id, person_id, box_x1, box_y1, box_x2, box_y2,
+                img_width, img_height, score, embedding, embedding_dim, model_version,
+                crop_path, created_at
+            ) VALUES (?, NULL, 0.1, 0.1, 0.3, 0.3, 800, 600, 0.99, ?, 4, 1, ?, ?)"#,
+        )
+        .bind(photo_id)
+        .bind(vec![0u8; 16])
+        .bind(orig_face.to_string_lossy().into_owned())
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 执行「转为便携模式」（仅复制，绝不删原库）
+        let report = crate::paths::convert_profile_to_portable(&pool, &paths)
+            .await
+            .expect("convert profile to portable");
+
+        assert!(report.original_preserved);
+        assert!(report.message.contains("已复制到 data\\"));
+        assert!(report.message.contains("重启后生效"));
+        assert!(report.copied_files >= 5); // db + thumb + preview + face + model
+        assert_eq!(report.rebased_cache_rows, 2); // 1 photo row + 1 face row
+
+        // 校验便携目录产物与 portable.flag
+        let flag = exe_dir.join("portable.flag");
+        let new_data = exe_dir.join("data");
+        assert!(flag.is_file());
+        assert_eq!(fs::metadata(&flag).unwrap().len(), 0);
+        assert!(new_data.join("time-reel.db").is_file());
+        assert_eq!(
+            fs::read(new_data.join("thumbs").join("abc123_v2.jpg")).unwrap(),
+            b"THUMB_BYTES"
+        );
+        assert_eq!(
+            fs::read(new_data.join("faces").join("face_1.jpg")).unwrap(),
+            b"FACE_CROP_BYTES"
+        );
+        assert_eq!(
+            fs::read(new_data.join("models").join("face").join("det_10g.onnx")).unwrap(),
+            b"MOCK_ONNX_MODEL"
+        );
+
+        // 校验复制后的便携库可正常读取，且缓存路径已重锚定至新 data/
+        let new_pool = open_migrated_db(&new_data.join("time-reel.db")).await;
+        let row = sqlx::query("SELECT file_path, thumb_path, preview_path FROM photos WHERE id = ?")
+            .bind(photo_id)
+            .fetch_one(&new_pool)
+            .await
+            .unwrap();
+        assert_eq!(row.get::<String, _>("file_path"), "/photos/a.jpg");
+        assert_eq!(
+            PathBuf::from(row.get::<String, _>("thumb_path")),
+            new_data.join("thumbs").join("abc123_v2.jpg")
+        );
+        assert_eq!(
+            PathBuf::from(row.get::<String, _>("preview_path")),
+            new_data.join("thumbs").join("abc123_preview_v2.jpg")
+        );
+        let new_crop: String = sqlx::query_scalar("SELECT crop_path FROM faces LIMIT 1")
+            .fetch_one(&new_pool)
+            .await
+            .unwrap();
+        assert_eq!(PathBuf::from(new_crop), new_data.join("faces").join("face_1.jpg"));
+        new_pool.close().await;
+
+        // 严格校验：原 profile 库与所有缓存文件完好无损、原库路径未被篡改
+        assert!(paths.db_path().is_file());
+        assert_eq!(fs::read(&orig_thumb).unwrap(), b"THUMB_BYTES");
+        assert_eq!(fs::read(&orig_preview).unwrap(), b"PREVIEW_BYTES");
+        assert_eq!(fs::read(&orig_face).unwrap(), b"FACE_CROP_BYTES");
+        assert_eq!(fs::read(&orig_model).unwrap(), b"MOCK_ONNX_MODEL");
+        let orig_thumb_in_db: String =
+            sqlx::query_scalar("SELECT thumb_path FROM photos WHERE id = ?")
+                .bind(photo_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(PathBuf::from(orig_thumb_in_db), orig_thumb);
+
+        // 模拟「重启」：再次解析时自动命中便携模式
+        let after_restart = crate::paths::AppPaths::resolve_with_inputs(
+            None,
+            Some(&exe_dir),
+            &profile_dir,
+        )
+        .unwrap();
+        assert_eq!(after_restart.mode, crate::paths::StorageMode::Portable);
+        assert_eq!(after_restart.data_root(), new_data.as_path());
 
         pool.close().await;
         let _ = fs::remove_dir_all(&base);

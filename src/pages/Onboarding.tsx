@@ -3,6 +3,7 @@ import clsx from "clsx";
 import { useLibrary } from "@/stores/library";
 import * as api from "@/services/api";
 import { formatProgressPercent, formatScanFeedback } from "@/utils/importFeedback";
+import { formatStorageFallbackNotice } from "@/utils/storageMode";
 
 /** 首次启动引导：选择照片目录（引用模式，原文件不动） */
 export function Onboarding() {
@@ -12,6 +13,8 @@ export function Onboarding() {
   const lastScan = useLibrary((s) => s.lastScan);
   const scanError = useLibrary((s) => s.scanError);
   const clearFeedback = useLibrary((s) => s.clearFeedback);
+  const storageInfo = useLibrary((s) => s.storageInfo);
+  const fallbackNotice = formatStorageFallbackNotice(storageInfo);
 
   const [path, setPath] = useState("D:\\照片");
   const [browseError, setBrowseError] = useState<string | null>(null);
@@ -45,6 +48,16 @@ export function Onboarding() {
           <span className="text-gold">「引用模式」</span>
           工作：只读取并建立索引，绝不移动、修改或删除你的原始照片；之后可随时继续追加导入更多文件夹，照片会自动按拍摄时间归入时间轴。
         </p>
+
+        {fallbackNotice && (
+          <div
+            role="alert"
+            className="mt-4 rounded-md border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-xs leading-relaxed text-amber-100"
+          >
+            <p className="font-medium text-amber-200">{fallbackNotice.title}</p>
+            <p className="mt-1 text-amber-100/90">{fallbackNotice.detail}</p>
+          </div>
+        )}
 
         <label className="mt-6 block text-xs text-moon-muted" htmlFor="onboarding-path">
           照片目录

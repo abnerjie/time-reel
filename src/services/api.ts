@@ -10,6 +10,8 @@ import type {
   BatchTrashResult,
   ClipboardCopyResult,
   ConflictPolicy,
+  ConvertToPortableReport,
+  DataStorageInfo,
   FaceScanStatus,
   LibraryAvailabilityReport,
   LibraryFolder,
@@ -449,6 +451,16 @@ export function onLibraryAvailabilityUpdated(
   cb: (r: LibraryAvailabilityReport) => void,
 ): Promise<UnlistenFn> {
   return listen<LibraryAvailabilityReport>("library://availability-updated", (e) => cb(e.payload));
+}
+
+// ───────────────────────── 数据与存储（便携模式） ─────────────────────────
+
+export function getDataStorageInfo(): Promise<DataStorageInfo> {
+  return invoke("get_data_storage_info");
+}
+
+export function convertToPortableMode(): Promise<ConvertToPortableReport> {
+  return invoke("convert_to_portable_mode");
 }
 
 /** 本地缩略图路径 → WebView 可加载的 asset:// URL（可选版本参数用于重建后绕过旧图缓存） */

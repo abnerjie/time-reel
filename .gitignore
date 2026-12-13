@@ -33,9 +33,11 @@ Thumbs.db
 # 本地备份
 *.bak-*
 
-# 发布产物（只保留使用说明，二进制不入库）
+# 发布产物（只保留使用说明，二进制与便携运行数据不入库）
 发布-Windows/*.exe
 发布-Windows/*.dll
+发布-Windows/data/
+发布-Windows/portable.flag
 
 # 搜索验证 crate 与冒烟工具的构建产物
 src-tauri/search-verify/target/

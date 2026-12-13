@@ -27,6 +27,7 @@ use crate::models::{
 };
 use crate::ops;
 use crate::organize::{self, ExecuteOptions, OrganizeExportCoordinator};
+use crate::paths::{self, AppPaths, ConvertToPortableReport, DataStorageInfo};
 use crate::relocate;
 use crate::scanner;
 use crate::thumbs;
@@ -229,13 +230,7 @@ async fn start_single_folder_scan(
     }
 
     let pool = state.pool.clone();
-    let app_data = match app.path().app_data_dir() {
-        Ok(d) => d,
-        Err(e) => {
-            lock.0.store(false, Ordering::SeqCst);
-            return Err(e.to_string());
-        }
-    };
+    let thumbs_dir = app.state::<Arc<AppPaths>>().thumbs_dir();
     let lock2 = lock.0.clone();
     let coord = auto_tag_coord.inner().clone();
 
@@ -260,7 +255,6 @@ async fn start_single_folder_scan(
         let app2 = app.clone();
         let root_clone = root.clone();
         let outcome = tauri::async_runtime::spawn_blocking(move || {
-            let thumbs_dir = app_data.join("thumbs");
             scanner::scan_dir_with_index(
                 &root_clone,
                 &thumbs_dir,
@@ -418,13 +412,7 @@ pub async fn rescan_all_folders(
     }
 
     let pool = state.pool.clone();
-    let app_data = match app.path().app_data_dir() {
-        Ok(d) => d,
-        Err(e) => {
-            lock.0.store(false, Ordering::SeqCst);
-            return Err(e.to_string());
-        }
-    };
+    let thumbs_root = app.state::<Arc<AppPaths>>().thumbs_dir();
     let lock2 = lock.0.clone();
     let coord = auto_tag_coord.inner().clone();
 
@@ -473,7 +461,7 @@ pub async fn rescan_all_folders(
             }
 
             let app2 = app.clone();
-            let thumbs_dir = app_data.join("thumbs");
+            let thumbs_dir = thumbs_root.clone();
             let index_snapshot = existing_by_hash.clone();
             let paths_snapshot = existing_paths.clone();
             let prefix = if folder_total > 1 {
@@ -658,8 +646,7 @@ pub async fn run_thumb_rebuild(
     app: AppHandle,
     pool: SqlitePool,
 ) -> Result<ThumbRebuildResult, String> {
-    let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let thumbs_dir = app_data.join("thumbs");
+    let thumbs_dir = app.state::<Arc<AppPaths>>().thumbs_dir();
     let app_for_progress = app.clone();
 
     let result = thumbs::rebuild_stale_thumbnails(&pool, &thumbs_dir, move |p: ScanProgress| {
@@ -710,8 +697,7 @@ pub async fn run_heic_recovery(
         return Ok(ThumbRebuildResult::default());
     }
 
-    let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let thumbs_dir = app_data.join("thumbs");
+    let thumbs_dir = app.state::<Arc<AppPaths>>().thumbs_dir();
     let total = jobs.len();
     let mut recovered_ids: Vec<i64> = Vec::new();
     let mut recovered_count = 0usize;
@@ -1190,11 +1176,7 @@ pub async fn trash_photos(
         return Err("所选照片记录不存在或已被移除".into());
     }
 
-    let thumbs_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("无法获取应用缓存目录：{e}"))?
-        .join("thumbs");
+    let thumbs_dir = app.state::<Arc<AppPaths>>().thumbs_dir();
 
     // 1. 先执行系统回收站操作（绝不物理删除）；单条失败保留记录
     let plan = tauri::async_runtime::spawn_blocking(move || {
@@ -1408,12 +1390,12 @@ pub async fn list_places(state: State<'_, AppState>) -> Result<PlacesOverview, S
 
 // ───────────────────────── 人物 / 人脸 ─────────────────────────
 
-/// 模型目录（应用数据目录/models/face，可被环境变量 TIME_REEL_FACE_MODEL_DIR 覆盖）与头像目录
+/// 模型目录（数据目录/models/face，可被环境变量 TIME_REEL_FACE_MODEL_DIR 覆盖）与头像目录
 fn face_dirs(app: &AppHandle) -> Result<ScanDirs, String> {
-    let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let paths = app.state::<Arc<AppPaths>>();
     Ok(ScanDirs {
-        model_dir: face::resolve_model_dir(app_data.join("models").join("face")),
-        faces_dir: app_data.join("faces"),
+        model_dir: face::resolve_model_dir(paths.face_models_dir()),
+        faces_dir: paths.faces_dir(),
     })
 }
 
@@ -2173,11 +2155,7 @@ pub async fn preview_purge_offline(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<PurgeOfflinePreview, String> {
-    let thumbs_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("无法获取应用缓存目录：{e}"))?
-        .join("thumbs");
+    let thumbs_dir = app.state::<Arc<AppPaths>>().thumbs_dir();
     relocate::preview_purge_offline(&state.pool, &thumbs_dir)
         .await
         .map_err(|e| format!("预览清理离线条目失败：{e}"))
@@ -2189,11 +2167,7 @@ pub async fn purge_offline_photos(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<PurgeOfflineResult, String> {
-    let thumbs_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("无法获取应用缓存目录：{e}"))?
-        .join("thumbs");
+    let thumbs_dir = app.state::<Arc<AppPaths>>().thumbs_dir();
     let result = relocate::purge_offline_photos(&state.pool, &thumbs_dir)
         .await
         .map_err(|e| format!("清理离线条目失败：{e}"))?;
@@ -2206,4 +2180,30 @@ pub async fn purge_offline_photos(
     }
 
     Ok(result)
+}
+
+// ───────────────────────── 数据与存储（便携模式） ─────────────────────────
+
+/// 查询当前数据目录、运行模式（便携 / 用户配置）与只读回退状态
+#[tauri::command]
+pub async fn get_data_storage_info(
+    paths: State<'_, Arc<AppPaths>>,
+) -> Result<DataStorageInfo, String> {
+    Ok(paths.to_storage_info())
+}
+
+/// 从「用户配置」模式转为「便携」模式：完整复制当前库与缓存到 `exe目录/data\` 并写入 `portable.flag`，绝不删除或修改原库
+#[tauri::command]
+pub async fn convert_to_portable_mode(
+    state: State<'_, AppState>,
+    paths: State<'_, Arc<AppPaths>>,
+    lock: State<'_, ScanLock>,
+) -> Result<ConvertToPortableReport, String> {
+    if lock.0.swap(true, Ordering::SeqCst) {
+        return Err("当前有导入或扫描任务进行中，请等待完成后再转为便携模式".into());
+    }
+    let _guard = ScanGuard::new(lock.0.clone());
+    paths::convert_profile_to_portable(&state.pool, paths.inner())
+        .await
+        .map_err(|e| format!("转为便携模式失败：{e}"))
 }

@@ -7,6 +7,7 @@ import type {
   BatchTransferResult,
   BatchTrashResult,
   ConflictPolicy,
+  DataStorageInfo,
   LibraryFolder,
   LibraryStats,
   PhotoSummary,
@@ -63,6 +64,10 @@ interface LibraryState {
   scanError: string | null;
   /** 照片右键/批量文件操作后的反馈（成功/警告/错误） */
   opFeedback: OpFeedback | null;
+  /** 当前数据目录与存储模式（便携 / 用户配置 / 只读回退） */
+  storageInfo: DataStorageInfo | null;
+  /** 用户手动关闭当次顶栏便携回退警告 */
+  storageFallbackDismissed: boolean;
   importModalOpen: boolean;
   initialized: boolean;
 
@@ -107,6 +112,8 @@ interface LibraryState {
   rebuildThumbnails: () => Promise<ThumbRebuildResult>;
   bumpThumbCacheRevision: () => void;
   dismissStaleThumbsBanner: () => void;
+  refreshStorageInfo: () => Promise<DataStorageInfo | null>;
+  dismissStorageFallbackBanner: () => void;
   openImportModal: () => void;
   closeImportModal: () => void;
   _onProgress: (p: ScanProgress) => void;
@@ -162,18 +169,22 @@ export const useLibrary = create<LibraryState>((set, get) => ({
   lastScan: null,
   scanError: null,
   opFeedback: null,
+  storageInfo: null,
+  storageFallbackDismissed: false,
   importModalOpen: false,
   initialized: false,
 
   init: async () => {
     if (get().initialized) return;
-    const [libraryPath, folders] = await Promise.all([
+    const [libraryPath, folders, storageInfo] = await Promise.all([
       api.getLibraryPath(),
       api.listLibraryFolders().catch(() => [] as LibraryFolder[]),
+      api.getDataStorageInfo ? api.getDataStorageInfo().catch(() => null) : Promise.resolve(null),
     ]);
     set({
       libraryPath: libraryPath ?? folders[0]?.path ?? null,
       folders,
+      storageInfo,
       initialized: true,
     });
     await get().refresh();
@@ -477,6 +488,19 @@ export const useLibrary = create<LibraryState>((set, get) => ({
     set((s) => ({ thumbCacheRevision: s.thumbCacheRevision + 1 })),
 
   dismissStaleThumbsBanner: () => set({ staleThumbsBannerDismissed: true }),
+
+  refreshStorageInfo: async () => {
+    if (!api.getDataStorageInfo) return get().storageInfo;
+    try {
+      const info = await api.getDataStorageInfo();
+      set({ storageInfo: info });
+      return info;
+    } catch {
+      return get().storageInfo;
+    }
+  },
+
+  dismissStorageFallbackBanner: () => set({ storageFallbackDismissed: true }),
 
   openImportModal: () => set({ importModalOpen: true }),
   closeImportModal: () => set({ importModalOpen: false }),

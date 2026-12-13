@@ -12,6 +12,8 @@
   "app": {
     "windows": [
       {
+        "label": "main",
+        "create": false,
         "title": "Time Reel · 时光映卷",
         "width": 1440,
         "height": 900,

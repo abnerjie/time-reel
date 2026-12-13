@@ -759,3 +759,39 @@ export interface PurgeOfflineResult {
   deleted_ids: number[];
   failures: PurgeOfflineFailure[];
 }
+
+// ───────────────────────── 数据与存储（便携模式） ─────────────────────────
+
+export type StorageMode = "portable" | "profile";
+
+export type DataDirSource =
+  | "env_override"
+  | "portable_flag"
+  | "portable_data_dir"
+  | "profile_default"
+  | "profile_fallback";
+
+export interface DataStorageInfo {
+  data_root: string;
+  mode: StorageMode;
+  source: DataDirSource | string;
+  exe_dir: string | null;
+  portable_data_dir: string | null;
+  profile_dir: string;
+  fallback_occurred: boolean;
+  fallback_reason: string | null;
+  attempted_dir: string | null;
+  can_convert_to_portable: boolean;
+  portable_already_prepared: boolean;
+}
+
+export interface ConvertToPortableReport {
+  target_data_dir: string;
+  flag_path: string;
+  source_data_dir: string;
+  copied_files: number;
+  copied_bytes: number;
+  rebased_cache_rows: number;
+  original_preserved: boolean;
+  message: string;
+}

@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 import { useSearchParams } from "react-router-dom";
 import clsx from "clsx";
+import { DataStorageCard } from "@/components/DataStorageCard";
 import { LibraryHealthCard } from "@/components/LibraryHealthCard";
 import { SemanticIndexCard } from "@/components/SemanticIndexCard";
 import { ThumbMaintenanceCard } from "@/components/ThumbMaintenanceCard";
@@ -168,6 +169,8 @@ export function SettingsPage() {
             {feedback.text}
           </div>
         )}
+
+        <DataStorageCard />
 
         <section
           aria-label="自动分类"

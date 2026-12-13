@@ -12,6 +12,7 @@ mod heic;
 mod models;
 mod ops;
 mod organize;
+mod paths;
 mod relocate;
 mod scanner;
 mod search;
@@ -38,23 +39,52 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let app_data = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&app_data)?;
-            let db_path = app_data.join("time-reel.db");
+            let profile_dir = app.path().app_data_dir()?;
+            let app_paths = Arc::new(paths::AppPaths::resolve_runtime(&profile_dir)?);
+            tracing::info!("{}", app_paths.format_startup_log_line());
+            if let Some(reason) = &app_paths.fallback_reason {
+                tracing::warn!("portable mode fallback: {reason}");
+            }
+            app_paths.append_startup_log();
+
+            // 允许 asset:// 协议读取当前数据目录（涵盖便携 data\thumbs、data\faces 与 TIMEREEL_DATA_DIR）
+            if let Err(e) = app
+                .asset_protocol_scope()
+                .allow_directory(app_paths.data_root(), true)
+            {
+                tracing::warn!(
+                    "注册数据目录 asset 协议白名单失败 ({}): {e}",
+                    app_paths.data_root().display()
+                );
+            }
+
+            let db_path = app_paths.db_path();
             let pool = tauri::async_runtime::block_on(db::init(&db_path))?;
+            match tauri::async_runtime::block_on(paths::reanchor_db_cache_paths(
+                &pool,
+                &app_paths.thumbs_dir(),
+                &app_paths.faces_dir(),
+            )) {
+                Ok(n) if n > 0 => {
+                    tracing::info!("已将 {n} 条缩略图/头像缓存路径重锚定至当前数据目录");
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!("重锚定缓存路径失败（不影响正常启动）: {e:#}");
+                }
+            }
+
             let scan_lock = Arc::new(AtomicBool::new(false));
             let auto_tag_coord = Arc::new(commands::AutoTagCoordinator::new());
-            let exe_dir = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
             let resource_dir = app.path().resource_dir().ok();
             let semantic_paths = search::ModelSearchPaths::from_runtime(
-                exe_dir.as_deref(),
+                app_paths.exe_dir.as_deref(),
                 resource_dir.as_deref(),
-                &app_data,
+                app_paths.data_root(),
             );
             let semantic_coord = Arc::new(search::SemanticIndexCoordinator::new(semantic_paths));
 
+            app.manage(app_paths.clone());
             app.manage(AppState { pool: pool.clone() });
             app.manage(commands::ScanLock(scan_lock.clone()));
             app.manage(auto_tag_coord.clone());
@@ -62,6 +92,17 @@ fn main() {
             app.manage(semantic_coord.clone());
             app.manage(Arc::new(organize::OrganizeExportCoordinator::new()));
             tracing::info!("database ready at {}", db_path.display());
+
+            // 按配置创建主窗口：便携模式下将 WebView2 数据目录也收敛到 <data_root>/webview2
+            if let Some(win_cfg) = app.config().app.windows.first() {
+                let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), win_cfg)?;
+                if app_paths.is_portable() {
+                    let webview_dir = app_paths.webview_data_dir();
+                    tracing::info!("webview data_directory={}", webview_dir.display());
+                    builder = builder.data_directory(webview_dir);
+                }
+                builder.build()?;
+            }
 
             // 启动时后台校验离线语义模型完整性（字节数 + BLAKE3）；缺失或损坏自动关闭语义通道，绝不阻断启动
             let semantic_for_startup = semantic_coord.clone();
@@ -289,6 +330,8 @@ fn main() {
             commands::export_offline_photos_list,
             commands::preview_purge_offline,
             commands::purge_offline_photos,
+            commands::get_data_storage_info,
+            commands::convert_to_portable_mode,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Time Reel");

@@ -6,6 +6,7 @@ import * as api from "@/services/api";
 import type { SearchSuggestions } from "@/types";
 import { formatProgressPercent, formatScanFeedback } from "@/utils/importFeedback";
 import { formatStaleThumbPrompt } from "@/utils/thumbMaintenance";
+import { formatStorageFallbackNotice } from "@/utils/storageMode";
 import {
   buildFilterChips,
   buildPreviewDictionary,
@@ -44,6 +45,9 @@ export function TopBar({ onImport, onRescan }: TopBarProps) {
   const scanError = useLibrary((s) => s.scanError);
   const opFeedback = useLibrary((s) => s.opFeedback);
   const clearFeedback = useLibrary((s) => s.clearFeedback);
+  const storageInfo = useLibrary((s) => s.storageInfo);
+  const storageFallbackDismissed = useLibrary((s) => s.storageFallbackDismissed);
+  const dismissStorageFallbackBanner = useLibrary((s) => s.dismissStorageFallbackBanner);
 
   const navigate = useNavigate();
   const location = useLocation();
@@ -152,6 +156,10 @@ export function TopBar({ onImport, onRescan }: TopBarProps) {
     setQueryText(next);
     inputRef.current?.focus();
   };
+
+  const storageFallbackNotice = storageFallbackDismissed
+    ? null
+    : formatStorageFallbackNotice(storageInfo);
 
   const activeProgress = scanning ? progress : thumbMaintenance;
   const percent = formatProgressPercent(activeProgress);
@@ -455,6 +463,30 @@ export function TopBar({ onImport, onRescan }: TopBarProps) {
           </button>
         </div>
       ) : null}
+
+      {storageFallbackNotice && (
+        <div
+          role="alert"
+          className="flex max-w-md items-center gap-2 rounded-full border border-amber-400/45 bg-amber-500/15 px-3 py-1 text-xs text-amber-100"
+        >
+          <button
+            type="button"
+            onClick={() => navigate("/settings")}
+            title={`${storageFallbackNotice.detail}（点击前往设置页查看）`}
+            className="truncate text-left transition-colors hover:text-gold"
+          >
+            {storageFallbackNotice.compactText}
+          </button>
+          <button
+            type="button"
+            onClick={dismissStorageFallbackBanner}
+            aria-label="关闭便携回退提示"
+            className="shrink-0 opacity-70 transition-opacity hover:opacity-100"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {staleThumbPrompt && (
         <div
