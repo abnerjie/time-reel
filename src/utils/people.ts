@@ -1,4 +1,11 @@
-import type { FaceScanStatus, OrganizeSource, PersonSummary } from "@/types";
+import type {
+  FaceScanStatus,
+  OrganizeSource,
+  PersonMergeNameRule,
+  PersonMergePreview,
+  PersonSummary,
+  RenameDuplicateMatch,
+} from "@/types";
 import type { OrganizeTemplateSample } from "@/utils/organize";
 
 const ACTIVE_PHASES = new Set(["downloading", "loading", "scanning", "clustering"]);
@@ -254,4 +261,201 @@ export function buildPeopleExportSelection(
     sourceLabel,
     templateSample,
   };
+}
+
+// ───────────────────────── 人物合并纯函数 ─────────────────────────
+
+/** 规范化人物展示名（未命名使用「未命名 N」，空串兜底「未命名 #id」） */
+export function getPersonDisplayLabel(person: PersonSummary): string {
+  const display = person.display_name?.trim();
+  if (display) return display;
+  const rawName = person.name?.trim();
+  if (rawName) return rawName;
+  return `未命名 #${person.id}`;
+}
+
+/** 格式化人物标签：名字（M 张 / F 张脸） */
+export function formatPersonBadgeLabel(person: PersonSummary): string {
+  const label = getPersonDisplayLabel(person);
+  const photos = Math.max(0, person.photo_count);
+  const faces = Math.max(0, person.face_count);
+  return `${label}（${photos} 张 / ${faces} 张脸）`;
+}
+
+/** 从人物列表中过滤出可选的合并目标（严格排除所有源人物 ID） */
+export function getMergeTargetCandidates(
+  people: readonly PersonSummary[],
+  excludedSourceIds: readonly number[],
+): PersonSummary[] {
+  const excluded = new Set(excludedSourceIds);
+  return people.filter((p) => !excluded.has(p.id));
+}
+
+/**
+ * 解析多选合并方案：
+ * - 必须已选 >= 2 个人物，且显式选择其中一个作为目标（targetId != null）；
+ * - 其余全部作为源，按列表展示顺序并入所选目标。
+ */
+export function resolveMultiMergePlan(
+  selectedPeople: readonly PersonSummary[],
+  targetId: number | null,
+): { target: PersonSummary; sources: PersonSummary[] } | null {
+  if (selectedPeople.length < 2 || targetId == null) {
+    return null;
+  }
+  const target = selectedPeople.find((p) => p.id === targetId);
+  if (!target) return null;
+  const sources = selectedPeople.filter((p) => p.id !== targetId);
+  if (sources.length === 0) return null;
+  return { target, sources };
+}
+
+/** 构造人物合并确认预览与文案（涵盖命名/未命名全部 4 种组合与 N = M + K 计数） */
+export function buildPersonMergePreview(
+  sources: readonly PersonSummary[],
+  target: PersonSummary | null,
+): PersonMergePreview | null {
+  if (!target) return null;
+  const seen = new Set<number>([target.id]);
+  const validSources: PersonSummary[] = [];
+  for (const s of sources) {
+    if (seen.has(s.id)) continue;
+    seen.add(s.id);
+    validSources.push(s);
+  }
+  if (validSources.length === 0) return null;
+
+  const sourcePhotoTotal = validSources.reduce(
+    (sum, s) => sum + Math.max(0, s.photo_count),
+    0,
+  );
+  const sourceFaceTotal = validSources.reduce(
+    (sum, s) => sum + Math.max(0, s.face_count),
+    0,
+  );
+  const targetPhotoCount = Math.max(0, target.photo_count);
+  const targetFaceCount = Math.max(0, target.face_count);
+  const estimatedTotalPhotos = targetPhotoCount + sourcePhotoTotal;
+  const estimatedTotalFaces = targetFaceCount + sourceFaceTotal;
+
+  const targetTrimmedName =
+    target.is_named && target.name?.trim() ? target.name.trim() : null;
+  const namedSources = validSources
+    .map((s) => (s.is_named && s.name?.trim() ? s.name.trim() : null))
+    .filter((n): n is string => Boolean(n));
+  const firstNamedSource = namedSources[0] ?? null;
+
+  let nameRule: PersonMergeNameRule;
+  let resultingName: string;
+  let nameNoticeText: string;
+
+  if (!targetTrimmedName && firstNamedSource) {
+    nameRule = "inherit-source";
+    resultingName = firstNamedSource;
+    const distinctSourceNames = new Set(namedSources);
+    nameNoticeText =
+      distinctSourceNames.size > 1
+        ? `合并后保留源名字「${resultingName}」，可在合并后重命名`
+        : `合并后保留源名字「${resultingName}」`;
+  } else if (targetTrimmedName && firstNamedSource) {
+    resultingName = targetTrimmedName;
+    const hasDifferentSourceName = namedSources.some((n) => n !== targetTrimmedName);
+    if (hasDifferentSourceName) {
+      nameRule = "both-named-keep-target";
+      nameNoticeText = `合并后保留目标名字「${resultingName}」，可在合并后重命名`;
+    } else {
+      nameRule = "keep-target";
+      nameNoticeText = `合并后保留目标名字「${resultingName}」`;
+    }
+  } else if (targetTrimmedName) {
+    nameRule = "keep-target";
+    resultingName = targetTrimmedName;
+    nameNoticeText = `合并后保留目标名字「${resultingName}」`;
+  } else {
+    nameRule = "both-unnamed";
+    resultingName = getPersonDisplayLabel(target);
+    nameNoticeText = `合并后仍为「${resultingName}」，可在合并后重命名`;
+  }
+
+  const targetBadge = formatPersonBadgeLabel(target);
+  const targetLabel = getPersonDisplayLabel(target);
+  let summaryText: string;
+  if (validSources.length === 1) {
+    const src = validSources[0];
+    const srcBadge = formatPersonBadgeLabel(src);
+    const srcLabel = getPersonDisplayLabel(src);
+    summaryText = `把 ${srcBadge} 并入 ${targetBadge}；合并后 ${srcLabel} 组消失，${srcLabel} 的照片和脸会归到 ${targetLabel}，共 ${estimatedTotalPhotos} 张`;
+  } else {
+    const srcBadges = validSources.map(formatPersonBadgeLabel).join("、");
+    summaryText = `把 ${srcBadges} 并入 ${targetBadge}；合并后这 ${validSources.length} 组消失，它们的照片和脸会归到 ${targetLabel}，共 ${estimatedTotalPhotos} 张`;
+  }
+
+  return {
+    sources: validSources,
+    target,
+    sourcePhotoTotal,
+    sourceFaceTotal,
+    targetPhotoCount,
+    targetFaceCount,
+    estimatedTotalPhotos,
+    estimatedTotalFaces,
+    resultingName,
+    nameRule,
+    summaryText,
+    nameNoticeText,
+  };
+}
+
+/** 校验合并弹窗是否允许提交（必须有有效预览、勾选不可撤销确认、且非执行中） */
+export function canSubmitMerge(
+  preview: PersonMergePreview | null,
+  acknowledgedIrreversible: boolean,
+  busy: boolean,
+): boolean {
+  return preview !== null && acknowledgedIrreversible && !busy;
+}
+
+/** 格式化合并完成后的成功提示文案 */
+export function formatMergeSuccessToast(
+  sources: readonly PersonSummary[],
+  targetDisplayName: string,
+  finalPhotoCount: number,
+): string {
+  const sourceLabels = sources.map(getPersonDisplayLabel).join("、");
+  return `已把 ${sourceLabels} 并入 ${targetDisplayName}，现在共 ${Math.max(0, finalPhotoCount)} 张`;
+}
+
+const RENAME_DUPLICATE_RE = /已有人物叫「([^」]+)」/;
+
+/**
+ * 识别 `rename_person` 返回的撞名错误（如「已有人物叫「妈妈」。如果是同一个人，请使用「合并」…」）
+ * 并定位对应的目标人物。非撞名错误返回 null。
+ */
+export function detectRenameDuplicateConflict(
+  errorMessage: string | null | undefined,
+  people: readonly PersonSummary[],
+  currentPersonId: number,
+): RenameDuplicateMatch | null {
+  if (!errorMessage) return null;
+  const match = errorMessage.match(RENAME_DUPLICATE_RE);
+  if (!match) return null;
+  const conflictName = match[1].trim();
+  if (!conflictName) return null;
+
+  const targetPerson =
+    people.find(
+      (p) =>
+        p.id !== currentPersonId &&
+        ((p.is_named && p.name?.trim() === conflictName) ||
+          p.display_name.trim() === conflictName),
+    ) ?? null;
+
+  return { conflictName, targetPerson };
+}
+
+/** 判断重命名撞名错误是否具备直接展示「合并到「X」」按钮的条件 */
+export function shouldShowRenameMergeAction(
+  conflict: RenameDuplicateMatch | null,
+): conflict is RenameDuplicateMatch & { targetPerson: PersonSummary } {
+  return Boolean(conflict && conflict.targetPerson);
 }

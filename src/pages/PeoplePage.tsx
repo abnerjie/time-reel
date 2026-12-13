@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import clsx from "clsx";
 import * as api from "@/services/api";
@@ -6,22 +6,36 @@ import { thumbUrl } from "@/services/api";
 import { useLibrary } from "@/stores/library";
 import { PhotoGrid } from "@/components/PhotoGrid";
 import { OrganizeExportModal } from "@/components/OrganizeExportModal";
+import { PhotoContextMenu, type ContextMenuSection } from "@/components/PhotoContextMenu";
+import {
+  MergePeopleModal,
+  type MergePeopleSession,
+} from "@/components/MergePeopleModal";
 import { extractErrorMessage } from "@/utils/importFeedback";
 import { formatPlaceDateSpan } from "@/utils/places";
 import {
   buildPeopleExportSelection,
+  detectRenameDuplicateConflict,
   findSelectedPerson,
   formatFaceScanProgress,
+  formatMergeSuccessToast,
   getFaceScanError,
   getPersonAvatarFallback,
+  getPersonDisplayLabel,
   isFaceScanRunning,
   resolvePeopleEmptyState,
   selectExportablePersonIds,
+  shouldShowRenameMergeAction,
   sortPeople,
   summarizePeopleHeader,
   togglePersonSelection,
 } from "@/utils/people";
-import type { FaceScanStatus, PersonSummary, PhotoSummary } from "@/types";
+import type {
+  FaceScanStatus,
+  PersonSummary,
+  PhotoSummary,
+  RenameDuplicateMatch,
+} from "@/types";
 
 const PERSON_PHOTOS_PAGE_SIZE = 200;
 const FACE_POLL_INTERVAL_MS = 1500;
@@ -101,28 +115,37 @@ function PersonCard({
   person,
   checked,
   editing,
+  canMerge,
   savingRename,
   renameError,
+  renameDuplicate,
   onToggleCheck,
   onSelect,
   onStartRename,
+  onStartMerge,
+  onStartMergeToTarget,
+  onContextMenu,
   onCancelRename,
   onCommitRename,
 }: {
   person: PersonSummary;
   checked: boolean;
   editing: boolean;
+  canMerge: boolean;
   savingRename: boolean;
   renameError: string | null;
+  renameDuplicate: RenameDuplicateMatch | null;
   onToggleCheck: (personId: number) => void;
   onSelect: (personId: number) => void;
   onStartRename: (person: PersonSummary) => void;
+  onStartMerge: (person: PersonSummary) => void;
+  onStartMergeToTarget: (source: PersonSummary, target: PersonSummary) => void;
+  onContextMenu: (e: MouseEvent<HTMLDivElement>, person: PersonSummary) => void;
   onCancelRename: () => void;
   onCommitRename: (personId: number, nextName: string) => Promise<void>;
 }) {
   const [draft, setDraft] = useState(person.is_named ? (person.name ?? "") : "");
   const inputRef = useRef<HTMLInputElement>(null);
-  const canCheck = person.photo_count > 0;
 
   useEffect(() => {
     if (editing) {
@@ -134,8 +157,13 @@ function PersonCard({
     }
   }, [editing, person.is_named, person.name]);
 
-  const handleCardActivate = () => {
+  const handleCardActivate = (e?: MouseEvent<HTMLDivElement>) => {
     if (editing) return;
+    if (e && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      onToggleCheck(person.id);
+      return;
+    }
     onSelect(person.id);
   };
 
@@ -143,8 +171,13 @@ function PersonCard({
     <div
       role="button"
       tabIndex={0}
-      aria-label={`${person.display_name}，共 ${person.photo_count} 张照片`}
-      onClick={handleCardActivate}
+      aria-label={`${person.display_name}，共 ${person.photo_count} 张照片，${person.face_count} 张脸`}
+      onClick={(e) => handleCardActivate(e)}
+      onContextMenu={(e) => {
+        if (editing) return;
+        e.preventDefault();
+        onContextMenu(e, person);
+      }}
       onKeyDown={(e) => {
         if (editing) return;
         if (e.key === "Enter" || e.key === " ") {
@@ -165,39 +198,50 @@ function PersonCard({
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => e.stopPropagation()}
             title={
-              canCheck
-                ? checked
-                  ? `取消选择「${person.display_name}」`
-                  : `勾选「${person.display_name}」用于整理导出`
-                : "该人物暂无可导出照片"
+              checked
+                ? `取消选择「${person.display_name}」`
+                : `勾选「${person.display_name}」（可 Ctrl/⌘ 点击多选合并或整理导出）`
             }
             className={clsx(
-              "absolute left-2.5 top-2.5 z-10 flex h-6 w-6 items-center justify-center rounded-md border backdrop-blur-sm transition-all",
+              "absolute left-2.5 top-2.5 z-10 flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border backdrop-blur-sm transition-all",
               checked
                 ? "border-gold/80 bg-ink/90 opacity-100"
                 : "border-[var(--border)] bg-ink/75 opacity-80 hover:border-gold/60 hover:opacity-100",
-              canCheck ? "cursor-pointer" : "cursor-not-allowed opacity-35",
             )}
           >
             <input
               type="checkbox"
-              disabled={!canCheck}
               checked={checked}
               onChange={() => onToggleCheck(person.id)}
               aria-label={`选择人物 ${person.display_name}`}
-              className="h-3.5 w-3.5 cursor-pointer accent-[#d4af7a] disabled:cursor-not-allowed"
+              className="h-3.5 w-3.5 cursor-pointer accent-[#d4af7a]"
             />
           </label>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onStartRename(person);
-            }}
-            className="absolute right-2.5 top-2.5 rounded-full border border-[var(--border)] bg-ink/85 px-2.5 py-0.5 text-[11px] text-moon-muted opacity-0 backdrop-blur-sm transition-all hover:border-gold/50 hover:text-gold focus:opacity-100 group-hover:opacity-100"
-          >
-            重命名
-          </button>
+          <div className="absolute right-2.5 top-2.5 z-10 flex items-center gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+            {canMerge && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onStartMerge(person);
+                }}
+                title={`把「${person.display_name}」合并到其他人物`}
+                className="rounded-full border border-[var(--border)] bg-ink/85 px-2 py-0.5 text-[11px] text-moon-muted backdrop-blur-sm transition-colors hover:border-gold/50 hover:text-gold"
+              >
+                合并到…
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onStartRename(person);
+              }}
+              className="rounded-full border border-[var(--border)] bg-ink/85 px-2 py-0.5 text-[11px] text-moon-muted backdrop-blur-sm transition-colors hover:border-gold/50 hover:text-gold"
+            >
+              重命名
+            </button>
+          </div>
         </>
       )}
 
@@ -247,9 +291,23 @@ function PersonCard({
               </button>
             </div>
             {renameError && (
-              <p className="break-words text-[11px] leading-snug text-red-200">
-                {renameError}
-              </p>
+              <div className="space-y-1.5">
+                <p className="break-words text-[11px] leading-snug text-red-200">
+                  {renameError}
+                </p>
+                {shouldShowRenameMergeAction(renameDuplicate) && (
+                  <button
+                    type="button"
+                    disabled={savingRename}
+                    onClick={() =>
+                      onStartMergeToTarget(person, renameDuplicate.targetPerson)
+                    }
+                    className="w-full rounded-md border border-gold/55 bg-gold/15 px-2.5 py-1 text-[11px] font-medium text-gold transition-colors hover:bg-gold/25 disabled:opacity-45"
+                  >
+                    合并到「{renameDuplicate.conflictName}」
+                  </button>
+                )}
+              </div>
             )}
           </div>
         ) : (
@@ -261,7 +319,7 @@ function PersonCard({
               {person.display_name}
             </h3>
             <p className="mt-1 font-mono text-xs tabular-nums text-moon-muted">
-              {person.photo_count} 张
+              {person.photo_count} 张 · {person.face_count} 张脸
             </p>
           </>
         )}
@@ -314,14 +372,29 @@ export function PeoplePage() {
   const [detailError, setDetailError] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
 
-  // 列表层多选导出状态
+  // 列表层多选状态（用于多选合并与批量整理导出）
   const [checkedPersonIds, setCheckedPersonIds] = useState<number[]>([]);
   const [batchExportOpen, setBatchExportOpen] = useState(false);
 
-  const refreshPeople = useCallback(async () => {
+  // 人物卡右键菜单状态
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    person: PersonSummary;
+  } | null>(null);
+
+  // 人物合并弹窗状态
+  const [mergeSession, setMergeSession] = useState<MergePeopleSession | null>(null);
+  const [merging, setMerging] = useState(false);
+  const [mergeProgressText, setMergeProgressText] = useState<string | null>(null);
+  const [mergeError, setMergeError] = useState<string | null>(null);
+
+  const refreshPeople = useCallback(async (): Promise<PersonSummary[]> => {
     const list = await api.listPeople();
-    setPeople(sortPeople(list));
+    const sorted = sortPeople(list);
+    setPeople(sorted);
     setPeopleRevision((v) => v + 1);
+    return sorted;
   }, []);
 
   // 初始加载：获取扫描状态与人物列表
@@ -411,23 +484,39 @@ export function PeoplePage() {
     () => selectExportablePersonIds(people, true),
     [people],
   );
+  const allPersonIds = useMemo(() => people.map((p) => p.id), [people]);
 
-  // 人物列表刷新时自动剔除已不存在或无照片的已选人物 ID
+  // 人物列表刷新时自动剔除已不存在的已选人物 ID
   useEffect(() => {
-    const valid = new Set(exportablePersonIds);
+    const valid = new Set(allPersonIds);
     setCheckedPersonIds((prev) => {
       const next = prev.filter((id) => valid.has(id));
       return next.length === prev.length ? prev : next;
     });
-  }, [exportablePersonIds]);
+  }, [allPersonIds]);
 
   const checkedPersonSet = useMemo(
     () => new Set(checkedPersonIds),
     [checkedPersonIds],
   );
+  const checkedPeople = useMemo(() => {
+    if (checkedPersonIds.length === 0) return [];
+    const byId = new Map(people.map((p) => [p.id, p]));
+    const out: PersonSummary[] = [];
+    const seen = new Set<number>();
+    for (const id of checkedPersonIds) {
+      if (seen.has(id)) continue;
+      const p = byId.get(id);
+      if (!p) continue;
+      seen.add(id);
+      out.push(p);
+    }
+    return out;
+  }, [checkedPersonIds, people]);
+
   const allPeopleSelected =
-    exportablePersonIds.length > 0 &&
-    exportablePersonIds.every((id) => checkedPersonSet.has(id));
+    allPersonIds.length > 0 &&
+    allPersonIds.every((id) => checkedPersonSet.has(id));
 
   const peopleExportSelection = useMemo(
     () => buildPeopleExportSelection(people, checkedPersonIds),
@@ -442,11 +531,11 @@ export function PeoplePage() {
     setCheckedPersonIds((prev) => {
       const prevSet = new Set(prev);
       const isAll =
-        exportablePersonIds.length > 0 &&
-        exportablePersonIds.every((id) => prevSet.has(id));
-      return isAll ? [] : [...exportablePersonIds];
+        allPersonIds.length > 0 &&
+        allPersonIds.every((id) => prevSet.has(id));
+      return isAll ? [] : [...allPersonIds];
     });
-  }, [exportablePersonIds]);
+  }, [allPersonIds]);
 
   const handleSelectNamedPeople = useCallback(() => {
     setCheckedPersonIds([...exportableNamedPersonIds]);
@@ -455,6 +544,152 @@ export function PeoplePage() {
   const handleClearPeopleSelection = useCallback(() => {
     setCheckedPersonIds([]);
   }, []);
+
+  const openSingleMerge = useCallback(
+    (source: PersonSummary, initialTarget?: PersonSummary | null, originHint?: string) => {
+      setContextMenu(null);
+      setRenamingId(null);
+      setRenameError(null);
+      setMergeError(null);
+      setMergeProgressText(null);
+      setMergeSession({
+        mode: "single",
+        source,
+        initialTargetId: initialTarget?.id ?? null,
+        originHint,
+      });
+    },
+    [],
+  );
+
+  const openMultiMerge = useCallback(() => {
+    if (checkedPeople.length < 2) return;
+    setContextMenu(null);
+    setRenamingId(null);
+    setRenameError(null);
+    setMergeError(null);
+    setMergeProgressText(null);
+    setMergeSession({
+      mode: "multi",
+      selectedPeople: checkedPeople,
+    });
+  }, [checkedPeople]);
+
+  const handleStartMergeFromRenameConflict = useCallback(
+    (source: PersonSummary, target: PersonSummary) => {
+      openSingleMerge(
+        source,
+        target,
+        `目标名称「${getPersonDisplayLabel(target)}」已存在，可直接将两组人物合并为一处。`,
+      );
+    },
+    [openSingleMerge],
+  );
+
+  const handleCloseMergeModal = useCallback(() => {
+    if (merging) return;
+    setMergeSession(null);
+    setMergeError(null);
+    setMergeProgressText(null);
+  }, [merging]);
+
+  const handleConfirmMerge = useCallback(
+    async (sources: PersonSummary[], target: PersonSummary) => {
+      if (merging || sources.length === 0) return;
+      setMerging(true);
+      setMergeError(null);
+      const targetLabel = getPersonDisplayLabel(target);
+      const mergedSources: PersonSummary[] = [];
+
+      try {
+        for (let idx = 0; idx < sources.length; idx++) {
+          const src = sources[idx];
+          const srcLabel = getPersonDisplayLabel(src);
+          setMergeProgressText(
+            sources.length === 1
+              ? `正在把 ${srcLabel} 并入 ${targetLabel}…`
+              : `正在合并第 ${idx + 1}/${sources.length} 组（把 ${srcLabel} 并入 ${targetLabel}）…`,
+          );
+          await api.mergePeople(src.id, target.id);
+          mergedSources.push(src);
+        }
+
+        setMergeProgressText("正在刷新人物列表与统计…");
+        const freshPeople = await refreshPeople();
+        await Promise.allSettled([
+          api.getFaceScanStatus().then((s) => setScanStatus(s)),
+          loadTags(),
+        ]);
+
+        const updatedTarget = freshPeople.find((p) => p.id === target.id) ?? null;
+        if (updatedTarget) {
+          setFetchedSelectedPerson((prev) =>
+            prev?.id === updatedTarget.id ? updatedTarget : prev,
+          );
+        }
+
+        const mergedSourceIds = new Set(mergedSources.map((s) => s.id));
+        if (selectedPersonId != null && mergedSourceIds.has(selectedPersonId)) {
+          if (updatedTarget) {
+            setSearchParams({ person: String(updatedTarget.id) });
+          } else {
+            setSearchParams({});
+          }
+        }
+
+        setCheckedPersonIds([]);
+        setMergeSession(null);
+        setMergeProgressText(null);
+
+        const finalName = updatedTarget
+          ? getPersonDisplayLabel(updatedTarget)
+          : target.is_named && target.name?.trim()
+            ? target.name.trim()
+            : sources.find((s) => s.is_named && s.name?.trim())?.name?.trim() ??
+              targetLabel;
+        const finalPhotoCount =
+          updatedTarget?.photo_count ??
+          target.photo_count + sources.reduce((sum, s) => sum + s.photo_count, 0);
+
+        setOpFeedback({
+          kind: "success",
+          text: formatMergeSuccessToast(mergedSources, finalName, finalPhotoCount),
+        });
+      } catch (err) {
+        const rawMsg = extractErrorMessage(err);
+        const partialNote =
+          mergedSources.length > 0
+            ? `（已合并 ${mergedSources.map(getPersonDisplayLabel).join("、")}，后续合并中止）`
+            : "";
+        const fullMsg = `${rawMsg}${partialNote}`;
+        setMergeError(fullMsg);
+        setMergeProgressText(null);
+        setOpFeedback({ kind: "error", text: fullMsg });
+
+        // 即使部分失败也刷新列表与统计，避免界面残留已消失的源人物
+        await Promise.allSettled([
+          refreshPeople(),
+          api.getFaceScanStatus().then((s) => setScanStatus(s)),
+          loadTags(),
+        ]);
+      } finally {
+        setMerging(false);
+      }
+    },
+    [loadTags, merging, refreshPeople, selectedPersonId, setOpFeedback, setSearchParams],
+  );
+
+  const activeRenameDuplicate = useMemo(() => {
+    if (renamingId == null || !renameError) return null;
+    return detectRenameDuplicateConflict(renameError, people, renamingId);
+  }, [people, renameError, renamingId]);
+
+  const handlePersonContextMenu = useCallback(
+    (e: MouseEvent<HTMLDivElement>, person: PersonSummary) => {
+      setContextMenu({ x: e.clientX, y: e.clientY, person });
+    },
+    [],
+  );
 
   // 直接打开 ?person=ID 时，如果列表里还没找到，单独拉一次 get_person
   useEffect(() => {
@@ -724,22 +959,50 @@ export function PeoplePage() {
                     </button>
                   </div>
                   {renameError && (
-                    <p className="text-xs text-red-200">{renameError}</p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-xs text-red-200">{renameError}</p>
+                      {shouldShowRenameMergeAction(activeRenameDuplicate) && (
+                        <button
+                          type="button"
+                          disabled={savingRename}
+                          onClick={() =>
+                            handleStartMergeFromRenameConflict(
+                              selectedPerson,
+                              activeRenameDuplicate.targetPerson,
+                            )
+                          }
+                          className="rounded-full border border-gold/55 bg-gold/15 px-2.5 py-0.5 text-[11px] font-medium text-gold transition-colors hover:bg-gold/25 disabled:opacity-45"
+                        >
+                          合并到「{activeRenameDuplicate.conflictName}」
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               ) : (
-                <div className="flex items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <h2 className="truncate font-serif text-2xl tracking-wide text-moon">
                     {selectedPerson ? selectedPerson.display_name : "人物照片"}
                   </h2>
                   {selectedPerson && (
-                    <button
-                      type="button"
-                      onClick={() => handleStartRename(selectedPerson)}
-                      className="shrink-0 rounded-full border border-[var(--border)] px-2.5 py-0.5 text-[11px] text-moon-muted transition-colors hover:border-gold/50 hover:text-gold"
-                    >
-                      重命名
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleStartRename(selectedPerson)}
+                        className="shrink-0 rounded-full border border-[var(--border)] px-2.5 py-0.5 text-[11px] text-moon-muted transition-colors hover:border-gold/50 hover:text-gold"
+                      >
+                        重命名
+                      </button>
+                      {people.length >= 2 && (
+                        <button
+                          type="button"
+                          onClick={() => openSingleMerge(selectedPerson)}
+                          className="shrink-0 rounded-full border border-[var(--border)] px-2.5 py-0.5 text-[11px] text-moon-muted transition-colors hover:border-gold/50 hover:text-gold"
+                        >
+                          合并到…
+                        </button>
+                      )}
+                    </>
                   )}
                 </div>
               )}
@@ -750,6 +1013,12 @@ export function PeoplePage() {
                   {selectedPerson ? selectedPerson.photo_count : livePersonPhotos.length}
                 </span>{" "}
                 张照片
+                {selectedPerson && (
+                  <>
+                    {" "}
+                    · <span className="font-mono text-gold">{selectedPerson.face_count}</span> 张脸
+                  </>
+                )}
                 {dateSpan && ` · ${dateSpan}`}
               </p>
             </div>
@@ -830,6 +1099,16 @@ export function PeoplePage() {
           selectedItemCount={1}
           onClose={() => setExportOpen(false)}
         />
+
+        <MergePeopleModal
+          session={mergeSession}
+          allPeople={people}
+          busy={merging}
+          progressText={mergeProgressText}
+          errorText={mergeError}
+          onCancel={handleCloseMergeModal}
+          onConfirm={handleConfirmMerge}
+        />
       </div>
     );
   }
@@ -840,6 +1119,44 @@ export function PeoplePage() {
   const scanError = getFaceScanError(scanStatus);
   const emptyState = resolvePeopleEmptyState(scanStatus, people.length);
   const combinedError = actionError ?? scanError;
+
+  const contextMenuSections: ContextMenuSection[] = contextMenu
+    ? [
+        {
+          id: "primary",
+          items: [
+            {
+              id: "open",
+              label: "查看照片",
+              onSelect: () => openPerson(contextMenu.person.id),
+            },
+            {
+              id: "rename",
+              label: "重命名",
+              onSelect: () => handleStartRename(contextMenu.person),
+            },
+            {
+              id: "merge",
+              label: "合并到…",
+              disabled: people.length < 2,
+              onSelect: () => openSingleMerge(contextMenu.person),
+            },
+          ],
+        },
+        {
+          id: "selection",
+          items: [
+            {
+              id: "toggle-select",
+              label: checkedPersonSet.has(contextMenu.person.id)
+                ? "取消勾选此人物"
+                : "勾选此人物（多选合并/导出）",
+              onSelect: () => handleTogglePersonCheck(contextMenu.person.id),
+            },
+          ],
+        },
+      ]
+    : [];
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -917,57 +1234,6 @@ export function PeoplePage() {
           )}
         </div>
       </header>
-
-      {/* 列表层多选人物时的吸顶批量导出操作栏 */}
-      {peopleExportSelection && (
-        <div
-          role="toolbar"
-          aria-label="人物整理导出操作栏"
-          className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-gold/25 bg-ink-navy/95 px-6 py-2.5 shadow-[0_8px_30px_rgba(0,0,0,0.45)] backdrop-blur-md"
-        >
-          <div className="flex flex-wrap items-center gap-2.5 text-xs">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-gold/15 px-2.5 py-0.5 font-medium text-gold">
-              已选 <span className="font-mono">{peopleExportSelection.personIds.length}</span> 位人物
-            </span>
-            {peopleExportSelection.hasUnnamed && (
-              <span className="text-[11px] text-moon-muted">
-                未命名人物将按「未命名 N」创建目录
-              </span>
-            )}
-            {exportableNamedPersonIds.length > 0 &&
-              exportableNamedPersonIds.length < exportablePersonIds.length && (
-                <button
-                  type="button"
-                  onClick={handleSelectNamedPeople}
-                  className="px-1.5 py-0.5 text-moon-muted transition-colors hover:text-gold"
-                >
-                  仅选已命名 ({exportableNamedPersonIds.length})
-                </button>
-              )}
-            <button
-              type="button"
-              onClick={handleToggleSelectAllPeople}
-              className="px-1.5 py-0.5 text-moon-muted transition-colors hover:text-gold"
-            >
-              {allPeopleSelected ? "取消全选" : "全选全部"}
-            </button>
-            <button
-              type="button"
-              onClick={handleClearPeopleSelection}
-              className="px-1.5 py-0.5 text-moon-muted transition-colors hover:text-moon"
-            >
-              取消选择
-            </button>
-          </div>
-          <button
-            type="button"
-            onClick={() => setBatchExportOpen(true)}
-            className="rounded-md bg-gold px-3.5 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-[#e3c08e]"
-          >
-            ✦ 整理导出…
-          </button>
-        </div>
-      )}
 
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
         {initialLoading && scanStatus === null ? (
@@ -1078,11 +1344,16 @@ export function PeoplePage() {
                     person={person}
                     checked={checkedPersonSet.has(person.id)}
                     editing={renamingId === person.id}
+                    canMerge={people.length >= 2}
                     savingRename={savingRename}
                     renameError={renamingId === person.id ? renameError : null}
+                    renameDuplicate={renamingId === person.id ? activeRenameDuplicate : null}
                     onToggleCheck={handleTogglePersonCheck}
                     onSelect={openPerson}
                     onStartRename={handleStartRename}
+                    onStartMerge={(p) => openSingleMerge(p)}
+                    onStartMergeToTarget={handleStartMergeFromRenameConflict}
+                    onContextMenu={handlePersonContextMenu}
                     onCancelRename={handleCancelRename}
                     onCommitRename={handleCommitRename}
                   />
@@ -1093,6 +1364,85 @@ export function PeoplePage() {
         )}
       </div>
 
+      {/* 底部批量操作条：多选人物（Ctrl/⌘ 点击或勾选）时展示；选 >= 2 个时出现「合并…」 */}
+      {checkedPeople.length > 0 && (
+        <div
+          role="toolbar"
+          aria-label="人物批量操作栏"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-gold/25 bg-ink-navy/95 px-6 py-3 shadow-[0_-8px_30px_rgba(0,0,0,0.45)] backdrop-blur-md"
+        >
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-gold/15 px-2.5 py-0.5 font-medium text-gold">
+              已选 <span className="font-mono">{checkedPeople.length}</span> 位人物
+            </span>
+            {checkedPeople.length === 1 && people.length >= 2 && (
+              <span className="text-[11px] text-moon-muted">
+                再选至少 1 位人物即可批量合并（可 Ctrl/⌘ 点击卡片）
+              </span>
+            )}
+            {checkedPeople.length >= 2 && (
+              <span className="text-[11px] text-moon-muted">
+                点击「合并…」后可先选保留哪一个作为目标
+              </span>
+            )}
+            {exportableNamedPersonIds.length > 0 &&
+              exportableNamedPersonIds.length < allPersonIds.length && (
+                <button
+                  type="button"
+                  onClick={handleSelectNamedPeople}
+                  className="px-1.5 py-0.5 text-moon-muted transition-colors hover:text-gold"
+                >
+                  仅选已命名 ({exportableNamedPersonIds.length})
+                </button>
+              )}
+            <button
+              type="button"
+              onClick={handleToggleSelectAllPeople}
+              className="px-1.5 py-0.5 text-moon-muted transition-colors hover:text-gold"
+            >
+              {allPeopleSelected ? "取消全选" : "全选全部"}
+            </button>
+            <button
+              type="button"
+              onClick={handleClearPeopleSelection}
+              className="px-1.5 py-0.5 text-moon-muted transition-colors hover:text-moon"
+            >
+              取消选择
+            </button>
+          </div>
+          <div className="flex items-center gap-2">
+            {checkedPeople.length >= 2 && (
+              <button
+                type="button"
+                onClick={openMultiMerge}
+                className="rounded-md border border-gold/60 bg-gold/15 px-3.5 py-1.5 text-xs font-medium text-gold transition-colors hover:bg-gold/25"
+              >
+                合并…
+              </button>
+            )}
+            {peopleExportSelection && (
+              <button
+                type="button"
+                onClick={() => setBatchExportOpen(true)}
+                className="rounded-md bg-gold px-3.5 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-[#e3c08e]"
+              >
+                ✦ 整理导出…
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {contextMenu && (
+        <PhotoContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          headerText={`${contextMenu.person.display_name}（${contextMenu.person.photo_count} 张 / ${contextMenu.person.face_count} 张脸）`}
+          sections={contextMenuSections}
+          onClose={() => setContextMenu(null)}
+        />
+      )}
+
       <OrganizeExportModal
         open={batchExportOpen && Boolean(peopleExportSelection)}
         source={peopleExportSelection?.source ?? null}
@@ -1101,6 +1451,16 @@ export function PeoplePage() {
         selectedCategories={["人物"]}
         selectedItemCount={peopleExportSelection?.personIds.length ?? 0}
         onClose={() => setBatchExportOpen(false)}
+      />
+
+      <MergePeopleModal
+        session={mergeSession}
+        allPeople={people}
+        busy={merging}
+        progressText={mergeProgressText}
+        errorText={mergeError}
+        onCancel={handleCloseMergeModal}
+        onConfirm={handleConfirmMerge}
       />
     </div>
   );

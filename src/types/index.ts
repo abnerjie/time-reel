@@ -211,6 +211,32 @@ export interface PersonSummary {
   latest_taken_at: number | null;
 }
 
+export type PersonMergeNameRule =
+  | "keep-target"
+  | "inherit-source"
+  | "both-named-keep-target"
+  | "both-unnamed";
+
+export interface PersonMergePreview {
+  sources: PersonSummary[];
+  target: PersonSummary;
+  sourcePhotoTotal: number;
+  sourceFaceTotal: number;
+  targetPhotoCount: number;
+  targetFaceCount: number;
+  estimatedTotalPhotos: number;
+  estimatedTotalFaces: number;
+  resultingName: string;
+  nameRule: PersonMergeNameRule;
+  summaryText: string;
+  nameNoticeText: string;
+}
+
+export interface RenameDuplicateMatch {
+  conflictName: string;
+  targetPerson: PersonSummary | null;
+}
+
 export interface FaceStats {
   photo_total: number;
   photo_scanned: number;

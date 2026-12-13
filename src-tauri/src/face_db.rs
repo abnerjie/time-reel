@@ -23,6 +23,9 @@ pub const SETTING_MIN_SCORE: &str = "face_min_score";
 pub const SETTING_MIN_SIZE_PX: &str = "face_min_size_px";
 pub const SETTING_MAX_DISTANCE: &str = "face_cluster_max_distance";
 pub const SETTING_MIN_FACES: &str = "face_cluster_min_faces";
+/// 人物合并审计日志写入 `user_settings` 的键（JSON 数组，按时间追加，最多保留 200 条）
+pub const SETTING_MERGE_AUDIT: &str = "people_merge_audit";
+const MAX_MERGE_AUDIT_ENTRIES: usize = 200;
 
 /// 聚类与质量过滤参数（可由 `user_settings` 覆盖）
 #[derive(Debug, Clone, Copy)]
@@ -456,37 +459,130 @@ pub async fn rename_person(
     sync_person_tag(pool, person_id).await
 }
 
-/// 把 `source` 并入 `target`：脸全部转移，源人物删除；源人物有名字而目标没有时，目标继承名字
+/// 把 `source` 并入 `target`：
+/// - 合并前在 `user_settings(people_merge_audit)` 写入可追溯审计记录；
+/// - 转移 `faces.person_id` 与 `person_aliases.person_id`；
+/// - 源人物有名字而目标没有时，目标继承名字；
+/// - 清理源人物 `face` 标签并删除源 `people` 行；
+/// - 幂等同步目标人物 `photo_tags`（`INSERT OR IGNORE` 去重，同一照片同标签不重复）。
+/// 全部在单个数据库事务内完成，任一步失败则整体回滚。
 pub async fn merge_people(pool: &SqlitePool, source_id: i64, target_id: i64) -> anyhow::Result<()> {
     if source_id == target_id {
         anyhow::bail!("不能把人物合并到自己");
     }
+
+    let now_dt = chrono::Utc::now();
+    let now = now_dt.timestamp();
+    let mut tx = pool.begin().await?;
+
     let src = sqlx::query("SELECT name FROM people WHERE id = ?")
         .bind(source_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
     let tgt = sqlx::query("SELECT name FROM people WHERE id = ?")
         .bind(target_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
-    let (Some(src), Some(tgt)) = (src, tgt) else {
-        anyhow::bail!("人物不存在");
+    let (src, tgt) = match (src, tgt) {
+        (Some(s), Some(t)) => (s, t),
+        (None, None) => anyhow::bail!("源人物(#{source_id})与目标人物(#{target_id})均不存在"),
+        (None, Some(_)) => anyhow::bail!("源人物(#{source_id})不存在，可能已被合并或删除"),
+        (Some(_), None) => anyhow::bail!("目标人物(#{target_id})不存在，可能已被合并或删除"),
     };
-    let src_name: Option<String> = src.get("name");
-    let tgt_name: Option<String> = tgt.get("name");
+
+    let src_name: Option<String> = src
+        .get::<Option<String>, _>("name")
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty());
+    let tgt_name: Option<String> = tgt
+        .get::<Option<String>, _>("name")
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty());
+
+    let (src_photo_count, src_face_count): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(DISTINCT photo_id), COUNT(*) FROM faces WHERE person_id = ?",
+    )
+    .bind(source_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (tgt_photo_count, tgt_face_count): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(DISTINCT photo_id), COUNT(*) FROM faces WHERE person_id = ?",
+    )
+    .bind(target_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let inherit_source_name = tgt_name.is_none() && src_name.is_some();
+    let result_name = if inherit_source_name {
+        src_name.clone()
+    } else {
+        tgt_name.clone()
+    };
+
+    // 合并前写入审计记录到 user_settings（JSON 数组追加，便于事后追溯）
+    let existing_audit: Option<String> =
+        sqlx::query_scalar("SELECT value FROM user_settings WHERE key = ?")
+            .bind(SETTING_MERGE_AUDIT)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let mut audit_entries: Vec<serde_json::Value> = existing_audit
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(raw).ok())
+        .unwrap_or_default();
+    audit_entries.push(serde_json::json!({
+        "at": now,
+        "at_iso": now_dt.to_rfc3339(),
+        "source_id": source_id,
+        "source_name": src_name,
+        "source_photo_count": src_photo_count,
+        "source_face_count": src_face_count,
+        "target_id": target_id,
+        "target_name": tgt_name,
+        "target_photo_count": tgt_photo_count,
+        "target_face_count": tgt_face_count,
+        "result_name": result_name,
+    }));
+    if audit_entries.len() > MAX_MERGE_AUDIT_ENTRIES {
+        let drop_n = audit_entries.len() - MAX_MERGE_AUDIT_ENTRIES;
+        audit_entries.drain(0..drop_n);
+    }
+    let audit_json = serde_json::to_string(&audit_entries)?;
+    sqlx::query(
+        r#"INSERT INTO user_settings (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"#,
+    )
+    .bind(SETTING_MERGE_AUDIT)
+    .bind(&audit_json)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
 
     // 先清掉源人物的标签关联（目标随后会按自己的名字重新同步）
-    clear_person_tag(pool, source_id).await?;
+    clear_person_tag_tx(&mut tx, source_id).await?;
 
-    let now = chrono::Utc::now().timestamp();
-    let mut tx = pool.begin().await?;
+    // 转移全部人脸（photos 无 person_id 列，照片归属均通过 faces.person_id 关联）
     sqlx::query("UPDATE faces SET person_id = ? WHERE person_id = ?")
         .bind(target_id)
         .bind(source_id)
         .execute(&mut *tx)
         .await?;
-    if tgt_name.as_deref().map_or(true, |n| n.trim().is_empty()) {
-        if let Some(n) = src_name.filter(|n| !n.trim().is_empty()) {
+
+    // 转移指向源人物的口语称谓别名，避免删除源人物时触发 ON DELETE CASCADE 丢失别名
+    let aliases_table_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_aliases')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if aliases_table_exists {
+        sqlx::query("UPDATE person_aliases SET person_id = ? WHERE person_id = ?")
+            .bind(target_id)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    if inherit_source_name {
+        if let Some(n) = src_name {
             sqlx::query("UPDATE people SET name = ?, updated_at = ? WHERE id = ?")
                 .bind(n)
                 .bind(now)
@@ -494,55 +590,72 @@ pub async fn merge_people(pool: &SqlitePool, source_id: i64, target_id: i64) -> 
                 .execute(&mut *tx)
                 .await?;
         }
+    } else {
+        sqlx::query("UPDATE people SET updated_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(target_id)
+            .execute(&mut *tx)
+            .await?;
     }
+
     sqlx::query("DELETE FROM people WHERE id = ?")
         .bind(source_id)
         .execute(&mut *tx)
         .await?;
+
+    sync_person_tag_tx(&mut tx, target_id, now).await?;
     tx.commit().await?;
-    sync_person_tag(pool, target_id).await
+    Ok(())
 }
 
-/// 移除人物对应的标签关联（`source='face'`）；标签若因此没人用了就一并删除；`people.tag_id` 置空
-async fn clear_person_tag(pool: &SqlitePool, person_id: i64) -> anyhow::Result<()> {
+/// 事务内移除人物对应的标签关联（`source='face'`）；标签若因此没人用了就一并删除；`people.tag_id` 置空
+async fn clear_person_tag_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    person_id: i64,
+) -> anyhow::Result<()> {
     let tag_id: Option<i64> = sqlx::query_scalar("SELECT tag_id FROM people WHERE id = ?")
         .bind(person_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut **tx)
         .await?
         .flatten();
     let Some(tag_id) = tag_id else {
         return Ok(());
     };
-    let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM photo_tags WHERE tag_id = ? AND source = ?")
         .bind(tag_id)
         .bind(PERSON_TAG_SOURCE)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     sqlx::query("UPDATE people SET tag_id = NULL WHERE id = ?")
         .bind(person_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     sqlx::query(
         "DELETE FROM tags WHERE id = ? AND NOT EXISTS (SELECT 1 FROM photo_tags pt WHERE pt.tag_id = tags.id)",
     )
     .bind(tag_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
+    Ok(())
+}
+
+/// 移除人物对应的标签关联（`source='face'`）；标签若因此没人用了就一并删除；`people.tag_id` 置空
+async fn clear_person_tag(pool: &SqlitePool, person_id: i64) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    clear_person_tag_tx(&mut tx, person_id).await?;
     tx.commit().await?;
     Ok(())
 }
 
-/// 让「人物:名字」标签与人物当前的名字和照片保持一致（幂等）
-///
-/// - 未命名：清掉标签关联
-/// - 已命名：确保标签存在（沿用已绑定的标签并改名；同名标签已存在就直接采用），
-///   把该人物所有照片以 `source='face'` 关联上，并移除已不属于该人物的旧关联。
-///   用户手打（`source='user'`）的同名标签关联不受影响。
-pub async fn sync_person_tag(pool: &SqlitePool, person_id: i64) -> anyhow::Result<()> {
+/// 事务内同步「人物:名字」标签与人物当前名字/照片（幂等，`INSERT OR IGNORE` 保证无重复）
+async fn sync_person_tag_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    person_id: i64,
+    now: i64,
+) -> anyhow::Result<()> {
     let row = sqlx::query("SELECT name, tag_id FROM people WHERE id = ?")
         .bind(person_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut **tx)
         .await?;
     let Some(row) = row else {
         return Ok(());
@@ -550,21 +663,19 @@ pub async fn sync_person_tag(pool: &SqlitePool, person_id: i64) -> anyhow::Resul
     let name: Option<String> = row.get("name");
     let bound_tag: Option<i64> = row.get("tag_id");
     let Some(name) = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) else {
-        return clear_person_tag(pool, person_id).await;
+        return clear_person_tag_tx(tx, person_id).await;
     };
     let tag_name = format!("{PERSON_TAG_PREFIX}{name}");
-    let now = chrono::Utc::now().timestamp();
-    let mut tx = pool.begin().await?;
 
     // 目标标签：同名已存在就用它；否则改名/新建
     let by_name: Option<i64> = sqlx::query_scalar("SELECT id FROM tags WHERE name = ? LIMIT 1")
         .bind(&tag_name)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
     let bound_exists: Option<i64> = match bound_tag {
         Some(id) => sqlx::query_scalar("SELECT id FROM tags WHERE id = ?")
             .bind(id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?,
         None => None,
     };
@@ -574,13 +685,13 @@ pub async fn sync_person_tag(pool: &SqlitePool, person_id: i64) -> anyhow::Resul
             sqlx::query("DELETE FROM photo_tags WHERE tag_id = ? AND source = ?")
                 .bind(old)
                 .bind(PERSON_TAG_SOURCE)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             sqlx::query(
                 "DELETE FROM tags WHERE id = ? AND NOT EXISTS (SELECT 1 FROM photo_tags pt WHERE pt.tag_id = tags.id)",
             )
             .bind(old)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
             id
         }
@@ -589,7 +700,7 @@ pub async fn sync_person_tag(pool: &SqlitePool, person_id: i64) -> anyhow::Resul
             sqlx::query("UPDATE tags SET name = ? WHERE id = ?")
                 .bind(&tag_name)
                 .bind(old)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             old
         }
@@ -597,7 +708,7 @@ pub async fn sync_person_tag(pool: &SqlitePool, person_id: i64) -> anyhow::Resul
             sqlx::query("INSERT INTO tags (name, kind, color, created_at) VALUES (?, 'custom', NULL, ?)")
                 .bind(&tag_name)
                 .bind(now)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?
                 .last_insert_rowid()
         }
@@ -605,7 +716,7 @@ pub async fn sync_person_tag(pool: &SqlitePool, person_id: i64) -> anyhow::Resul
     sqlx::query("UPDATE people SET tag_id = ? WHERE id = ?")
         .bind(tag_id)
         .bind(person_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
     sqlx::query(
@@ -616,7 +727,7 @@ pub async fn sync_person_tag(pool: &SqlitePool, person_id: i64) -> anyhow::Resul
     .bind(PERSON_TAG_SOURCE)
     .bind(now)
     .bind(person_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     sqlx::query(
         r#"DELETE FROM photo_tags
@@ -626,8 +737,21 @@ pub async fn sync_person_tag(pool: &SqlitePool, person_id: i64) -> anyhow::Resul
     .bind(tag_id)
     .bind(PERSON_TAG_SOURCE)
     .bind(person_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
+    Ok(())
+}
+
+/// 让「人物:名字」标签与人物当前的名字和照片保持一致（幂等）
+///
+/// - 未命名：清掉标签关联
+/// - 已命名：确保标签存在（沿用已绑定的标签并改名；同名标签已存在就直接采用），
+///   把该人物所有照片以 `source='face'` 关联上，并移除已不属于该人物的旧关联。
+///   用户手打（`source='user'`）的同名标签关联不受影响。
+pub async fn sync_person_tag(pool: &SqlitePool, person_id: i64) -> anyhow::Result<()> {
+    let now = chrono::Utc::now().timestamp();
+    let mut tx = pool.begin().await?;
+    sync_person_tag_tx(&mut tx, person_id, now).await?;
     tx.commit().await?;
     Ok(())
 }

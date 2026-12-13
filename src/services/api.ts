@@ -238,6 +238,10 @@ export function renamePerson(
   return invoke("rename_person", { personId, name });
 }
 
+export function mergePeople(sourceId: number, targetId: number): Promise<void> {
+  return invoke("merge_people", { sourceId, targetId });
+}
+
 export function addTagToPersonPhotos(
   personId: number,
   photoIds: number[],

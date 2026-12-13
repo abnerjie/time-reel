@@ -19,6 +19,86 @@ pub mod scanner;
 #[path = "../../src/thumbs.rs"]
 pub mod thumbs;
 
+/// 为 `face_db.rs` / `face_cluster.rs` 提供纯字节向量辅助（避免引入 `tract-onnx`）
+pub mod face {
+    pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b).map(|(x, y)| x * y).sum()
+    }
+
+    pub fn l2_normalize(v: &[f32]) -> Vec<f32> {
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            v.iter().map(|x| x / norm).collect()
+        } else {
+            v.to_vec()
+        }
+    }
+
+    pub fn embedding_to_blob(v: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(v.len() * 4);
+        for x in v {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn blob_to_embedding(b: &[u8]) -> Vec<f32> {
+        b.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+}
+
+/// 为 `face_db.rs` 提供最小 `db` 桥接（避免引入 `geocode`/`reqwest`）
+pub mod db {
+    use sqlx::{Row, SqlitePool};
+
+    use crate::models::PhotoSummary;
+
+    pub async fn get_setting(pool: &SqlitePool, key: &str) -> anyhow::Result<Option<String>> {
+        let v: Option<String> =
+            sqlx::query_scalar("SELECT value FROM user_settings WHERE key = ?")
+                .bind(key)
+                .fetch_optional(pool)
+                .await?;
+        Ok(v)
+    }
+
+    pub(crate) fn row_to_summary(r: &sqlx::sqlite::SqliteRow) -> PhotoSummary {
+        PhotoSummary {
+            id: r.get("id"),
+            file_path: r.get("file_path"),
+            file_name: r.get("file_name"),
+            width: r.get("width"),
+            height: r.get("height"),
+            taken_at: r.get("taken_at"),
+            thumb_path: r.get("thumb_path"),
+            decode_status: r.get("decode_status"),
+            is_favorite: r.get::<i64, _>("is_favorite") != 0,
+            file_status: r
+                .try_get::<String, _>("file_status")
+                .unwrap_or_else(|_| "ok".to_string()),
+            decode_error: r
+                .try_get::<Option<String>, _>("decode_error")
+                .ok()
+                .flatten(),
+        }
+    }
+}
+
+#[path = "../../src/face_cluster.rs"]
+pub mod face_cluster;
+
+#[path = "../../src/face_db.rs"]
+pub mod face_db;
+
+#[path = "../../src/search"]
+pub mod search {
+    pub mod types;
+    pub mod parser;
+    pub mod fts;
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -2815,6 +2895,368 @@ mod tests {
                 .unwrap();
             assert_eq!(left, 0, "{table} should be empty even with foreign_keys=OFF");
         }
+
+        pool.close().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    async fn insert_test_face(pool: &sqlx::SqlitePool, photo_id: i64, person_id: i64, seed: f32) {
+        let now = chrono::Utc::now().timestamp();
+        let emb = crate::face::embedding_to_blob(&[seed, 1.0 - seed]);
+        sqlx::query(
+            r#"INSERT INTO faces
+               (photo_id, person_id, box_x1, box_y1, box_x2, box_y2, img_width, img_height,
+                score, landmarks, embedding, embedding_dim, model_version, crop_path, created_at)
+               VALUES (?, ?, 0.1, 0.1, 0.5, 0.5, 400, 400, 0.95, '[]', ?, 2, 1, NULL, ?)"#,
+        )
+        .bind(photo_id)
+        .bind(person_id)
+        .bind(emb)
+        .bind(now)
+        .execute(pool)
+        .await
+        .expect("insert test face");
+    }
+
+    #[tokio::test]
+    async fn merge_people_transfers_faces_aliases_dedups_tags_writes_audit_and_updates_fts() {
+        let base = temp_dir("merge-people-full");
+        let root_dir = base.join("lib");
+        let thumbs_dir = base.join("thumbs");
+        fs::create_dir_all(&root_dir).unwrap();
+        fs::create_dir_all(&thumbs_dir).unwrap();
+
+        let db_path = base.join("merge_test.db");
+        let pool = create_migrated_temp_pool(&db_path).await;
+        let now = chrono::Utc::now().timestamp();
+
+        // 造 4 张真实文件并入库：P1, P2, P3, P4
+        let mut photo_ids = Vec::new();
+        for i in 1..=4 {
+            let p = root_dir.join(format!("portrait_{i}.jpg"));
+            fs::write(&p, format!("PHOTO_CONTENT_{i}")).unwrap();
+            let t = thumbs_dir.join(format!("portrait_{i}_t2.jpg"));
+            fs::write(&t, format!("THUMB_{i}")).unwrap();
+            let (pid, _) = insert_test_photo(&pool, &p, &t, &t).await;
+            photo_ids.push(pid);
+        }
+        let [p1, p2, p3, p4] = [photo_ids[0], photo_ids[1], photo_ids[2], photo_ids[3]];
+
+        // 人物 A（阿强）：3 张照片（P1, P2, P3）、4 张脸（P1 有 2 张脸，P2 1 张，P3 1 张）
+        let person_a: i64 = sqlx::query(
+            "INSERT INTO people (name, tag_id, created_at, updated_at) VALUES ('阿强', NULL, ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        insert_test_face(&pool, p1, person_a, 0.2).await;
+        insert_test_face(&pool, p1, person_a, 0.25).await;
+        insert_test_face(&pool, p2, person_a, 0.3).await;
+        insert_test_face(&pool, p3, person_a, 0.35).await;
+
+        // 人物 B（大强）：2 张照片（P3, P4）、2 张脸（与 A 共享 P3）
+        let person_b: i64 = sqlx::query(
+            "INSERT INTO people (name, tag_id, created_at, updated_at) VALUES ('大强', NULL, ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        insert_test_face(&pool, p3, person_b, 0.8).await;
+        insert_test_face(&pool, p4, person_b, 0.85).await;
+
+        // 同步 A 与 B 的人物标签（P3 同时有 人物:阿强 与 人物:大强）
+        crate::face_db::sync_person_tag(&pool, person_a).await.unwrap();
+        crate::face_db::sync_person_tag(&pool, person_b).await.unwrap();
+
+        // A 绑定两个别名（含 is_self=1），B 绑定一个别名
+        sqlx::query(
+            "INSERT INTO person_aliases (alias, person_id, is_self, created_at) VALUES ('强哥', ?, 0, ?)",
+        )
+        .bind(person_a)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO person_aliases (alias, person_id, is_self, created_at) VALUES ('我自己', ?, 1, ?)",
+        )
+        .bind(person_a)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO person_aliases (alias, person_id, is_self, created_at) VALUES ('老强', ?, 0, ?)",
+        )
+        .bind(person_b)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 初始化 FTS5 并做初次同步
+        let fts_ok = crate::search::fts::ensure_fts_table(&pool).await.unwrap();
+        assert!(fts_ok, "bundled SQLite in ops-verify should enable FTS5");
+        crate::search::fts::sync_photos_fts(&pool, None).await.unwrap();
+
+        // 1. 断言：merge(source=A, target=A) 报错且数据不变
+        let self_err = crate::face_db::merge_people(&pool, person_a, person_a)
+            .await
+            .expect_err("self-merge must fail");
+        assert!(
+            self_err.to_string().contains("不能把人物合并到自己"),
+            "unexpected self-merge error: {self_err}"
+        );
+        let people_before = crate::face_db::list_people(&pool).await.unwrap();
+        assert_eq!(people_before.len(), 2);
+        let a_before = people_before.iter().find(|p| p.id == person_a).unwrap();
+        let b_before = people_before.iter().find(|p| p.id == person_b).unwrap();
+        assert_eq!((a_before.photo_count, a_before.face_count), (3, 4));
+        assert_eq!((b_before.photo_count, b_before.face_count), (2, 2));
+        assert!(
+            crate::db::get_setting(&pool, crate::face_db::SETTING_MERGE_AUDIT)
+                .await
+                .unwrap()
+                .is_none(),
+            "failed self-merge must not write audit record"
+        );
+
+        // 2. 断言：源不存在 / 目标不存在给出清晰错误
+        let missing_src = crate::face_db::merge_people(&pool, 99999, person_b)
+            .await
+            .expect_err("missing source must fail");
+        assert!(missing_src.to_string().contains("源人物(#99999)不存在"));
+        let missing_tgt = crate::face_db::merge_people(&pool, person_a, 88888)
+            .await
+            .expect_err("missing target must fail");
+        assert!(missing_tgt.to_string().contains("目标人物(#88888)不存在"));
+
+        // 3. 执行真实合并：把 A 并入 B，并按 commands::merge_people 同链路刷新 FTS
+        crate::face_db::merge_people(&pool, person_a, person_b)
+            .await
+            .expect("merge A into B");
+        crate::search::fts::sync_photos_fts(&pool, None)
+            .await
+            .expect("sync FTS after merge");
+
+        // 4. 断言：A 行被删，只剩 B，且 B 照片数=去重后 4 张、人脸数=6 张
+        let people_after = crate::face_db::list_people(&pool).await.unwrap();
+        assert_eq!(people_after.len(), 1);
+        let b_after = &people_after[0];
+        assert_eq!(b_after.id, person_b);
+        assert_eq!(b_after.name.as_deref(), Some("大强"));
+        assert_eq!(b_after.photo_count, 4, "3 + 2 - 1 shared = 4 deduplicated photos");
+        assert_eq!(b_after.face_count, 6, "4 + 2 = 6 total faces");
+
+        let a_row_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM people WHERE id = ?)")
+                .bind(person_a)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!a_row_exists, "source person row must be deleted");
+
+        // 5. 断言：A 的照片与脸全部指向 B
+        let faces_on_a: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM faces WHERE person_id = ?")
+                .bind(person_a)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(faces_on_a, 0);
+        let faces_on_b: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM faces WHERE person_id = ?")
+                .bind(person_b)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(faces_on_b, 6);
+        let b_photo_ids = crate::face_db::person_photo_ids(&pool, person_b)
+            .await
+            .unwrap();
+        assert_eq!(b_photo_ids, vec![p1, p2, p3, p4]);
+
+        // 6. 断言：别名全部改指 B（含原属于 A 的两个别名）
+        let alias_rows =
+            sqlx::query("SELECT alias, person_id, is_self FROM person_aliases ORDER BY alias")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(alias_rows.len(), 3, "all 3 aliases must survive merge");
+        for row in &alias_rows {
+            let pid: i64 = row.get("person_id");
+            assert_eq!(pid, person_b, "alias {} must point to target B", row.get::<String, _>("alias"));
+        }
+
+        // 7. 断言：photo_tags 无重复，人物:大强 精确覆盖 P1..P4，人物:阿强 已清理
+        let dup_tag_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM (SELECT photo_id, tag_id FROM photo_tags GROUP BY photo_id, tag_id HAVING COUNT(*) > 1)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(dup_tag_rows, 0);
+
+        let b_tagged_photos: Vec<i64> = sqlx::query_scalar(
+            r#"SELECT pt.photo_id
+               FROM photo_tags pt
+               INNER JOIN tags t ON t.id = pt.tag_id
+               WHERE t.name = '人物:大强'
+               ORDER BY pt.photo_id"#,
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(b_tagged_photos, vec![p1, p2, p3, p4]);
+
+        let a_tag_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tags WHERE name = '人物:阿强'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(a_tag_left, 0, "unused source person tag should be cleaned up");
+
+        // 8. 断言：FTS 能搜到合并后的全部 4 张照片（通过人物标签、目标名、以及迁过来的别名）
+        let (hits_tag, channel_tag) = crate::search::fts::search_keywords(&pool, "人物:大强", false)
+            .await
+            .unwrap();
+        assert_eq!(channel_tag, "fts5");
+        let mut hit_tag_ids: Vec<i64> = hits_tag.keys().copied().collect();
+        hit_tag_ids.sort_unstable();
+        assert_eq!(hit_tag_ids, vec![p1, p2, p3, p4]);
+
+        let (hits_alias, _) = crate::search::fts::search_keywords(&pool, "我自己", false)
+            .await
+            .unwrap();
+        let mut hit_alias_ids: Vec<i64> = hits_alias.keys().copied().collect();
+        hit_alias_ids.sort_unstable();
+        assert_eq!(hit_alias_ids, vec![p1, p2, p3, p4]);
+
+        // 9. 断言：user_settings 审计记录准确完整
+        let audit_raw = crate::db::get_setting(&pool, crate::face_db::SETTING_MERGE_AUDIT)
+            .await
+            .unwrap()
+            .expect("audit record must exist in user_settings");
+        let audit_entries: Vec<serde_json::Value> = serde_json::from_str(&audit_raw).unwrap();
+        assert_eq!(audit_entries.len(), 1);
+        let entry = &audit_entries[0];
+        assert_eq!(entry["source_id"], person_a);
+        assert_eq!(entry["source_name"], "阿强");
+        assert_eq!(entry["source_photo_count"], 3);
+        assert_eq!(entry["source_face_count"], 4);
+        assert_eq!(entry["target_id"], person_b);
+        assert_eq!(entry["target_name"], "大强");
+        assert_eq!(entry["target_photo_count"], 2);
+        assert_eq!(entry["target_face_count"], 2);
+        assert_eq!(entry["result_name"], "大强");
+        assert!(entry["at"].as_i64().unwrap() > 0);
+        assert!(entry["at_iso"].as_str().unwrap().contains('T'));
+
+        pool.close().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn merge_people_unnamed_target_inherits_source_name_and_appends_audit() {
+        let base = temp_dir("merge-people-inherit-name");
+        let root_dir = base.join("lib");
+        let thumbs_dir = base.join("thumbs");
+        fs::create_dir_all(&root_dir).unwrap();
+        fs::create_dir_all(&thumbs_dir).unwrap();
+
+        let db_path = base.join("merge_inherit.db");
+        let pool = create_migrated_temp_pool(&db_path).await;
+        let now = chrono::Utc::now().timestamp();
+
+        let mut photo_ids = Vec::new();
+        for i in 1..=3 {
+            let p = root_dir.join(format!("family_{i}.jpg"));
+            fs::write(&p, format!("FAMILY_PHOTO_{i}")).unwrap();
+            let t = thumbs_dir.join(format!("family_{i}_t2.jpg"));
+            fs::write(&t, format!("FAMILY_THUMB_{i}")).unwrap();
+            let (pid, _) = insert_test_photo(&pool, &p, &t, &t).await;
+            photo_ids.push(pid);
+        }
+        let [p1, p2, p3] = [photo_ids[0], photo_ids[1], photo_ids[2]];
+
+        // S1 已命名「妈妈」，T 未命名，S2 未命名
+        let s1: i64 = sqlx::query(
+            "INSERT INTO people (name, tag_id, created_at, updated_at) VALUES ('妈妈', NULL, ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let target: i64 = sqlx::query(
+            "INSERT INTO people (name, tag_id, created_at, updated_at) VALUES (NULL, NULL, ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let s2: i64 = sqlx::query(
+            "INSERT INTO people (name, tag_id, created_at, updated_at) VALUES (NULL, NULL, ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        insert_test_face(&pool, p1, s1, 0.1).await;
+        insert_test_face(&pool, p2, target, 0.2).await;
+        insert_test_face(&pool, p3, s2, 0.3).await;
+        crate::face_db::sync_person_tag(&pool, s1).await.unwrap();
+
+        // 连续两次合并：S1 -> target，再 S2 -> target
+        crate::face_db::merge_people(&pool, s1, target).await.unwrap();
+        crate::face_db::merge_people(&pool, s2, target).await.unwrap();
+
+        let remaining = crate::face_db::list_people(&pool).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, target);
+        assert_eq!(remaining[0].name.as_deref(), Some("妈妈"));
+        assert_eq!(remaining[0].photo_count, 3);
+        assert_eq!(remaining[0].face_count, 3);
+
+        // 确认 人物:妈妈 标签已覆盖全部 3 张照片
+        let tagged: Vec<i64> = sqlx::query_scalar(
+            r#"SELECT pt.photo_id
+               FROM photo_tags pt
+               INNER JOIN tags t ON t.id = pt.tag_id
+               WHERE t.name = '人物:妈妈'
+               ORDER BY pt.photo_id"#,
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(tagged, vec![p1, p2, p3]);
+
+        // 确认审计日志追加保留两条记录
+        let audit_raw = crate::db::get_setting(&pool, crate::face_db::SETTING_MERGE_AUDIT)
+            .await
+            .unwrap()
+            .unwrap();
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&audit_raw).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["source_id"], s1);
+        assert_eq!(entries[0]["target_name"], serde_json::Value::Null);
+        assert_eq!(entries[0]["result_name"], "妈妈");
+        assert_eq!(entries[1]["source_id"], s2);
+        assert_eq!(entries[1]["target_name"], "妈妈");
+        assert_eq!(entries[1]["target_photo_count"], 2);
+        assert_eq!(entries[1]["result_name"], "妈妈");
 
         pool.close().await;
         let _ = fs::remove_dir_all(&base);
