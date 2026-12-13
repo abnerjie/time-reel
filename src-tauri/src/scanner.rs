@@ -114,9 +114,11 @@ pub struct ScanOutcome {
     pub heic_codec_unavailable: bool,
 }
 
-/// 单张照片解码错误（区分「缺少系统编解码器扩展」与「文件损坏/解码失败」）
+/// 单张照片解码错误（区分「源文件不存在」「缺少系统编解码器扩展」与「文件损坏/解码失败」）
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
+    #[error("{0}")]
+    MissingSource(String),
     #[error("{0}")]
     CodecUnavailable(String),
     #[error(transparent)]
@@ -514,6 +516,11 @@ fn scan_dir_internal(
                             }
                         }
                     }
+                    Err(DecodeError::MissingSource(reason)) => {
+                        tracing::warn!("source missing during scan {}: {reason}", path.display());
+                        failed_files.push(path_str);
+                        result.failed += 1;
+                    }
                     Err(DecodeError::Failed(err)) => {
                         tracing::warn!("process failed {}: {err:#}", path.display());
                         failed_files.push(path_str);
@@ -547,6 +554,7 @@ fn decode_image_with_orientation(
 ) -> Result<image::DynamicImage, DecodeError> {
     if heic::is_heic_path(path) {
         let decoded = heic::decode_heic(path).map_err(|e| match e {
+            HeicDecodeError::MissingSource(msg) => DecodeError::MissingSource(msg),
             HeicDecodeError::CodecUnavailable(msg) => DecodeError::CodecUnavailable(msg),
             HeicDecodeError::DecodeFailed(msg) => DecodeError::Failed(anyhow::anyhow!(msg)),
         })?;
@@ -683,13 +691,24 @@ fn process_image_with_hash(
     })
 }
 
-/// 恢复单张历史 `unsupported` 照片：解码、补全 EXIF 与尺寸，并生成缩略图/预览图
+/// 恢复单张历史 `unsupported` / 无原因误标 `failed` 照片：解码、补全 EXIF 与尺寸，并生成缩略图/预览图。
+/// 明确区分源文件不存在（`DecodeError::MissingSource`）与真实解码失败（`DecodeError::Failed`），
+/// 杜绝因文件暂时移走而永久误标为 `decode_status = 'failed'`。
 pub fn recover_photo(
     file_path: &Path,
     thumbs_dir: &Path,
     content_hash: &str,
 ) -> Result<RecoveredPhoto, DecodeError> {
-    let meta = std::fs::metadata(file_path).map_err(|e| DecodeError::Failed(e.into()))?;
+    let meta = match std::fs::metadata(file_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(DecodeError::MissingSource(format!(
+                "源文件不存在：{}",
+                file_path.display()
+            )));
+        }
+        Err(e) => return Err(DecodeError::Failed(e.into())),
+    };
     let exif = read_exif(file_path);
     let orientation = exif.as_ref().and_then(|e| e.orientation);
     let img = decode_image_with_orientation(file_path, orientation)?;

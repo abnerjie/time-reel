@@ -1025,6 +1025,10 @@ async fn fetch_photo_summaries_by_ids(
                 file_status: r
                     .try_get::<String, _>("file_status")
                     .unwrap_or_else(|_| "ok".to_string()),
+                decode_error: r
+                    .try_get::<Option<String>, _>("decode_error")
+                    .ok()
+                    .flatten(),
             });
         }
     }

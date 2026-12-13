@@ -207,7 +207,7 @@ fn main() {
                         "检测到 {pending_heic_count} 条历史 HEIC 记录待恢复，开始后台自动生成缩略图与补全 EXIF"
                     );
                     match commands::run_heic_recovery(handle.clone(), pool.clone()).await {
-                        Ok((recovered, _)) if recovered > 0 => {
+                        Ok(res) if res.rebuilt > 0 => {
                             commands::spawn_background_auto_tag(
                                 handle,
                                 pool,

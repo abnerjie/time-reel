@@ -195,7 +195,7 @@ pub async fn list_photos(
 ) -> anyhow::Result<Vec<PhotoSummary>> {
     let rows = sqlx::query(
         r#"SELECT p.id, p.file_path, p.file_name, p.width, p.height, p.taken_at,
-                  p.thumb_path, p.decode_status, p.file_status,
+                  p.thumb_path, p.decode_status, p.file_status, p.decode_error,
                   EXISTS(SELECT 1 FROM favorites f WHERE f.photo_id = p.id) AS is_favorite
            FROM photos p
            ORDER BY p.taken_at DESC NULLS LAST, p.id DESC
@@ -333,7 +333,7 @@ pub async fn list_existing_hash_path_map(
     Ok((by_hash, paths))
 }
 
-/// 批量回填 `PhotoSummary.file_status`（供未直接 select `file_status` 的查询如 `face_db::photos_by_person` 补全离线状态）
+/// 批量回填 `PhotoSummary.file_status` 与 `decode_error`（供未直接 select 这些列的查询如 `face_db::photos_by_person` 补全状态）
 pub async fn hydrate_photo_file_statuses(
     pool: &SqlitePool,
     photos: &mut [PhotoSummary],
@@ -341,23 +341,42 @@ pub async fn hydrate_photo_file_statuses(
     if photos.is_empty() {
         return Ok(());
     }
-    let mut status_map: HashMap<i64, String> = HashMap::with_capacity(photos.len());
+    let has_decode_error = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'decode_error')",
+    )
+    .fetch_one(pool)
+    .await
+    .map(|v| v != 0)
+    .unwrap_or(false);
+
+    let mut status_map: HashMap<i64, (String, Option<String>)> = HashMap::with_capacity(photos.len());
     let ids: Vec<i64> = photos.iter().map(|p| p.id).collect();
     for chunk in ids.chunks(400) {
         let placeholders = vec!["?"; chunk.len()].join(", ");
-        let sql = format!("SELECT id, file_status FROM photos WHERE id IN ({placeholders})");
+        let sql = if has_decode_error {
+            format!("SELECT id, file_status, decode_error FROM photos WHERE id IN ({placeholders})")
+        } else {
+            format!("SELECT id, file_status, NULL AS decode_error FROM photos WHERE id IN ({placeholders})")
+        };
         let mut q = sqlx::query(&sql);
         for id in chunk {
             q = q.bind(*id);
         }
         let rows = q.fetch_all(pool).await?;
         for r in rows {
-            status_map.insert(r.get::<i64, _>("id"), r.get::<String, _>("file_status"));
+            status_map.insert(
+                r.get::<i64, _>("id"),
+                (
+                    r.get::<String, _>("file_status"),
+                    r.try_get::<Option<String>, _>("decode_error").ok().flatten(),
+                ),
+            );
         }
     }
     for p in photos.iter_mut() {
-        if let Some(st) = status_map.get(&p.id) {
+        if let Some((st, err)) = status_map.get(&p.id) {
             p.file_status = st.clone();
+            p.decode_error = err.clone();
         }
     }
     Ok(())
@@ -557,17 +576,75 @@ pub async fn list_thumb_jobs(pool: &SqlitePool) -> anyhow::Result<Vec<ThumbJob>>
         .collect())
 }
 
-/// 列出所有历史上标记为 `unsupported` 且现已支持解码的 HEIC/HEIF 照片，用于启动自动恢复
+/// 列出所有待自动恢复的在线 HEIC/HEIF 照片：
+/// 1. 历史标记为 `unsupported` 且在线的 HEIC/HEIF；
+/// 2. 历史因文件暂时移走被误标为 `failed`、如今重定位后已在线且尚未写入明确 `decode_error`（且无缩略图）的 HEIC/HEIF；
+/// 3. 明确排除离线记录（`file_status = 'offline'`）以及已写入明确失败原因（`decode_error IS NOT NULL`）的记录，避免反复重试。
 pub async fn list_recoverable_heic_jobs(pool: &SqlitePool) -> anyhow::Result<Vec<ThumbJob>> {
-    let rows = sqlx::query(
-        r#"SELECT id, file_path, content_hash
-           FROM photos
-           WHERE decode_status = 'unsupported'
-             AND LOWER(format) IN ('heic', 'heif')
-           ORDER BY id ASC"#,
+    let has_file_status = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'file_status')",
     )
-    .fetch_all(pool)
-    .await?;
+    .fetch_one(pool)
+    .await
+    .map(|v| v != 0)
+    .unwrap_or(false);
+
+    let has_decode_error = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'decode_error')",
+    )
+    .fetch_one(pool)
+    .await
+    .map(|v| v != 0)
+    .unwrap_or(false);
+
+    let sql = match (has_file_status, has_decode_error) {
+        (true, true) => {
+            r#"SELECT id, file_path, content_hash
+               FROM photos
+               WHERE LOWER(format) IN ('heic', 'heif')
+                 AND COALESCE(file_status, 'ok') != 'offline'
+                 AND (
+                   decode_status = 'unsupported'
+                   OR (
+                     decode_status = 'failed'
+                     AND (thumb_path IS NULL OR TRIM(thumb_path) = '')
+                     AND (decode_error IS NULL OR TRIM(decode_error) = '')
+                   )
+                 )
+               ORDER BY id ASC"#
+        }
+        (false, true) => {
+            r#"SELECT id, file_path, content_hash
+               FROM photos
+               WHERE LOWER(format) IN ('heic', 'heif')
+                 AND (
+                   decode_status = 'unsupported'
+                   OR (
+                     decode_status = 'failed'
+                     AND (thumb_path IS NULL OR TRIM(thumb_path) = '')
+                     AND (decode_error IS NULL OR TRIM(decode_error) = '')
+                   )
+                 )
+               ORDER BY id ASC"#
+        }
+        (true, false) => {
+            r#"SELECT id, file_path, content_hash
+               FROM photos
+               WHERE LOWER(format) IN ('heic', 'heif')
+                 AND COALESCE(file_status, 'ok') != 'offline'
+                 AND decode_status = 'unsupported'
+               ORDER BY id ASC"#
+        }
+        (false, false) => {
+            r#"SELECT id, file_path, content_hash
+               FROM photos
+               WHERE decode_status = 'unsupported'
+                 AND LOWER(format) IN ('heic', 'heif')
+               ORDER BY id ASC"#
+        }
+    };
+
+    let rows = sqlx::query(sql).fetch_all(pool).await?;
     Ok(rows
         .iter()
         .map(|r| ThumbJob {
@@ -578,64 +655,213 @@ pub async fn list_recoverable_heic_jobs(pool: &SqlitePool) -> anyhow::Result<Vec
         .collect())
 }
 
-/// 恢复单张历史 `unsupported` 照片：补全尺寸、EXIF 元数据与缩略图路径，并将状态置为 `ok`
+/// 恢复单张历史 `unsupported` / 无原因误标 `failed` 照片：补全尺寸、EXIF 元数据与缩略图路径，
+/// 并将 `decode_status` 置为 `ok`、清空 `decode_error`、确保 `file_status = 'ok'`。
 pub async fn update_recovered_photo(
     pool: &SqlitePool,
     id: i64,
     recovered: &crate::scanner::RecoveredPhoto,
 ) -> anyhow::Result<()> {
-    sqlx::query(
-        r#"UPDATE photos
-           SET width = ?,
-               height = ?,
-               orientation = ?,
-               taken_at = ?,
-               taken_at_source = ?,
-               camera_make = ?,
-               camera_model = ?,
-               lens_model = ?,
-               iso = ?,
-               aperture = ?,
-               shutter_speed = ?,
-               focal_length = ?,
-               gps_latitude = ?,
-               gps_longitude = ?,
-               decode_status = 'ok',
-               thumb_path = ?,
-               preview_path = ?,
-               updated_at = ?
-           WHERE id = ?"#,
+    let has_decode_error = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'decode_error')",
     )
-    .bind(recovered.width)
-    .bind(recovered.height)
-    .bind(recovered.orientation)
-    .bind(recovered.taken_at)
-    .bind(&recovered.taken_at_source)
-    .bind(&recovered.camera_make)
-    .bind(&recovered.camera_model)
-    .bind(&recovered.lens_model)
-    .bind(recovered.iso)
-    .bind(recovered.aperture)
-    .bind(&recovered.shutter_speed)
-    .bind(recovered.focal_length)
-    .bind(recovered.gps_latitude)
-    .bind(recovered.gps_longitude)
-    .bind(&recovered.thumb_path)
-    .bind(&recovered.preview_path)
-    .bind(chrono::Utc::now().timestamp())
-    .bind(id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
+    .fetch_one(pool)
+    .await
+    .map(|v| v != 0)
+    .unwrap_or(false);
+    let has_file_status = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'file_status')",
+    )
+    .fetch_one(pool)
+    .await
+    .map(|v| v != 0)
+    .unwrap_or(false);
 
-/// 将确认损坏或丢失的历史照片标记为 `failed`，避免每次启动重复失败
-pub async fn mark_photo_decode_failed(pool: &SqlitePool, id: i64) -> anyhow::Result<()> {
-    sqlx::query("UPDATE photos SET decode_status = 'failed', updated_at = ? WHERE id = ?")
+    let sql = match (has_decode_error, has_file_status) {
+        (true, true) => {
+            r#"UPDATE photos
+               SET width = ?,
+                   height = ?,
+                   orientation = ?,
+                   taken_at = ?,
+                   taken_at_source = ?,
+                   camera_make = ?,
+                   camera_model = ?,
+                   lens_model = ?,
+                   iso = ?,
+                   aperture = ?,
+                   shutter_speed = ?,
+                   focal_length = ?,
+                   gps_latitude = ?,
+                   gps_longitude = ?,
+                   decode_status = 'ok',
+                   decode_error = NULL,
+                   file_status = 'ok',
+                   thumb_path = ?,
+                   preview_path = ?,
+                   updated_at = ?
+               WHERE id = ?"#
+        }
+        (true, false) => {
+            r#"UPDATE photos
+               SET width = ?,
+                   height = ?,
+                   orientation = ?,
+                   taken_at = ?,
+                   taken_at_source = ?,
+                   camera_make = ?,
+                   camera_model = ?,
+                   lens_model = ?,
+                   iso = ?,
+                   aperture = ?,
+                   shutter_speed = ?,
+                   focal_length = ?,
+                   gps_latitude = ?,
+                   gps_longitude = ?,
+                   decode_status = 'ok',
+                   decode_error = NULL,
+                   thumb_path = ?,
+                   preview_path = ?,
+                   updated_at = ?
+               WHERE id = ?"#
+        }
+        (false, true) => {
+            r#"UPDATE photos
+               SET width = ?,
+                   height = ?,
+                   orientation = ?,
+                   taken_at = ?,
+                   taken_at_source = ?,
+                   camera_make = ?,
+                   camera_model = ?,
+                   lens_model = ?,
+                   iso = ?,
+                   aperture = ?,
+                   shutter_speed = ?,
+                   focal_length = ?,
+                   gps_latitude = ?,
+                   gps_longitude = ?,
+                   decode_status = 'ok',
+                   file_status = 'ok',
+                   thumb_path = ?,
+                   preview_path = ?,
+                   updated_at = ?
+               WHERE id = ?"#
+        }
+        (false, false) => {
+            r#"UPDATE photos
+               SET width = ?,
+                   height = ?,
+                   orientation = ?,
+                   taken_at = ?,
+                   taken_at_source = ?,
+                   camera_make = ?,
+                   camera_model = ?,
+                   lens_model = ?,
+                   iso = ?,
+                   aperture = ?,
+                   shutter_speed = ?,
+                   focal_length = ?,
+                   gps_latitude = ?,
+                   gps_longitude = ?,
+                   decode_status = 'ok',
+                   thumb_path = ?,
+                   preview_path = ?,
+                   updated_at = ?
+               WHERE id = ?"#
+        }
+    };
+
+    sqlx::query(sql)
+        .bind(recovered.width)
+        .bind(recovered.height)
+        .bind(recovered.orientation)
+        .bind(recovered.taken_at)
+        .bind(&recovered.taken_at_source)
+        .bind(&recovered.camera_make)
+        .bind(&recovered.camera_model)
+        .bind(&recovered.lens_model)
+        .bind(recovered.iso)
+        .bind(recovered.aperture)
+        .bind(&recovered.shutter_speed)
+        .bind(recovered.focal_length)
+        .bind(recovered.gps_latitude)
+        .bind(recovered.gps_longitude)
+        .bind(&recovered.thumb_path)
+        .bind(&recovered.preview_path)
         .bind(chrono::Utc::now().timestamp())
         .bind(id)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+/// 将确认损坏或不可解码的照片标记为 `failed` 并写入明确的 `decode_failed:<原因>`，
+/// 供 UI 展示且确保后续启动与缩略图重建不再反复重试。
+pub async fn mark_photo_decode_failed_with_reason(
+    pool: &SqlitePool,
+    id: i64,
+    raw_reason: &str,
+) -> anyhow::Result<()> {
+    let reason = crate::heic::format_decode_error(raw_reason);
+    let now = chrono::Utc::now().timestamp();
+    let has_decode_error = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'decode_error')",
+    )
+    .fetch_one(pool)
+    .await
+    .map(|v| v != 0)
+    .unwrap_or(false);
+
+    if has_decode_error {
+        sqlx::query(
+            "UPDATE photos SET decode_status = 'failed', decode_error = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&reason)
+        .bind(now)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query("UPDATE photos SET decode_status = 'failed', updated_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+/// 将确认损坏或不可解码的历史照片标记为 `failed`（默认原因 `decode_failed:decode_error`）
+pub async fn mark_photo_decode_failed(pool: &SqlitePool, id: i64) -> anyhow::Result<()> {
+    mark_photo_decode_failed_with_reason(pool, id, "decode_failed:decode_error").await
+}
+
+/// 恢复任务发现源文件已不存在时，仅将 `file_status` 标为 `offline` 并保留原 `decode_status`，
+/// 绝不将「路径失效/文件被移走」误标为 `decode_status = 'failed'`。
+pub async fn mark_photo_offline_preserving_decode_status(
+    pool: &SqlitePool,
+    id: i64,
+) -> anyhow::Result<()> {
+    let has_file_status = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'file_status')",
+    )
+    .fetch_one(pool)
+    .await
+    .map(|v| v != 0)
+    .unwrap_or(false);
+    if !has_file_status {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().timestamp();
+    sqlx::query(
+        "UPDATE photos SET file_status = 'offline', last_verified_at = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -797,6 +1023,10 @@ pub(crate) fn row_to_summary(r: &sqlx::sqlite::SqliteRow) -> PhotoSummary {
         file_status: r
             .try_get::<String, _>("file_status")
             .unwrap_or_else(|_| "ok".to_string()),
+        decode_error: r
+            .try_get::<Option<String>, _>("decode_error")
+            .ok()
+            .flatten(),
     }
 }
 
@@ -835,7 +1065,7 @@ pub async fn photos_by_tag(
     let safe_limit = limit.max(0);
     let rows = sqlx::query(
         r#"SELECT p.id, p.file_path, p.file_name, p.width, p.height, p.taken_at,
-                  p.thumb_path, p.decode_status, p.file_status,
+                  p.thumb_path, p.decode_status, p.file_status, p.decode_error,
                   EXISTS(SELECT 1 FROM favorites f WHERE f.photo_id = p.id) AS is_favorite
            FROM photos p
            INNER JOIN photo_tags pt ON pt.photo_id = p.id
@@ -1529,6 +1759,55 @@ mod tests {
 
             let bad_detail = get_photo(&pool, bad_id).await.unwrap().unwrap();
             assert_eq!(bad_detail.summary.decode_status, "failed");
+            assert!(
+                bad_detail
+                    .summary
+                    .decode_error
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("decode_failed:")),
+                "确认失败的记录应写入明确的 decode_failed:<原因>"
+            );
+
+            // 验证：历史无原因的在线 failed HEIC 应进入待恢复列表；离线 failed 和已写明 decode_error 的不应进入
+            let mut legacy_online_failed = make_new_photo(
+                "/lib/relocated.heic",
+                "relocated.heic",
+                "h_legacy_online",
+                Some(1795101746),
+            );
+            legacy_online_failed.format = "heic".into();
+            legacy_online_failed.decode_status = "failed".into();
+            legacy_online_failed.thumb_path = None;
+
+            let mut legacy_offline_failed = make_new_photo(
+                "/lib/missing.heic",
+                "missing.heic",
+                "h_legacy_offline",
+                Some(1795101746),
+            );
+            legacy_offline_failed.format = "heic".into();
+            legacy_offline_failed.decode_status = "failed".into();
+            legacy_offline_failed.thumb_path = None;
+
+            insert_photos(&pool, &[legacy_online_failed, legacy_offline_failed])
+                .await
+                .unwrap();
+            sqlx::query("UPDATE photos SET file_status = 'offline' WHERE content_hash = 'h_legacy_offline'")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            let jobs_after = list_recoverable_heic_jobs(&pool).await.unwrap();
+            assert_eq!(jobs_after.len(), 1, "只应选中在线且未记录明确 decode_error 的历史 failed HEIC");
+            assert_eq!(jobs_after[0].content_hash, "h_legacy_online");
+
+            // 若恢复时发现源文件缺失，仅标 offline 并保留 decode_status，不写入 decode_error
+            let online_id = jobs_after[0].id;
+            mark_photo_offline_preserving_decode_status(&pool, online_id)
+                .await
+                .unwrap();
+            let jobs_after_offline = list_recoverable_heic_jobs(&pool).await.unwrap();
+            assert!(jobs_after_offline.is_empty());
 
             pool.close().await;
         });
@@ -2445,6 +2724,109 @@ mod tests {
                 db_path.display()
             );
             assert!(n >= 70, "库内照片数异常: {n}");
+        });
+    }
+
+    /// 针对真实用户库副本验证完整 HEIC 恢复流水线（由环境变量 TIME_REEL_VERIFY_DB 和 TIME_REEL_VERIFY_THUMBS_DIR 指定副本路径，绝不触碰线上库）
+    #[test]
+    #[ignore]
+    fn verify_real_db_heic_recovery_snapshot() {
+        let db_path = std::path::PathBuf::from(
+            std::env::var("TIME_REEL_VERIFY_DB").expect("TIME_REEL_VERIFY_DB not set"),
+        );
+        let thumbs_dir = std::path::PathBuf::from(
+            std::env::var("TIME_REEL_VERIFY_THUMBS_DIR")
+                .expect("TIME_REEL_VERIFY_THUMBS_DIR not set"),
+        );
+        std::fs::create_dir_all(&thumbs_dir).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let pool = init(&db_path).await.unwrap();
+
+            let before: Vec<(String, String, i64, i64)> = sqlx::query_as(
+                r#"SELECT decode_status, file_status, COUNT(*),
+                          SUM(CASE WHEN thumb_path IS NULL OR TRIM(thumb_path) = '' THEN 1 ELSE 0 END)
+                   FROM photos GROUP BY 1, 2 ORDER BY 1, 2"#,
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            eprintln!("=== BEFORE RECOVERY ===");
+            for (ds, fs, cnt, no_thumb) in &before {
+                eprintln!("  decode_status={ds:11} file_status={fs:8} count={cnt:4} no_thumb={no_thumb:4}");
+            }
+
+            let jobs = list_recoverable_heic_jobs(&pool).await.unwrap();
+            eprintln!("recoverable HEIC jobs found: {}", jobs.len());
+            assert!(!jobs.is_empty(), "应发现待恢复的在线历史 HEIC 记录");
+
+            let mut recovered = 0usize;
+            let mut missing = 0usize;
+            let mut failed = 0usize;
+            let mut sample_thumbs: Vec<(i64, String, String, u32, u32)> = Vec::new();
+
+            for job in &jobs {
+                let fp = std::path::Path::new(&job.file_path);
+                match crate::scanner::recover_photo(fp, &thumbs_dir, &job.content_hash) {
+                    Ok(rec) => {
+                        update_recovered_photo(&pool, job.id, &rec).await.unwrap();
+                        recovered += 1;
+                        if sample_thumbs.len() < 10 {
+                            let (tw, th) = image::image_dimensions(&rec.thumb_path).unwrap();
+                            sample_thumbs.push((
+                                job.id,
+                                job.file_path.clone(),
+                                rec.thumb_path.clone(),
+                                tw,
+                                th,
+                            ));
+                        }
+                    }
+                    Err(crate::scanner::DecodeError::MissingSource(_)) => {
+                        mark_photo_offline_preserving_decode_status(&pool, job.id)
+                            .await
+                            .unwrap();
+                        missing += 1;
+                    }
+                    Err(crate::scanner::DecodeError::Failed(e)) => {
+                        let code = crate::heic::format_decode_error(&format!("{e:#}"));
+                        mark_photo_decode_failed_with_reason(&pool, job.id, &code)
+                            .await
+                            .unwrap();
+                        failed += 1;
+                        eprintln!("  FAILED id={} path={} code={code}: {e:#}", job.id, job.file_path);
+                    }
+                    Err(crate::scanner::DecodeError::CodecUnavailable(r)) => {
+                        panic!("CodecUnavailable unexpectedly on Windows host: {r}");
+                    }
+                }
+            }
+
+            let after: Vec<(String, String, i64, i64)> = sqlx::query_as(
+                r#"SELECT decode_status, file_status, COUNT(*),
+                          SUM(CASE WHEN thumb_path IS NULL OR TRIM(thumb_path) = '' THEN 1 ELSE 0 END)
+                   FROM photos GROUP BY 1, 2 ORDER BY 1, 2"#,
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            eprintln!("=== AFTER RECOVERY (recovered={recovered}, missing={missing}, failed={failed}) ===");
+            for (ds, fs, cnt, no_thumb) in &after {
+                eprintln!("  decode_status={ds:11} file_status={fs:8} count={cnt:4} no_thumb={no_thumb:4}");
+            }
+
+            let remaining = list_recoverable_heic_jobs(&pool).await.unwrap();
+            eprintln!("remaining recoverable jobs on second pass: {}", remaining.len());
+            assert_eq!(remaining.len(), 0, "二次运行待恢复数应为 0（不反复重试）");
+
+            eprintln!("=== SAMPLE RECOVERED THUMBS ===");
+            for (id, src_p, tp, tw, th) in &sample_thumbs {
+                let long_edge = (*tw).max(*th);
+                eprintln!("  id={id} dims={tw}x{th} long_edge={long_edge} thumb={tp} src={src_p}");
+                assert_eq!(long_edge, crate::scanner::THUMB_LONG_EDGE);
+            }
+            pool.close().await;
         });
     }
 }

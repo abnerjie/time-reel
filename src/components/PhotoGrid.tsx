@@ -10,7 +10,7 @@ import { thumbUrl } from "@/services/api";
 import { useLibrary } from "@/stores/library";
 import { groupPhotosByMonth } from "@/utils/timeline";
 import { extractErrorMessage } from "@/utils/importFeedback";
-import { getOfflineBadgeInfo } from "@/utils/libraryHealth";
+import { formatDecodeFailureDisplay, getOfflineBadgeInfo } from "@/utils/libraryHealth";
 import {
   createEmptySelection,
   invertSelection,
@@ -144,6 +144,7 @@ function PhotoCard({
   const thumbCacheRevision = useLibrary((s) => s.thumbCacheRevision);
   const src = thumbUrl(photo.thumb_path, thumbCacheRevision);
   const offlineBadge = getOfflineBadgeInfo(photo);
+  const failureDisplay = !src ? formatDecodeFailureDisplay(photo) : null;
   const aspect =
     photo.width && photo.height && photo.width > 0 && photo.height > 0
       ? photo.width / photo.height
@@ -167,7 +168,9 @@ function PhotoCard({
       title={
         offlineBadge
           ? `${photo.file_name}（离线：原文件路径失效）\n右键：操作菜单 · Ctrl/Shift 点击：多选`
-          : `${photo.file_name}\n右键：操作菜单 · Ctrl/Shift 点击：多选`
+          : failureDisplay && photo.decode_status !== "ok"
+            ? `${photo.file_name}（${failureDisplay.detail}）\n右键：操作菜单 · Ctrl/Shift 点击：多选`
+            : `${photo.file_name}\n右键：操作菜单 · Ctrl/Shift 点击：多选`
       }
     >
       {src ? (
@@ -185,7 +188,7 @@ function PhotoCard({
         <div className="flex h-full w-full flex-col items-center justify-center gap-1 text-moon-muted/60">
           <span className="text-xl">🎞</span>
           <span className="px-2 text-center text-[10px]">
-            {photo.decode_status === "unsupported" ? "暂不支持该格式" : "解码失败 / 文件可能缺失"}
+            {failureDisplay?.label ?? "暂无缩略图"}
           </span>
         </div>
       )}

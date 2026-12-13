@@ -254,14 +254,20 @@ pub fn cleanup_old_thumb_files(
 }
 
 async fn load_ok_photo_thumb_rows(pool: &SqlitePool) -> anyhow::Result<Vec<PhotoThumbRow>> {
-    let rows = sqlx::query(
+    let has_decode_err = has_decode_error_column(pool).await;
+    let sql = if has_decode_err {
         r#"SELECT id, file_path, file_name, content_hash, width, height, thumb_path, preview_path
            FROM photos
            WHERE decode_status = 'ok'
-           ORDER BY id ASC"#,
-    )
-    .fetch_all(pool)
-    .await?;
+             AND (decode_error IS NULL OR TRIM(decode_error) = '')
+           ORDER BY id ASC"#
+    } else {
+        r#"SELECT id, file_path, file_name, content_hash, width, height, thumb_path, preview_path
+           FROM photos
+           WHERE decode_status = 'ok'
+           ORDER BY id ASC"#
+    };
+    let rows = sqlx::query(sql).fetch_all(pool).await?;
 
     Ok(rows
         .into_iter()
@@ -281,6 +287,16 @@ async fn load_ok_photo_thumb_rows(pool: &SqlitePool) -> anyhow::Result<Vec<Photo
 async fn has_file_status_column(pool: &SqlitePool) -> bool {
     sqlx::query_scalar::<_, i64>(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'file_status')",
+    )
+    .fetch_one(pool)
+    .await
+    .map(|v| v != 0)
+    .unwrap_or(false)
+}
+
+async fn has_decode_error_column(pool: &SqlitePool) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'decode_error')",
     )
     .fetch_one(pool)
     .await
@@ -380,6 +396,7 @@ where
     let inspection = inspect_stale_thumbnails(pool).await?;
     let total = inspection.items.len();
     let has_status_col = has_file_status_column(pool).await;
+    let has_decode_err_col = has_decode_error_column(pool).await;
     let mut result = ThumbRebuildResult::default();
 
     for (i, item) in inspection.items.into_iter().enumerate() {
@@ -512,11 +529,33 @@ where
                         }
                     }
                     Ok(Err(e)) => {
+                        let raw_err = format!("{e:#}");
+                        let formatted_code = crate::heic::format_decode_error(&raw_err);
                         tracing::warn!(
-                            "重建缩略图失败 photo_id={} path={}: {e:#}",
+                            "重建缩略图失败（将写入明确失败原因，避免后续反复重试） photo_id={} path={} code={formatted_code}: {raw_err}",
                             item.id,
                             item.file_path
                         );
+                        // 源文件存在但确认解码失败：落库明确原因 decode_failed:<原因>，防止后续重建反复重试
+                        let now = chrono::Utc::now().timestamp();
+                        if has_decode_err_col {
+                            let _ = sqlx::query(
+                                "UPDATE photos SET decode_status = 'failed', decode_error = ?, updated_at = ? WHERE id = ?",
+                            )
+                            .bind(&formatted_code)
+                            .bind(now)
+                            .bind(item.id)
+                            .execute(pool)
+                            .await;
+                        } else {
+                            let _ = sqlx::query(
+                                "UPDATE photos SET decode_status = 'failed', updated_at = ? WHERE id = ?",
+                            )
+                            .bind(now)
+                            .bind(item.id)
+                            .execute(pool)
+                            .await;
+                        }
                         result.failed += 1;
                         result.still_stale += 1;
                         result.failures.push(ThumbRebuildFailure {
@@ -524,7 +563,7 @@ where
                             file_name: current.clone(),
                             file_path: item.file_path,
                             kind: "decode_failed".into(),
-                            reason: e.to_string(),
+                            reason: format!("{formatted_code}（{e}）"),
                         });
                     }
                     Err(e) => {
@@ -997,6 +1036,84 @@ mod tests {
             "thumbs_dir 外部文件即使同名也绝不能被删"
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn confirmed_decode_failure_writes_reason_and_stops_retrying() {
+        let base = temp_dir("decode-fail-no-retry");
+        let photos_dir = base.join("photos");
+        let thumbs_dir = base.join("thumbs");
+        fs::create_dir_all(&photos_dir).unwrap();
+        fs::create_dir_all(&thumbs_dir).unwrap();
+
+        let pool = create_test_pool(&base.join("test.db")).await;
+        sqlx::query("ALTER TABLE photos ADD COLUMN decode_error TEXT")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let bad_src = photos_dir.join("corrupt.heic");
+        fs::write(&bad_src, b"not a valid image").unwrap();
+        sqlx::query(
+            r#"INSERT INTO photos (id, file_path, file_name, content_hash, format, decode_status, thumb_path, file_status)
+               VALUES (1, ?, 'corrupt.heic', 'hash_corrupt', 'heic', 'ok', NULL, 'ok')"#,
+        )
+        .bind(bad_src.to_string_lossy().into_owned())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        let r1 = rebuild_stale_thumbnails_with_generator(
+            &pool,
+            &thumbs_dir,
+            |_| {},
+            move |_, _, _| {
+                calls_c.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("CreateDecoderFromFilename: 0x88982F50")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.failed, 1);
+        assert_eq!(r1.failures.len(), 1);
+        assert!(r1.failures[0]
+            .reason
+            .starts_with("decode_failed:corrupt_or_unsupported_container"));
+
+        let (dec_status, dec_err): (String, Option<String>) =
+            sqlx::query_as("SELECT decode_status, decode_error FROM photos WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(dec_status, "failed");
+        assert_eq!(
+            dec_err.as_deref(),
+            Some("decode_failed:corrupt_or_unsupported_container")
+        );
+
+        // 第二次重建：不再反复重试该已确认解码失败的照片（0 次解码调用）
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let calls2_c = calls2.clone();
+        let r2 = rebuild_stale_thumbnails_with_generator(
+            &pool,
+            &thumbs_dir,
+            |_| {},
+            move |_, _, _| {
+                calls2_c.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("should not be called")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls2.load(Ordering::SeqCst), 0);
+        assert_eq!(r2.failed, 0);
+        assert_eq!(r2.still_stale, 0);
+
+        pool.close().await;
         let _ = fs::remove_dir_all(&base);
     }
 }

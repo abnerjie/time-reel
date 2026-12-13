@@ -679,3 +679,62 @@ export function formatRelocateApplyFeedback(
   }
   return parts.join(" · ");
 }
+
+export interface DecodeFailureDisplay {
+  label: string;
+  detail: string;
+}
+
+const DECODE_ERROR_LABELS: Record<string, string> = {
+  empty_file: "解码失败：文件为空（0 字节）",
+  permission_denied: "解码失败：无读取权限",
+  invalid_dimensions: "解码失败：图像尺寸异常",
+  wic_convert_failed: "解码失败：像素格式转换失败",
+  wic_frame_failed: "解码失败：无法读取图像帧",
+  corrupt_or_unsupported_container: "解码失败：文件损坏或格式异常",
+  corrupt_file: "解码失败：文件已损坏",
+  codec_unavailable: "缺少系统 HEIF/HEVC 解码扩展",
+  decode_error: "解码失败：无法解析图像",
+};
+
+/** 将照片的 `decode_status` / `decode_error` / `file_status` 转为明确的用户可读状态说明 */
+export function formatDecodeFailureDisplay(photo: {
+  decode_status: string;
+  file_status?: string | null;
+  decode_error?: string | null;
+}): DecodeFailureDisplay {
+  if (photo.decode_status === "unsupported") {
+    return {
+      label: "暂不支持该格式",
+      detail: "当前系统暂不支持解码该图像格式（可安装 Windows HEIF/HEVC 扩展后自动恢复）",
+    };
+  }
+  if (photo.file_status === "offline") {
+    return {
+      label: "文件离线 / 路径失效",
+      detail: "原文件不在记录路径，请在「设置 → 照片库健康检查」中扫描修复或导出离线清单",
+    };
+  }
+  const raw = (photo.decode_error ?? "").trim();
+  if (raw) {
+    const reasonKey = raw.startsWith("decode_failed:")
+      ? raw.slice("decode_failed:".length).trim()
+      : raw;
+    const friendly =
+      DECODE_ERROR_LABELS[reasonKey] ?? `解码失败（${reasonKey || "未知原因"}）`;
+    return {
+      label: friendly,
+      detail: `${friendly} [${raw}]`,
+    };
+  }
+  if (photo.decode_status === "failed") {
+    return {
+      label: "待恢复缩略图",
+      detail: "历史未生成缩略图，重启应用或在「设置 → 缩略图维护」点击重建即可恢复",
+    };
+  }
+  return {
+    label: "暂无缩略图",
+    detail: "暂无缩略图缓存",
+  };
+}

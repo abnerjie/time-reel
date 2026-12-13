@@ -5,6 +5,7 @@ import {
   computeHealthCardStats,
   countOfflinePhotos,
   formatAvailabilityReportFeedback,
+  formatDecodeFailureDisplay,
   formatFailureItemsForCopy,
   formatFixedItemsForCopy,
   formatHealthHeadline,
@@ -503,5 +504,35 @@ describe("library health card stats, copy & path formatting", () => {
       },
     ]);
     expect(copyText).toContain("IMG_1943.PNG\tD:\\照片\\IMG_1943.PNG\tD:\\照片\\工作\\IMG_1943.PNG\t已修复·已恢复在线");
+  });
+
+  it("formats explicit decode_failed:<reason>, offline, and legacy pending states clearly", () => {
+    const corrupt = formatDecodeFailureDisplay({
+      decode_status: "failed",
+      file_status: "ok",
+      decode_error: "decode_failed:corrupt_or_unsupported_container",
+    });
+    expect(corrupt.label).toBe("解码失败：文件损坏或格式异常");
+    expect(corrupt.detail).toContain("decode_failed:corrupt_or_unsupported_container");
+
+    const offline = formatDecodeFailureDisplay({
+      decode_status: "failed",
+      file_status: "offline",
+      decode_error: null,
+    });
+    expect(offline.label).toBe("文件离线 / 路径失效");
+
+    const legacyPending = formatDecodeFailureDisplay({
+      decode_status: "failed",
+      file_status: "ok",
+      decode_error: null,
+    });
+    expect(legacyPending.label).toBe("待恢复缩略图");
+
+    const unsupported = formatDecodeFailureDisplay({
+      decode_status: "unsupported",
+      file_status: "ok",
+    });
+    expect(unsupported.label).toBe("暂不支持该格式");
   });
 });

@@ -12,6 +12,8 @@ export interface PhotoSummary {
   is_favorite: boolean;
   /** 原文件可用性状态：`ok`（存在）| `offline`（路径失效/缺失） */
   file_status?: "ok" | "offline" | string;
+  /** 明确的解码失败原因（`decode_failed:<原因>`） */
+  decode_error?: string | null;
 }
 
 export interface PhotoDetail extends PhotoSummary {

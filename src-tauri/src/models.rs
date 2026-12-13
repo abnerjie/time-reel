@@ -20,6 +20,9 @@ pub struct PhotoSummary {
     /// 原文件可用性状态：`ok`（存在）| `offline`（路径失效/缺失）
     #[serde(default = "default_file_status")]
     pub file_status: String,
+    /// 明确的解码失败原因（`decode_failed:<原因>`）；正常或历史未记录原因时为 None
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

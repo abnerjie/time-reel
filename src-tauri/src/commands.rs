@@ -685,15 +685,20 @@ pub async fn run_thumb_rebuild(
     Ok(result)
 }
 
-/// 批量自动恢复库中历史标记为 `unsupported` 的 HEIC/HEIF 照片：
-/// 补全宽高、EXIF 拍摄时间/参数及缩略图/预览图，并将 `decode_status` 更新为 `ok`。
-/// 若当前系统缺少 HEIF/HEVC 扩展则优雅跳过，不修改原 `unsupported` 状态，不崩溃。
-pub async fn run_heic_recovery(app: AppHandle, pool: SqlitePool) -> Result<(usize, usize), String> {
+/// 批量自动恢复库中在线的待恢复 HEIC/HEIF 照片（含 `unsupported` 与历史未写明原因的 `failed`）：
+/// 补全宽高、EXIF 拍摄时间/参数及缩略图/预览图，并将 `decode_status` 更新为 `ok`、`decode_error` 清空。
+/// - 源文件不存在时返回 `MissingSource`，仅将 `file_status` 标为 `offline` 并保留原 `decode_status`，绝不误标 `failed`；
+/// - 确认解码失败时写入明确的 `decode_failed:<原因>`，后续重建与启动不再反复重试；
+/// - 若当前系统缺少 HEIF/HEVC 扩展则优雅跳过，不修改原状态，不崩溃。
+pub async fn run_heic_recovery(
+    app: AppHandle,
+    pool: SqlitePool,
+) -> Result<ThumbRebuildResult, String> {
     let jobs = db::list_recoverable_heic_jobs(&pool)
         .await
         .map_err(|e| e.to_string())?;
     if jobs.is_empty() {
-        return Ok((0, 0));
+        return Ok(ThumbRebuildResult::default());
     }
 
     if !heic::is_codec_available() {
@@ -701,17 +706,20 @@ pub async fn run_heic_recovery(app: AppHandle, pool: SqlitePool) -> Result<(usiz
             "检测到 {} 条历史 HEIC/HEIF 记录，但当前系统未安装 HEIF 图像扩展，跳过自动恢复",
             jobs.len()
         );
-        return Ok((0, 0));
+        return Ok(ThumbRebuildResult::default());
     }
 
     let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let thumbs_dir = app_data.join("thumbs");
     let total = jobs.len();
+    let mut recovered_ids: Vec<i64> = Vec::new();
     let mut recovered_count = 0usize;
     let mut failed_count = 0usize;
+    let mut missing_source_count = 0usize;
+    let mut failures: Vec<crate::models::ThumbRebuildFailure> = Vec::new();
     let mut aborted_due_to_codec = false;
 
-    tracing::info!("开始后台自动恢复 {total} 条历史 HEIC/HEIF 照片");
+    tracing::info!("开始后台自动恢复 {total} 条待恢复在线 HEIC/HEIF 照片");
 
     for (i, job) in jobs.into_iter().enumerate() {
         let current = Path::new(&job.file_path)
@@ -731,30 +739,81 @@ pub async fn run_heic_recovery(app: AppHandle, pool: SqlitePool) -> Result<(usiz
         match res {
             Ok(Ok(recovered)) => {
                 match db::update_recovered_photo(&pool, job.id, &recovered).await {
-                    Ok(()) => recovered_count += 1,
+                    Ok(()) => {
+                        recovered_count += 1;
+                        recovered_ids.push(job.id);
+                    }
                     Err(e) => {
                         tracing::warn!("回填 HEIC 记录失败 id={}: {e:#}", job.id);
                         failed_count += 1;
+                        failures.push(crate::models::ThumbRebuildFailure {
+                            photo_id: job.id,
+                            file_name: current.clone(),
+                            file_path: job.file_path.clone(),
+                            kind: "db_error".into(),
+                            reason: format!("回填 HEIC 记录失败：{e}"),
+                        });
                     }
                 }
             }
+            Ok(Err(scanner::DecodeError::MissingSource(reason))) => {
+                tracing::warn!(
+                    "跳过 HEIC 恢复（源文件已不在原路径，标为 offline 而非 decode_failed） id={} path={}: {reason}",
+                    job.id,
+                    job.file_path
+                );
+                if let Err(db_err) =
+                    db::mark_photo_offline_preserving_decode_status(&pool, job.id).await
+                {
+                    tracing::warn!("标记离线状态出错 id={}: {db_err:#}", job.id);
+                }
+                missing_source_count += 1;
+                failures.push(crate::models::ThumbRebuildFailure {
+                    photo_id: job.id,
+                    file_name: current.clone(),
+                    file_path: job.file_path.clone(),
+                    kind: "missing_source".into(),
+                    reason: "源文件缺失，路径修复后可自动恢复".into(),
+                });
+            }
             Ok(Err(scanner::DecodeError::CodecUnavailable(reason))) => {
                 tracing::warn!(
-                    "系统缺少 HEVC/HEIF 解码组件，中止自动恢复并保留剩余记录为 unsupported: {reason}"
+                    "系统缺少 HEVC/HEIF 解码组件，中止自动恢复并保留剩余记录原状态: {reason}"
                 );
                 aborted_due_to_codec = true;
                 break;
             }
             Ok(Err(scanner::DecodeError::Failed(e))) => {
-                tracing::warn!("自动恢复 HEIC 失败（将标记为 failed） {}: {e:#}", job.file_path);
-                if let Err(db_err) = db::mark_photo_decode_failed(&pool, job.id).await {
+                let raw_err = format!("{e:#}");
+                let code = heic::format_decode_error(&raw_err);
+                tracing::warn!(
+                    "自动恢复 HEIC 失败（将写入明确原因 {code}，后续不再反复重试） {}: {raw_err}",
+                    job.file_path
+                );
+                if let Err(db_err) =
+                    db::mark_photo_decode_failed_with_reason(&pool, job.id, &code).await
+                {
                     tracing::warn!("更新失败状态出错 id={}: {db_err:#}", job.id);
                 }
                 failed_count += 1;
+                failures.push(crate::models::ThumbRebuildFailure {
+                    photo_id: job.id,
+                    file_name: current.clone(),
+                    file_path: job.file_path.clone(),
+                    kind: "decode_failed".into(),
+                    reason: format!("{code}（{e}）"),
+                });
             }
             Err(e) => {
                 tracing::warn!("自动恢复 HEIC 任务异常 {}: {e}", job.file_path);
                 failed_count += 1;
+                failures.push(crate::models::ThumbRebuildFailure {
+                    photo_id: job.id,
+                    file_name: current.clone(),
+                    file_path: job.file_path.clone(),
+                    kind: "io_error".into(),
+                    reason: format!("任务执行异常：{e}"),
+                });
             }
         }
 
@@ -768,22 +827,26 @@ pub async fn run_heic_recovery(app: AppHandle, pool: SqlitePool) -> Result<(usiz
         );
     }
 
-    let _ = app.emit(
-        "thumbs://complete",
-        ThumbRebuildResult {
-            rebuilt: recovered_count,
-            failed: failed_count,
-            still_stale: 0,
-            missing_source: 0,
-            cleaned_old_files: 0,
-            failures: Vec::new(),
-        },
-    );
+    if !recovered_ids.is_empty() {
+        if let Err(e) = search::sync_photos_fts(&pool, Some(&recovered_ids)).await {
+            tracing::warn!("HEIC 恢复后刷新 FTS 索引失败（不影响主库与缩略图）: {e:#}");
+        }
+    }
+
+    let summary = ThumbRebuildResult {
+        rebuilt: recovered_count,
+        failed: failed_count,
+        still_stale: failed_count + missing_source_count,
+        missing_source: missing_source_count,
+        cleaned_old_files: 0,
+        failures,
+    };
+    let _ = app.emit("thumbs://complete", summary.clone());
     tracing::info!(
-        "历史 HEIC 自动恢复结束: recovered={recovered_count}, failed={failed_count}, aborted_codec={aborted_due_to_codec}"
+        "历史 HEIC 自动恢复结束: recovered={recovered_count}, failed={failed_count}, missing_source={missing_source_count}, aborted_codec={aborted_due_to_codec}"
     );
 
-    Ok((recovered_count, failed_count))
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -805,9 +868,12 @@ pub async fn rebuild_thumbnails(
         .map_err(|e| e.to_string())?;
     if !pending_heic.is_empty() && heic::is_codec_available() {
         match run_heic_recovery(app, pool).await {
-            Ok((recovered, heic_failed)) => {
-                result.rebuilt += recovered;
-                result.failed += heic_failed;
+            Ok(heic_res) => {
+                result.rebuilt += heic_res.rebuilt;
+                result.failed += heic_res.failed;
+                result.still_stale += heic_res.still_stale;
+                result.missing_source += heic_res.missing_source;
+                result.failures.extend(heic_res.failures);
             }
             Err(e) => {
                 tracing::warn!("历史 HEIC 自动恢复失败: {e}");
@@ -2004,6 +2070,7 @@ pub async fn preview_relocate_missing(
 pub async fn apply_relocate_missing(
     app: AppHandle,
     state: State<'_, AppState>,
+    lock: State<'_, ScanLock>,
 ) -> Result<RelocateApplyReport, String> {
     let report = relocate::apply_relocate_missing(&state.pool)
         .await
@@ -2013,7 +2080,11 @@ pub async fn apply_relocate_missing(
             tracing::warn!("重定位后刷新 FTS 全量字段失败（不影响主库路径）: {e:#}");
         }
     }
-    spawn_stale_thumb_check(app, state.pool.clone());
+    spawn_stale_thumb_check(app.clone(), state.pool.clone());
+    // 若重定位使历史 HEIC 恢复在线且尚未生成缩略图，自动在后台补出缩略图
+    if report.relocated_count > 0 || report.restored_online_count > 0 {
+        spawn_background_heic_recovery(app, state.pool.clone(), lock.0.clone());
+    }
     Ok(report)
 }
 
@@ -2024,6 +2095,7 @@ pub async fn resolve_ambiguous_relocate(
     chosen_path: String,
     app: AppHandle,
     state: State<'_, AppState>,
+    lock: State<'_, ScanLock>,
 ) -> Result<ResolveAmbiguousResult, String> {
     let trimmed = chosen_path.trim();
     if trimmed.is_empty() {
@@ -2036,9 +2108,37 @@ pub async fn resolve_ambiguous_relocate(
         if let Err(e) = search::sync_photos_fts(&state.pool, Some(&[photo_id])).await {
             tracing::warn!("人工确认路径后刷新 FTS 全量字段失败（不影响主库路径）: {e:#}");
         }
-        spawn_stale_thumb_check(app, state.pool.clone());
+        spawn_stale_thumb_check(app.clone(), state.pool.clone());
+        spawn_background_heic_recovery(app, state.pool.clone(), lock.0.clone());
     }
     Ok(result)
+}
+
+fn spawn_background_heic_recovery(
+    app: AppHandle,
+    pool: SqlitePool,
+    scan_lock: Arc<AtomicBool>,
+) {
+    if !heic::is_codec_available() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let pending = match db::list_recoverable_heic_jobs(&pool).await {
+            Ok(jobs) => jobs.len(),
+            Err(_) => 0,
+        };
+        if pending == 0 {
+            return;
+        }
+        if scan_lock.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _guard = ScanGuard::new(scan_lock);
+        tracing::info!("重定位后检测到 {pending} 条在线 HEIC 待恢复，开始后台自动生成缩略图");
+        if let Err(e) = run_heic_recovery(app, pool).await {
+            tracing::warn!("重定位后后台恢复 HEIC 失败: {e}");
+        }
+    });
 }
 
 /// 列出所有标记为离线的照片记录
