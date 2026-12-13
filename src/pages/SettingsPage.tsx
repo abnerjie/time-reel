@@ -2,6 +2,7 @@ import { useCallback } from "react";
 import { useSearchParams } from "react-router-dom";
 import clsx from "clsx";
 import { DataStorageCard } from "@/components/DataStorageCard";
+import { ImportProgress } from "@/components/importProgress/ImportProgress";
 import { LibraryHealthCard } from "@/components/LibraryHealthCard";
 import { SemanticIndexCard } from "@/components/SemanticIndexCard";
 import { ThumbMaintenanceCard } from "@/components/ThumbMaintenanceCard";
@@ -135,15 +136,8 @@ export function SettingsPage() {
                   : "正在扫描目录…"}
               </span>
             </div>
-            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-              {percent !== null ? (
-                <div
-                  className="h-full rounded-full bg-gold transition-[width] duration-200"
-                  style={{ width: `${percent}%` }}
-                />
-              ) : (
-                <div className="h-full w-1/2 animate-pulse rounded-full bg-gold/80" />
-              )}
+            <div className="mt-2">
+              <ImportProgress percent={percent} progress={progress} />
             </div>
             {progress?.current && (
               <p className="mt-2 truncate font-mono text-[11px] text-moon-muted">

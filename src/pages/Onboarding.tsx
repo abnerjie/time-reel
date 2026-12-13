@@ -2,6 +2,7 @@ import { useState } from "react";
 import clsx from "clsx";
 import { useLibrary } from "@/stores/library";
 import * as api from "@/services/api";
+import { ImportProgress } from "@/components/importProgress/ImportProgress";
 import { formatProgressPercent, formatScanFeedback } from "@/utils/importFeedback";
 import { formatStorageFallbackNotice } from "@/utils/storageMode";
 
@@ -98,16 +99,7 @@ export function Onboarding() {
 
         {scanning && (
           <div className="mt-4" aria-live="polite">
-            <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
-              {percent !== null ? (
-                <div
-                  className="h-full rounded-full bg-gold transition-[width] duration-200"
-                  style={{ width: `${percent}%` }}
-                />
-              ) : (
-                <div className="h-full w-1/2 animate-pulse rounded-full bg-gold/80" />
-              )}
-            </div>
+            <ImportProgress percent={percent} progress={progress} />
             <p className="mt-2 truncate font-mono text-[10px] text-moon-muted">
               {progress && progress.total > 0
                 ? `${progress.done}/${progress.total} · ${progress.current}`

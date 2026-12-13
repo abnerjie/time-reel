@@ -1,0 +1,314 @@
+/* 导入等待动效（importProgress）——纯 CSS，无依赖。
+   所有尺寸用 px/em 固定，颜色走 tokens.css 的变量。 */
+
+/* ---------------- 方案 A：胶片跑带 ---------------- */
+.ip-film {
+  position: relative;
+  height: 46px;
+  width: 100%;
+  border-radius: 5px;
+  overflow: hidden;
+  isolation: isolate;
+  background: #080b11;
+  border: 1px solid rgba(212, 175, 122, 0.22);
+}
+
+.ip-film__holes {
+  position: absolute;
+  left: 0;
+  width: 200%;
+  height: 7px;
+  background: repeating-linear-gradient(
+    90deg,
+    rgba(245, 241, 232, 0.5) 0 6px,
+    transparent 6px 17px
+  );
+  animation: ip-roll 1.1s linear infinite;
+}
+.ip-film__holes--top {
+  top: 4px;
+}
+.ip-film__holes--bottom {
+  bottom: 4px;
+}
+
+.ip-film__frames {
+  position: absolute;
+  inset: 13px 0;
+  background: repeating-linear-gradient(
+    90deg,
+    rgba(245, 241, 232, 0.07) 0 24px,
+    transparent 24px 28px
+  );
+  animation: ip-roll-frames 3.4s linear infinite;
+}
+
+/* 已索引的部分"显影"成金色帧 */
+.ip-film__developed {
+  position: absolute;
+  top: 13px;
+  bottom: 13px;
+  left: 0;
+  width: 0;
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(212, 175, 122, 0.85) 0 23px,
+      rgba(20, 14, 6, 0.55) 23px 28px
+    ),
+    linear-gradient(180deg, rgba(212, 175, 122, 0.55), rgba(212, 175, 122, 0.32));
+  box-shadow:
+    inset 0 0 22px rgba(212, 175, 122, 0.45),
+    0 0 18px rgba(212, 175, 122, 0.18);
+  transition: width 220ms var(--ease-cinema);
+}
+
+/* 片头位置的一道金光 */
+.ip-film__gate {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 12px 2px rgba(212, 175, 122, 0.7);
+  animation: ip-flicker 1.6s steps(3) infinite;
+  transition: left 220ms var(--ease-cinema);
+}
+
+.ip-film__mark {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 7px;
+  letter-spacing: 0.14em;
+  color: rgba(245, 241, 232, 0.4);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+  pointer-events: none;
+}
+
+/* 总数未知：不假装百分比，改成一道来回扫的光 */
+.ip-film--unknown .ip-film__developed {
+  display: none;
+}
+.ip-film--unknown .ip-film__gate {
+  animation: ip-sweep 1.6s var(--ease-cinema) infinite;
+  transition: none;
+}
+
+@keyframes ip-roll {
+  to {
+    transform: translateX(-17px);
+  }
+}
+@keyframes ip-roll-frames {
+  to {
+    transform: translateX(-28px);
+  }
+}
+@keyframes ip-flicker {
+  50% {
+    opacity: 0.55;
+  }
+}
+@keyframes ip-sweep {
+  0% {
+    left: 0;
+    opacity: 0.4;
+  }
+  50% {
+    left: calc(100% - 2px);
+    opacity: 1;
+  }
+  100% {
+    left: 0;
+    opacity: 0.4;
+  }
+}
+
+/* ---------------- 备选：毛毛虫啃胶片 ---------------- */
+.ip-cat {
+  position: relative;
+  height: 64px;
+  width: 100%;
+}
+.ip-cat__rail {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 12px;
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(245, 241, 232, 0.1);
+}
+.ip-cat__eaten {
+  position: absolute;
+  left: 0;
+  bottom: 12px;
+  height: 3px;
+  background: linear-gradient(90deg, var(--accent-dim), var(--accent));
+  box-shadow: 0 0 12px rgba(212, 175, 122, 0.7);
+  transition: width 220ms var(--ease-cinema);
+}
+.ip-cat__crumbs {
+  position: absolute;
+  left: 0;
+  bottom: 20px;
+  height: 22px;
+  opacity: 0.85;
+  background-image: radial-gradient(circle, rgba(212, 175, 122, 0.7) 0 1.1px, transparent 1.8px);
+  background-size: 10px 15px;
+  transition: width 220ms var(--ease-cinema);
+}
+.ip-cat__bug {
+  position: absolute;
+  left: 0;
+  bottom: 13px;
+  width: 76px;
+  height: 28px;
+  z-index: 2;
+  animation: ip-cat-bob 0.42s ease-in-out infinite alternate;
+  transition: left 220ms linear;
+}
+.ip-cat__seg {
+  position: absolute;
+  bottom: 1px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 34% 28%, #f4e8cf, #cbab7b 62%, #a8875a);
+  box-shadow:
+    inset 0 -2px 3px rgba(0, 0, 0, 0.3),
+    inset 0 1px 2px rgba(255, 255, 255, 0.25);
+  animation: ip-cat-squish 0.42s ease-in-out infinite alternate;
+}
+.ip-cat__seg--1 {
+  left: 0;
+  width: 12px;
+  height: 12px;
+}
+.ip-cat__seg--2 {
+  left: 11px;
+  width: 14px;
+  height: 14px;
+  animation-delay: 0.05s;
+}
+.ip-cat__seg--3 {
+  left: 23px;
+  width: 15px;
+  height: 15px;
+  animation-delay: 0.1s;
+}
+.ip-cat__seg--4 {
+  left: 36px;
+  width: 16px;
+  height: 16px;
+  animation-delay: 0.15s;
+}
+.ip-cat__head {
+  position: absolute;
+  left: 48px;
+  bottom: 0;
+  width: 23px;
+  height: 23px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 34% 28%, #f9f0dc, #d8b988 60%, #b2916a);
+  box-shadow: 0 0 16px rgba(212, 175, 122, 0.45);
+}
+.ip-cat__eye {
+  position: absolute;
+  top: 7px;
+  width: 3.6px;
+  height: 3.6px;
+  border-radius: 50%;
+  background: #20180f;
+  animation: ip-cat-blink 3.6s infinite;
+}
+.ip-cat__eye--l {
+  left: 6px;
+}
+.ip-cat__eye--r {
+  left: 14px;
+}
+.ip-cat__ant {
+  position: absolute;
+  bottom: 21px;
+  left: 52px;
+  width: 1.2px;
+  height: 9px;
+  background: var(--accent-dim);
+  transform-origin: bottom;
+  animation: ip-cat-ant 0.6s infinite alternate;
+}
+.ip-cat__ant--2 {
+  left: 62px;
+  animation-delay: 0.2s;
+}
+.ip-cat__foot {
+  position: absolute;
+  bottom: -3px;
+  width: 2.5px;
+  height: 6px;
+  border-radius: 1.5px;
+  background: #8a7150;
+}
+
+@keyframes ip-cat-bob {
+  from {
+    transform: translateY(0) rotate(-1.5deg);
+  }
+  to {
+    transform: translateY(-3px) rotate(1.5deg);
+  }
+}
+@keyframes ip-cat-squish {
+  from {
+    transform: scaleY(1);
+  }
+  to {
+    transform: scaleY(0.8);
+  }
+}
+@keyframes ip-cat-blink {
+  0%,
+  92%,
+  100% {
+    transform: scaleY(1);
+  }
+  95% {
+    transform: scaleY(0.1);
+  }
+}
+@keyframes ip-cat-ant {
+  from {
+    transform: rotate(-13deg);
+  }
+  to {
+    transform: rotate(11deg);
+  }
+}
+
+/* ---------------- 减弱动效（系统设置里关掉动画时） ---------------- */
+@media (prefers-reduced-motion: reduce) {
+  .ip-film__holes,
+  .ip-film__frames,
+  .ip-film__gate,
+  .ip-cat__bug,
+  .ip-cat__seg,
+  .ip-cat__eye,
+  .ip-cat__ant {
+    animation: none !important;
+  }
+  .ip-film__developed,
+  .ip-film__gate,
+  .ip-cat__eaten,
+  .ip-cat__crumbs,
+  .ip-cat__bug {
+    transition: none !important;
+  }
+  /* 静止时也要看得出"在跑"：留一道常亮的光 */
+  .ip-film--unknown .ip-film__gate {
+    left: 0;
+    width: 6px;
+    box-shadow: 0 0 10px 3px rgba(212, 175, 122, 0.55);
+  }
+}

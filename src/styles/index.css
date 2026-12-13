@@ -1,4 +1,5 @@
 @import "./tokens.css";
+@import "./import-progress.css";
 
 @tailwind base;
 @tailwind components;

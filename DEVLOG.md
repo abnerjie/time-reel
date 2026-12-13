@@ -5,6 +5,37 @@
 
 ---
 
+## 2026-12-13 · 导入等待动效改为可插拔（默认「胶片跑带」）
+
+### 做了什么
+
+- 新增 `src/components/importProgress/`：`types.ts`（统一的 `ImportVisualProps`）、`registry.tsx`（注册表 + 默认 id + 未知 id 回落）、`ImportProgress.tsx`（唯一入口）、三个实现 `FilmStripProgress` / `CaterpillarProgress` / `PlainBarProgress`
+- 新增 `src/styles/import-progress.css`：纯 CSS 关键帧（齿孔滚动、显影、片门闪烁、毛毛虫蠕动/眨眼/触角），含 `prefers-reduced-motion` 兜底
+- `Onboarding.tsx` 与 `SettingsPage.tsx` 的进度条改为 `<ImportProgress percent progress />`，页面不再包含任何具体动画代码
+- 总数未知时（`percent === null`）胶片条不假装百分比：隐藏显影区，改成一道来回扫的片门光
+- `harness.html` + `src/dev-harness.tsx`：`npm run dev` 后开 `/harness.html` 并列预览注册表里所有样式（`?unknown=1` 看未知态），不进构建产物
+
+### 为什么这么定
+
+- 用户明确要「后面能换」：样式收敛到一个接口 + 一张注册表，换样式只改 `DEFAULT_IMPORT_VISUAL_ID` 一行，加样式只加一个文件 + 一行注册
+- 选胶片跑带做默认：金色长度 = 真实百分比（诚实进度），动画只承担「还在动」的质感；与「映卷 / Let Your Memories Roll」同源，不是外挂卡通
+- 保留老细条 `plain-bar` 作为兜底，出问题能一行切回
+- 不引入 Lottie/Rive（250KB～1MB 运行时）：纯 CSS 已够，零维护
+
+### 怎么验证的
+
+- `npx tsc --noEmit` 0 错；`npx vitest run` 16 文件 162 条全过（新增 `registry.test.ts` 4 条：默认 id 存在 / id 唯一 / 每条有 label+hint+组件 / 未知 id 回落）
+- `npm run build` 通过（84 modules，CSS 49.28 kB）
+- headless Chrome 渲染真实组件截图核对：显影区、齿孔、片门光、毛毛虫分节与触角、未知态扫光均正常
+
+### 遗留
+
+- 速率/剩余时间/停滞检测（「约剩 3 分 44 秒」、8 秒没进展换文案）还没做，`ImportVisualProps` 已留 `rate/etaSeconds/stalled` 字段占位
+- 条上贴真实缩略图（每索引一张贴一格）需要 `scan://progress` 带上缩略图路径，属阶段二
+- 尚未在 Windows 真机上看过实际观感（只在 headless Chrome 核对过渲染）
+
+---
+
 ## 2026-12-12 · 按分类整理导出（复制/移动，模板目录结构）
 
 ### 做了什么

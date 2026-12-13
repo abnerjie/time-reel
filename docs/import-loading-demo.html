@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>导入等待界面 · 三个方案样机</title>
+<style>
+  :root{
+    --ink:#0b0e14; --navy:#101828; --elev:#1a2233;
+    --moon:#f5f1e8; --muted:#8a8f98;
+    --gold:#d4af7a; --gold-dim:#9c7f56;
+    --serif:"Noto Serif SC","Source Han Serif SC","Songti SC",Georgia,serif;
+    --mono:"JetBrains Mono","Cascadia Mono",ui-monospace,monospace;
+    --ease:cubic-bezier(.22,1,.36,1);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:radial-gradient(120% 100% at 50% 0,#151d2e 0%,#0b0e14 60%) fixed;color:var(--moon);
+    font-family:system-ui,-apple-system,"Segoe UI","Noto Sans SC",sans-serif}
+  .wrap{padding:26px 22px 36px;display:grid;gap:20px;
+        grid-template-columns:repeat(auto-fit,minmax(340px,448px));justify-content:start;align-items:start}
+  .lead{grid-column:1/-1;max-width:920px}
+  .lead h1{font-family:var(--serif);font-weight:500;font-size:22px;margin:0 0 6px}
+  .lead p{margin:0;color:var(--muted);font-size:12.5px;line-height:1.7}
+
+  .card{border:1px solid rgba(255,255,255,.10);border-radius:12px;background:rgba(16,24,40,.72);
+        padding:14px 16px 16px;box-shadow:0 24px 70px rgba(0,0,0,.55)}
+  .tag{display:flex;align-items:baseline;gap:8px;margin-bottom:10px}
+  .tag b{font-family:var(--mono);font-size:10px;letter-spacing:.22em;color:var(--gold);text-transform:uppercase}
+  .tag span{font-size:13px;color:var(--moon)}
+  .tag em{margin-left:auto;font-style:normal;font-family:var(--mono);font-size:9.5px;color:var(--muted)}
+
+  .pathrow{display:flex;gap:8px;align-items:center;margin-bottom:10px}
+  .pathrow .path{flex:1;min-width:0;border:1px solid rgba(255,255,255,.10);border-radius:6px;background:rgba(0,0,0,.42);
+    padding:6px 9px;font-family:var(--mono);font-size:11.5px;color:var(--moon);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .btn{border:0;border-radius:6px;background:var(--gold);color:var(--ink);font-size:12.5px;font-weight:600;
+    padding:8px 0;width:100%;letter-spacing:.02em;opacity:.75}
+
+  .status{margin-top:9px;font-family:var(--mono);font-size:10px;color:var(--muted);display:flex;gap:8px;flex-wrap:wrap}
+  .status .dot{color:var(--gold)}
+  .note{margin-top:12px;font-size:11.5px;line-height:1.65;color:var(--muted)}
+  .note b{color:var(--moon);font-weight:500}
+
+  /* ---------- A 胶片跑带 ---------- */
+  .film{position:relative;height:46px;border-radius:5px;overflow:hidden;background:#080b11;
+        border:1px solid rgba(212,175,122,.22);isolation:isolate}
+  .film .holes{position:absolute;left:0;width:200%;height:7px;
+    background:repeating-linear-gradient(90deg,rgba(245,241,232,.55) 0 6px,transparent 6px 17px);
+    animation:roll 1.1s linear infinite}
+  .film .holes.t{top:4px} .film .holes.b{bottom:4px}
+  @keyframes roll{to{transform:translateX(-17px)}}
+  .film .frames{position:absolute;inset:13px 0 13px 0;
+    background:repeating-linear-gradient(90deg,rgba(245,241,232,.07) 0 24px,rgba(0,0,0,0) 24px 28px);
+    animation:roll2 3.4s linear infinite}
+  @keyframes roll2{to{transform:translateX(-28px)}}
+  .film .done{position:absolute;inset:13px 0 13px 0;width:calc(var(--p) * 100%);overflow:hidden;
+    background:
+      repeating-linear-gradient(90deg,rgba(212,175,122,.85) 0 23px,rgba(20,14,6,.55) 23px 28px),
+      linear-gradient(180deg,rgba(212,175,122,.55),rgba(212,175,122,.32));
+    box-shadow:inset 0 0 22px rgba(212,175,122,.45),0 0 18px rgba(212,175,122,.18)}
+  .film .frames.inside{position:absolute;inset:13px 0 13px 0;width:100%;left:0;top:13px;
+    background:repeating-linear-gradient(90deg,rgba(11,14,20,.55) 0 24px,rgba(11,14,20,0) 24px 28px)}
+  .film .head{position:absolute;top:0;bottom:0;left:calc(var(--p) * 100%);width:2px;
+    background:var(--gold);box-shadow:0 0 12px 2px rgba(212,175,122,.75);animation:flick 1.6s steps(3) infinite}
+  @keyframes flick{50%{opacity:.55}}
+  .film .cap{position:absolute;right:7px;bottom:1px;font-family:var(--mono);font-size:7px;
+    color:rgba(245,241,232,.35);letter-spacing:.14em;pointer-events:none}
+
+  /* ---------- B 片头倒计时 ---------- */
+  .leader{position:relative;height:120px;display:grid;place-items:center}
+  .leader .disc{position:relative;width:104px;height:104px;border-radius:50%;
+    background:radial-gradient(circle,rgba(212,175,122,.10) 0 58%,rgba(212,175,122,.16) 58% 60%,transparent 60%);
+    border:1px solid rgba(212,175,122,.35);display:grid;place-items:center}
+  .leader .disc::before,.leader .disc::after{content:"";position:absolute;background:rgba(212,175,122,.4)}
+  .leader .disc::before{width:1px;height:112%;top:-6%} .leader .disc::after{height:1px;width:112%;left:-6%}
+  .leader .sweep{position:absolute;inset:0;border-radius:50%;
+    background:conic-gradient(from 0deg,rgba(212,175,122,.45),rgba(212,175,122,0) 32%,transparent 100%);
+    animation:spin 3s linear infinite;mix-blend-mode:screen}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .leader .num{position:relative;font-family:var(--serif);font-size:44px;color:var(--moon);opacity:.9;
+    text-shadow:0 0 18px rgba(212,175,122,.35)}
+  .leader .grain{position:absolute;inset:0;pointer-events:none;opacity:.10;mix-blend-mode:overlay;
+    background-image:radial-gradient(circle at 30% 20%,#fff 0 1px,transparent 1px),
+                     radial-gradient(circle at 70% 60%,#fff 0 1px,transparent 1px),
+                     radial-gradient(circle at 45% 80%,#fff 0 1px,transparent 1px);
+    background-size:7px 7px,11px 11px,13px 13px;animation:jitter .35s steps(2) infinite}
+  @keyframes jitter{50%{transform:translate(1px,-1px)}}
+
+  /* ---------- C 毛毛虫 ---------- */
+  .caterpillar{position:relative;height:64px}
+  .caterpillar .rail{position:absolute;left:0;right:0;bottom:12px;height:3px;border-radius:2px;background:rgba(255,255,255,.10)}
+  .caterpillar .eaten{position:absolute;left:0;bottom:12px;height:3px;width:calc(var(--p) * 100%);
+    background:linear-gradient(90deg,var(--gold-dim),var(--gold));box-shadow:0 0 12px rgba(212,175,122,.7)}
+  .caterpillar .crumbs{position:absolute;left:0;bottom:20px;width:calc(var(--p) * 100%);height:22px;
+    background-image:radial-gradient(circle,rgba(212,175,122,.7) 0 1.1px,transparent 1.8px);
+    background-size:10px 15px;background-position:0 0;opacity:.85}
+  .caterpillar .bug{position:absolute;left:calc(var(--p) * 100% - 14px);bottom:13px;width:76px;height:28px;z-index:2;
+    animation:bob .42s ease-in-out infinite alternate}
+  @keyframes bob{from{transform:translateY(0) rotate(-1.5deg)} to{transform:translateY(-3px) rotate(1.5deg)}}
+  .caterpillar .seg{position:absolute;bottom:1px;border-radius:50%;
+    background:radial-gradient(circle at 34% 28%,#f4e8cf,#cbab7b 62%,#a8875a);
+    box-shadow:inset 0 -2px 3px rgba(0,0,0,.3),inset 0 1px 2px rgba(255,255,255,.25);
+    animation:squish .42s ease-in-out infinite alternate}
+  @keyframes squish{from{transform:scaleY(1)} to{transform:scaleY(.8)}}
+  .caterpillar .s1{left:0;width:12px;height:12px;animation-delay:0s}
+  .caterpillar .s2{left:11px;width:14px;height:14px;animation-delay:.05s}
+  .caterpillar .s3{left:23px;width:15px;height:15px;animation-delay:.1s}
+  .caterpillar .s4{left:36px;width:16px;height:16px;animation-delay:.15s}
+  .caterpillar .head{position:absolute;left:48px;bottom:0;width:23px;height:23px;border-radius:50%;
+    background:radial-gradient(circle at 34% 28%,#f9f0dc,#d8b988 60%,#b2916a);
+    box-shadow:0 0 16px rgba(212,175,122,.45)}
+  .caterpillar .eye{position:absolute;top:7px;width:3.6px;height:3.6px;border-radius:50%;background:#20180f;
+    animation:blink 3.6s infinite}
+  .caterpillar .eye.a{left:6px} .caterpillar .eye.b{left:14px}
+  @keyframes blink{0%,92%,100%{transform:scaleY(1)}95%{transform:scaleY(.1)}}
+  .caterpillar .ant{position:absolute;bottom:21px;left:52px;width:1.2px;height:9px;background:var(--gold-dim);
+    transform-origin:bottom;animation:antWig .6s infinite alternate}
+  .caterpillar .ant.b2{left:62px;animation-delay:.2s}
+  @keyframes antWig{from{transform:rotate(-13deg)}to{transform:rotate(11deg)}}
+  .caterpillar .foot{position:absolute;bottom:-3px;width:2.5px;height:6px;border-radius:1.5px;background:#8a7150}
+
+  .foot-note{grid-column:1/-1;border:1px dashed rgba(212,175,122,.3);border-radius:10px;padding:14px 16px;
+    background:rgba(212,175,122,.05);max-width:920px}
+  .foot-note h3{margin:0 0 8px;font-family:var(--serif);font-size:15px;font-weight:500;color:var(--gold)}
+  .foot-note ul{margin:0;padding-left:18px;font-size:12px;line-height:1.85;color:var(--muted)}
+  .foot-note ul b{color:var(--moon);font-weight:500}
+  .foot-note a{color:var(--gold);text-decoration:none;border-bottom:1px dotted var(--gold-dim)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="lead">
+    <h1>导入等待界面 · 三个方向（样机）</h1>
+    <p>全部纯 CSS + 几十行 JS，零依赖、零图片资源；进度由真实百分比驱动（不是假跑的光条）。下面是这三个效果的实时预览。</p>
+  </div>
+
+  <!-- A -->
+  <div class="card">
+    <div class="tag"><b>A</b><span>胶片跑带</span><em>推荐 · 与品牌同源</em></div>
+    <div class="pathrow"><div class="path">D:\照片</div></div>
+    <button class="btn" disabled>正在导入…</button>
+    <div class="film" style="margin-top:12px">
+      <div class="holes t"></div>
+      <div class="frames"></div>
+      <div class="done"></div>
+      <div class="holes b"></div>
+      <div class="head"></div>
+      <div class="cap">LET YOUR MEMORIES ROLL</div>
+    </div>
+    <div class="status"><span class="dot">●</span><span id="a-status">—</span></div>
+    <div class="note">进度条本身就是一节胶片：走过的地方显影成金色，齿孔一直在跑，片头位置有一道闪光。<b>真实照片可以当帧</b>——索引完一张就往条上贴一格缩略图。</div>
+  </div>
+
+  <!-- B -->
+  <div class="card">
+    <div class="tag"><b>B</b><span>片头倒计时（换卷）</span><em>只在“不知道总数”阶段用</em></div>
+    <div class="pathrow"><div class="path">D:\照片</div></div>
+    <button class="btn" disabled>正在扫描目录…</button>
+    <div class="leader">
+      <div class="disc"><div class="sweep"></div><div class="num" id="b-num">3</div></div>
+      <div class="grain"></div>
+    </div>
+    <div class="status"><span class="dot">●</span><span id="b-status">—</span></div>
+    <div class="note">老式片头 3-2-1 + 十字线 + 划圆。<b>只适合几秒的过渡</b>（扫目录、切卷），一旦拿到总数立刻切成 A 那种确定性进度——否则十分钟的倒计时会很烦。</div>
+  </div>
+
+  <!-- C -->
+  <div class="card">
+    <div class="tag"><b>C</b><span>毛毛虫啃胶片</span><em>你提的那个</em></div>
+    <div class="pathrow"><div class="path">D:\照片</div></div>
+    <button class="btn" disabled>正在导入…</button>
+    <div class="caterpillar">
+      <div class="rail"></div>
+      <div class="crumbs"></div>
+      <div class="eaten"></div>
+      <div class="bug">
+        <span class="seg s1"></span><span class="seg s2"></span><span class="seg s3"></span><span class="seg s4"></span>
+        <span class="ant"></span><span class="ant b2"></span>
+        <span class="foot" style="left:4px"></span><span class="foot" style="left:16px"></span><span class="foot" style="left:28px"></span>
+        <span class="head"><span class="eye a"></span><span class="eye b"></span></span>
+      </div>
+    </div>
+    <div class="status"><span class="dot">●</span><span id="c-status">—</span></div>
+    <div class="note">一节一节蠕动的身体 + 眨眼 + 触角摆动，身后留下被“啃过”的金线和碎屑。可爱、指代清楚（它在吃你的照片），代价是<b>和影院主题有点跳</b>，且容易被当成玩具而不是进度。</div>
+  </div>
+
+  <div class="foot-note">
+    <h3>不管选哪个，这三件事更影响“等待体验”</h3>
+    <ul>
+      <li><b>速率 + 剩余时间</b>：<code>128/892 · 3.4 张/秒 · 约剩 3 分 44 秒</code>（用最近 30 秒的滑动平均算，不要用累计平均，否则越到后面越离谱）。</li>
+      <li><b>停滞检测</b>：超过 ~8 秒没有任何进展就换成一句话（“正在读取大文件 / 正在换卷…”）并轻微呼吸，而不是让界面彻底静止——静止＝卡死，这是等待界面最常见的差评来源。</li>
+      <li><b>可离开</b>：允许最小化继续跑，完成时任务栏/系统通知提示。<a href="https://docs.microsoft.com/en-us/windows/desktop/uxguide/progress-bars">Windows UX 指南</a> 与 <a href="https://developer.apple.com/design/human-interface-guidelines/progress-indicators">Apple HIG</a> 都明确：超过两分钟的任务应告知可离开，而不是把窗口扣住。</li>
+    </ul>
+  </div>
+</div>
+
+<script>
+(() => {
+  const CYCLE = 16, REST = 1.6;   // 秒
+  const TOTAL = 892;
+  const cards = [
+    { root: document.querySelector(".film"),      text: document.getElementById("a-status") },
+    { root: document.querySelector(".leader"),    text: document.getElementById("b-status") },
+    { root: document.querySelector(".caterpillar"),text: document.getElementById("c-status") },
+  ];
+  const num = document.getElementById("b-num");
+  const pad = (n) => String(n).padStart(3, "0");
+  const fmt = (s) => { const m = Math.floor(s / 60), r = Math.round(s % 60); return m > 0 ? `${m} 分 ${String(r).padStart(2,"0")} 秒` : `${r} 秒`; };
+
+  let t0 = performance.now();
+  function frame(now) {
+    let t = (now - t0) / 1000;
+    if (t > CYCLE + REST) { t0 = now; t = 0; }
+    const p = Math.min(1, Math.max(0, t / CYCLE));
+    // 演示循环从 28% 起步，避免一开始看到空条
+    const warm = Math.min(1, 0.28 + p * 0.72);
+
+    // 名义速率：整个周期处理 TOTAL 张
+    const done = Math.round(warm * TOTAL);
+    const rate = TOTAL / CYCLE;
+    const eta = (TOTAL - done) / rate;
+
+    cards.forEach((c) => c.root.style.setProperty("--p", warm.toFixed(4)));
+    cards[0].text.textContent = `${pad(done)}/${TOTAL} · IMG_${String(800 + done).padStart(4,"0")}.HEIC · ${rate.toFixed(1)} 张/秒 · ${done >= TOTAL ? "即将完成" : "约剩 " + fmt(eta)}`;
+    cards[2].text.textContent = `${pad(done)}/${TOTAL} · 已啃 ${done} 张 · ${rate.toFixed(1)} 张/秒`;
+    const n = Math.max(1, 3 - Math.floor(p * 3));
+    if (num.textContent !== String(n)) num.textContent = n;
+    cards[1].text.textContent = p >= 1 ? "目录已扫完，开始导入…" : `已找到 ${Math.round(p * 412)} 个文件 · 还在数…`;
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
