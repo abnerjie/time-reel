@@ -2342,4 +2342,481 @@ mod tests {
         pool.close().await;
         let _ = fs::remove_dir_all(&base);
     }
+
+    /// 端到端验证清理离线条目（dry-run 预览 + 事务清理 + 级联/显式子表清理 + thumbs 边界保护 + 审计 + 幂等）
+    #[tokio::test]
+    async fn purge_offline_photos_only_deletes_offline_cascades_children_cleans_thumbs_and_preserves_outside_and_originals() {
+        let base = temp_dir("purge-offline");
+        let root_dir = base.join("library");
+        let dtrash_dir = root_dir.join(".dtrash");
+        let thumbs_dir = base.join("thumbs");
+        let outside_dir = base.join("outside");
+        fs::create_dir_all(&dtrash_dir).unwrap();
+        fs::create_dir_all(&thumbs_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let db_path = base.join("test.db");
+        let pool = create_migrated_temp_pool(&db_path).await;
+        let now = chrono::Utc::now().timestamp();
+
+        sqlx::query(
+            "INSERT INTO library_folders (path, added_at, last_scanned_at, video_skipped) VALUES (?, ?, ?, 0)",
+        )
+        .bind(root_dir.to_string_lossy().as_ref())
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 若编译期启用了 FTS5，同步建出 photos_fts 以验证 FTS 清理
+        let fts_enabled = sqlx::query(
+            r#"CREATE VIRTUAL TABLE IF NOT EXISTS photos_fts USING fts5(
+                photo_id UNINDEXED,
+                file_name,
+                location_text,
+                people_text,
+                tags_text,
+                camera_text,
+                tokenize = 'trigram'
+            )"#,
+        )
+        .execute(&pool)
+        .await
+        .is_ok();
+
+        // 创建 2 张在线照片（ok1, ok2）
+        let ok1_path = root_dir.join("ok_01.jpg");
+        let ok2_path = root_dir.join("ok_02.jpg");
+        fs::write(&ok1_path, b"OK_ORIGINAL_PHOTO_1").unwrap();
+        fs::write(&ok2_path, b"OK_ORIGINAL_PHOTO_2").unwrap();
+        let ok1_thumb = thumbs_dir.join("ok1_t2.jpg");
+        let ok1_prev = thumbs_dir.join("ok1_p2.jpg");
+        let ok2_thumb = thumbs_dir.join("ok2_t2.jpg");
+        let ok2_prev = thumbs_dir.join("ok2_p2.jpg");
+        fs::write(&ok1_thumb, vec![1u8; 100]).unwrap();
+        fs::write(&ok1_prev, vec![2u8; 200]).unwrap();
+        fs::write(&ok2_thumb, vec![3u8; 150]).unwrap();
+        fs::write(&ok2_prev, vec![4u8; 250]).unwrap();
+        let (ok1_id, _) = insert_test_photo(&pool, &ok1_path, &ok1_thumb, &ok1_prev).await;
+        let (ok2_id, _) = insert_test_photo(&pool, &ok2_path, &ok2_thumb, &ok2_prev).await;
+
+        // 创建 3 张离线照片（off1, off2, off3）
+        // off1: decode_status='failed', thumbs_dir 内有 _t2 / _p2 / 旧版 _t.jpg，且目录外存在同名缓存文件与 .dtrash 原图
+        let off1_orig_tmp = root_dir.join("IMG_0754.HEIC");
+        fs::write(&off1_orig_tmp, b"OFFLINE_HEIC_1_PAYLOAD").unwrap();
+        let off1_hash = crate::relocate::hash_file_blake3(&off1_orig_tmp).unwrap();
+        let off1_thumb = thumbs_dir.join(format!("{off1_hash}_t2.jpg"));
+        let off1_prev = thumbs_dir.join(format!("{off1_hash}_p2.jpg"));
+        let off1_old_v1 = thumbs_dir.join(format!("{off1_hash}_t.jpg"));
+        fs::write(&off1_thumb, vec![10u8; 111]).unwrap();
+        fs::write(&off1_prev, vec![11u8; 222]).unwrap();
+        fs::write(&off1_old_v1, vec![12u8; 33]).unwrap();
+        // 目录外同名文件 & .dtrash 内原图（绝不能被删除）
+        let outside_same_name = outside_dir.join(format!("{off1_hash}_t2.jpg"));
+        fs::write(&outside_same_name, b"OUTSIDE_SAME_NAME_MUST_STAY").unwrap();
+        let dtrash_heic = dtrash_dir.join("IMG_0754-199bc410.HEIC");
+        fs::write(&dtrash_heic, b"OFFLINE_HEIC_1_PAYLOAD").unwrap();
+        let (off1_id, _) = insert_test_photo(&pool, &off1_orig_tmp, &off1_thumb, &off1_prev).await;
+        fs::remove_file(&off1_orig_tmp).unwrap();
+        sqlx::query("UPDATE photos SET file_status = 'offline', decode_status = 'failed' WHERE id = ?")
+            .bind(off1_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // off2: decode_status='failed', DB 的 thumb_path 被异常指向 thumbs_dir 外部文件，preview_path 在 thumbs_dir 内
+        let off2_orig_tmp = root_dir.join("IMG_0755.HEIC");
+        fs::write(&off2_orig_tmp, b"OFFLINE_HEIC_2_PAYLOAD").unwrap();
+        let off2_hash = crate::relocate::hash_file_blake3(&off2_orig_tmp).unwrap();
+        let outside_pointed_thumb = outside_dir.join("outside_pointed_thumb.jpg");
+        fs::write(&outside_pointed_thumb, b"OUTSIDE_POINTED_MUST_NOT_BE_DELETED").unwrap();
+        let off2_prev = thumbs_dir.join(format!("{off2_hash}_p2.jpg"));
+        fs::write(&off2_prev, vec![20u8; 444]).unwrap();
+        let (off2_id, _) =
+            insert_test_photo(&pool, &off2_orig_tmp, &outside_pointed_thumb, &off2_prev).await;
+        fs::remove_file(&off2_orig_tmp).unwrap();
+        sqlx::query("UPDATE photos SET file_status = 'offline', decode_status = 'failed' WHERE id = ?")
+            .bind(off2_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // off3: decode_status='ok', file_status='offline'，原图仍在磁盘上（验证绝不删除任何磁盘原图）
+        // 同时在 Unix 上验证 thumbs_dir 内指向外部文件的符号链接不会被误删目标
+        let off3_orig = root_dir.join("still_on_disk_offline.jpg");
+        fs::write(&off3_orig, b"USER_ORIGINAL_MUST_NEVER_BE_DELETED").unwrap();
+        let secret_outside = outside_dir.join("secret_symlink_target.jpg");
+        fs::write(&secret_outside, b"SYMLINK_TARGET_MUST_STAY").unwrap();
+        #[cfg(unix)]
+        let off3_thumb_path = {
+            let link_path = thumbs_dir.join("evil_symlink_t2.jpg");
+            std::os::unix::fs::symlink(&secret_outside, &link_path).unwrap();
+            link_path
+        };
+        #[cfg(not(unix))]
+        let off3_thumb_path = outside_dir.join("evil_non_unix_t2.jpg");
+        let (off3_id, _) =
+            insert_test_photo(&pool, &off3_orig, &off3_thumb_path, &outside_pointed_thumb).await;
+        sqlx::query("UPDATE photos SET file_status = 'offline', decode_status = 'ok' WHERE id = ?")
+            .bind(off3_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 为 5 张照片全部建立关联数据：tags/photo_tags, people/faces/face_scans, photo_embeddings, semantic_scans, favorites, photos_fts
+        let tag_id: i64 = sqlx::query(
+            "INSERT INTO tags (name, kind, color, created_at) VALUES ('测试标签', 'custom', NULL, ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let person_id: i64 = sqlx::query(
+            "INSERT INTO people (name, tag_id, created_at, updated_at) VALUES ('测试人物', NULL, ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        for (pid, fname) in [
+            (ok1_id, "ok_01.jpg"),
+            (ok2_id, "ok_02.jpg"),
+            (off1_id, "IMG_0754.HEIC"),
+            (off2_id, "IMG_0755.HEIC"),
+            (off3_id, "still_on_disk_offline.jpg"),
+        ] {
+            sqlx::query("INSERT INTO favorites (photo_id, created_at) VALUES (?, ?)")
+                .bind(pid)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO photo_tags (photo_id, tag_id, source, confidence, created_at) VALUES (?, ?, 'user', NULL, ?)",
+            )
+            .bind(pid)
+            .bind(tag_id)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                r#"INSERT INTO faces
+                   (photo_id, person_id, box_x1, box_y1, box_x2, box_y2, img_width, img_height,
+                    score, landmarks, embedding, embedding_dim, model_version, crop_path, created_at)
+                   VALUES (?, ?, 0.1, 0.1, 0.4, 0.4, 100, 100, 0.99, NULL, X'0000803F', 1, 1, NULL, ?)"#,
+            )
+            .bind(pid)
+            .bind(person_id)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO face_scans (photo_id, status, face_count, model_version, error, scanned_at) VALUES (?, 'ok', 1, 1, NULL, ?)",
+            )
+            .bind(pid)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO photo_embeddings (photo_id, model_id, model_version, dim, dtype, embedding, indexed_at) VALUES (?, 'cn-clip-rn50', 1, 1, 'f32', X'0000803F', ?)",
+            )
+            .bind(pid)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO semantic_scans (photo_id, model_id, model_version, status, error, retry_count, input_source, indexed_at) VALUES (?, 'cn-clip-rn50', 1, 'ok', NULL, 0, 'thumb', ?)",
+            )
+            .bind(pid)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+            if fts_enabled {
+                sqlx::query(
+                    "INSERT INTO photos_fts (photo_id, file_name, location_text, people_text, tags_text, camera_text) VALUES (?, ?, '', '测试人物', '测试标签', '')",
+                )
+                .bind(pid)
+                .bind(fname)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+
+        // 1. Dry-run 预览：准确统计条数、解码失败数、安全缓存文件数与字节数，且不修改任何数据
+        let expected_cache_bytes = 111 + 222 + 33 + 444;
+        let preview = crate::relocate::preview_purge_offline(&pool, &thumbs_dir)
+            .await
+            .unwrap();
+        assert_eq!(preview.offline_count, 3);
+        assert_eq!(preview.decode_failed_count, 2);
+        assert_eq!(preview.cache_file_count, 4);
+        assert_eq!(preview.cache_total_bytes, expected_cache_bytes);
+        assert_eq!(preview.samples.len(), 3);
+        assert!(preview
+            .samples
+            .iter()
+            .all(|s| !s.file_name.is_empty() && !s.old_path.is_empty() && !s.reason.is_empty()));
+
+        // 确认 Dry-run 绝未改动任何表或磁盘文件
+        let count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM photos")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count_before, 5);
+        assert!(off1_thumb.exists());
+        assert!(off1_prev.exists());
+        assert!(off1_old_v1.exists());
+        assert!(off2_prev.exists());
+        let audit_before: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM user_settings WHERE key = ?",
+        )
+        .bind(crate::relocate::SETTING_OFFLINE_PURGE_AUDIT)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert!(audit_before.is_none());
+
+        // 2. 执行清理
+        let result = crate::relocate::purge_offline_photos(&pool, &thumbs_dir)
+            .await
+            .unwrap();
+        assert_eq!(result.deleted_count, 3);
+        assert_eq!(result.deleted_cache_files, 4);
+        assert_eq!(result.freed_cache_bytes, expected_cache_bytes);
+        assert!(result.failures.is_empty());
+
+        // 断言只删了那 3 条 offline，2 条 ok 完整保留
+        let remaining_ids: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM photos ORDER BY id ASC")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining_ids, vec![ok1_id, ok2_id]);
+
+        // 断言关联子表（photo_tags / faces / face_scans / photo_embeddings / semantic_scans / favorites / photos_fts）
+        // 的离线行全部消失，且 ok1/ok2 的关联行完好无损
+        for table in [
+            "favorites",
+            "photo_tags",
+            "faces",
+            "face_scans",
+            "photo_embeddings",
+            "semantic_scans",
+        ] {
+            let offline_left: i64 = sqlx::query_scalar(&format!(
+                "SELECT COUNT(*) FROM {table} WHERE photo_id IN (?, ?, ?)"
+            ))
+            .bind(off1_id)
+            .bind(off2_id)
+            .bind(off3_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(offline_left, 0, "{table} should have 0 rows for purged offline photos");
+
+            let ok_left: i64 = sqlx::query_scalar(&format!(
+                "SELECT COUNT(*) FROM {table} WHERE photo_id IN (?, ?)"
+            ))
+            .bind(ok1_id)
+            .bind(ok2_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(ok_left, 2, "{table} should retain both ok photos");
+        }
+        if fts_enabled {
+            let fts_offline_left: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM photos_fts WHERE photo_id IN (?, ?, ?)",
+            )
+            .bind(off1_id)
+            .bind(off2_id)
+            .bind(off3_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(fts_offline_left, 0, "photos_fts offline rows must be deleted");
+
+            let fts_ok_left: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM photos_fts WHERE photo_id IN (?, ?)",
+            )
+            .bind(ok1_id)
+            .bind(ok2_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(fts_ok_left, 2, "photos_fts ok rows must remain");
+        }
+
+        // 断言 thumbs 目录内离线缓存被删除，在线照片缓存完好
+        assert!(!off1_thumb.exists());
+        assert!(!off1_prev.exists());
+        assert!(!off1_old_v1.exists());
+        assert!(!off2_prev.exists());
+        assert!(ok1_thumb.exists());
+        assert!(ok1_prev.exists());
+        assert!(ok2_thumb.exists());
+        assert!(ok2_prev.exists());
+
+        // 断言目录外同名文件、外部指向文件、符号链接目标、.dtrash 文件与所有用户原图完好无损
+        assert!(outside_same_name.exists(), "目录外同名文件绝不能被删");
+        assert!(outside_pointed_thumb.exists(), "thumbs_dir 之外的 DB 路径文件绝不能被删");
+        assert!(secret_outside.exists(), "符号链接指向的外部文件绝不能被删");
+        assert!(dtrash_heic.exists(), ".dtrash 内用户文件绝不能被删");
+        assert!(off3_orig.exists(), "磁盘上存在的原图绝不能被删");
+        assert!(ok1_path.exists());
+        assert!(ok2_path.exists());
+
+        // 断言审计摘要已写入 user_settings
+        let audit_json_str: String = sqlx::query_scalar(
+            "SELECT value FROM user_settings WHERE key = ?",
+        )
+        .bind(crate::relocate::SETTING_OFFLINE_PURGE_AUDIT)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let audit_json: serde_json::Value = serde_json::from_str(&audit_json_str).unwrap();
+        assert_eq!(audit_json["count"].as_u64(), Some(3));
+        assert_eq!(audit_json["decode_failed_count"].as_u64(), Some(2));
+        assert!(audit_json["purged_at"].as_i64().unwrap_or(0) > 0);
+        assert_eq!(audit_json["records"].as_array().map(|a| a.len()), Some(3));
+
+        // 3. 重复执行第二次：幂等返回 deleted_count=0 且不报错，不误删 ok 记录，且保留原审计摘要
+        let second = crate::relocate::purge_offline_photos(&pool, &thumbs_dir)
+            .await
+            .unwrap();
+        assert_eq!(second.deleted_count, 0);
+        assert_eq!(second.deleted_cache_files, 0);
+        assert_eq!(second.freed_cache_bytes, 0);
+        assert!(second.failures.is_empty());
+
+        let remaining_after_second: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM photos")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining_after_second, 2);
+
+        let audit_after_second: String = sqlx::query_scalar(
+            "SELECT value FROM user_settings WHERE key = ?",
+        )
+        .bind(crate::relocate::SETTING_OFFLINE_PURGE_AUDIT)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audit_after_second, audit_json_str);
+
+        pool.close().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 验证即使外键关闭（foreign_keys=OFF）显式删除仍能清干净全部子表，且 preview 样例截断在前 20 条
+    #[tokio::test]
+    async fn purge_offline_explicit_child_delete_without_fk_and_preview_caps_at_20() {
+        let base = temp_dir("purge-no-fk-cap20");
+        let root_dir = base.join("library");
+        let thumbs_dir = base.join("thumbs");
+        fs::create_dir_all(&root_dir).unwrap();
+        fs::create_dir_all(&thumbs_dir).unwrap();
+
+        let db_path = base.join("test.db");
+        let init_pool = create_migrated_temp_pool(&db_path).await;
+        init_pool.close().await;
+
+        // 故意以 foreign_keys(false) 重新打开，验证显式子表清理不依赖 PRAGMA foreign_keys
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(false)
+            .foreign_keys(false);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        let tag_id: i64 = sqlx::query(
+            "INSERT INTO tags (name, kind, color, created_at) VALUES ('批量测试', 'custom', NULL, ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        for i in 1..=25i64 {
+            let p = root_dir.join(format!("offline_{i:02}.heic"));
+            fs::write(&p, format!("OFFLINE_PAYLOAD_{i:02}")).unwrap();
+            let t = thumbs_dir.join(format!("off_{i:02}_t2.jpg"));
+            fs::write(&t, vec![i as u8; 10]).unwrap();
+            let (pid, _) = insert_test_photo(&pool, &p, &t, &t).await;
+            fs::remove_file(&p).unwrap();
+            sqlx::query("UPDATE photos SET file_status = 'offline', decode_status = 'failed' WHERE id = ?")
+                .bind(pid)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO favorites (photo_id, created_at) VALUES (?, ?)")
+                .bind(pid)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO photo_tags (photo_id, tag_id, source, confidence, created_at) VALUES (?, ?, 'user', NULL, ?)",
+            )
+            .bind(pid)
+            .bind(tag_id)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO photo_embeddings (photo_id, model_id, model_version, dim, dtype, embedding, indexed_at) VALUES (?, 'cn-clip-rn50', 1, 1, 'f32', X'0000803F', ?)",
+            )
+            .bind(pid)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let preview = crate::relocate::preview_purge_offline(&pool, &thumbs_dir)
+            .await
+            .unwrap();
+        assert_eq!(preview.offline_count, 25);
+        assert_eq!(preview.decode_failed_count, 25);
+        assert_eq!(preview.cache_file_count, 25);
+        assert_eq!(preview.cache_total_bytes, 250);
+        assert_eq!(preview.samples.len(), 20, "preview 样例应截断为前 20 条");
+
+        let res = crate::relocate::purge_offline_photos(&pool, &thumbs_dir)
+            .await
+            .unwrap();
+        assert_eq!(res.deleted_count, 25);
+        assert_eq!(res.deleted_cache_files, 25);
+        assert_eq!(res.freed_cache_bytes, 250);
+        assert!(res.failures.is_empty());
+
+        for table in ["photos", "favorites", "photo_tags", "photo_embeddings"] {
+            let left: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(left, 0, "{table} should be empty even with foreign_keys=OFF");
+        }
+
+        pool.close().await;
+        let _ = fs::remove_dir_all(&base);
+    }
 }

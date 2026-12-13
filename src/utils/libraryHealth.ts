@@ -2,6 +2,9 @@ import type {
   LibraryAvailabilityReport,
   LibraryHealthSummary,
   PhotoSummary,
+  PurgeOfflinePreview,
+  PurgeOfflineResult,
+  PurgeOfflineSample,
   RelocateAmbiguousSample,
   RelocateApplyReport,
   RelocateMissingSample,
@@ -737,4 +740,104 @@ export function formatDecodeFailureDisplay(photo: {
     label: "暂无缩略图",
     detail: "暂无缩略图缓存",
   };
+}
+
+// ───────────────────────── 清理离线条目（按钮显示条件 / 确认弹窗文案 / 结果反馈） ─────────────────────────
+
+export const PURGE_OFFLINE_CONFIRM_CHECKBOX_LABEL =
+  "我知道这些记录会被删除，但磁盘上的原文件不会被删除";
+
+export const PURGE_OFFLINE_EXPORT_HINT =
+  "可先导出离线清单留档；清理仅删除软件内的离线记录与缩略图缓存，绝不删除磁盘上的任何原文件。";
+
+export const PURGE_OFFLINE_MODAL_SAMPLE_LIMIT = 10;
+
+export interface PurgeOfflineConfirmCopy {
+  title: string;
+  count: number;
+  summary: string;
+  checkboxLabel: string;
+  exportHint: string;
+  previewSamples: PurgeOfflineSample[];
+  remainingCount: number;
+  confirmButtonLabel: string;
+}
+
+/** 仅当离线记录数 N > 0 时显示「清理离线条目（N）」按钮；N = 0 或非法值时隐藏 */
+export function shouldShowPurgeOfflineButton(
+  offlineCount: number | null | undefined,
+): boolean {
+  return typeof offlineCount === "number" && Number.isFinite(offlineCount) && offlineCount > 0;
+}
+
+/** 构造「清理离线条目（N）」按钮文案 */
+export function formatPurgeOfflineButtonLabel(offlineCount: number, busy = false): string {
+  if (busy) return "清理离线条目中…";
+  const count = Number.isFinite(offlineCount) && offlineCount > 0 ? Math.floor(offlineCount) : 0;
+  return `清理离线条目（${count}）`;
+}
+
+/** 将缓存字节数格式化为 MB 数值字符串（保留两位小数，便于区分几十 KB 与 0 MB） */
+export function formatCacheBytesToMb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0.00";
+  return (bytes / (1024 * 1024)).toFixed(2);
+}
+
+/** 构造二次确认弹窗所需的标题、摘要、前 10 条样例、勾选文案与导出提示 */
+export function buildPurgeOfflineConfirmCopy(
+  preview: PurgeOfflinePreview | null,
+  fallbackCount: number,
+  sampleLimit = PURGE_OFFLINE_MODAL_SAMPLE_LIMIT,
+): PurgeOfflineConfirmCopy {
+  const safeLimit = Math.max(1, Math.floor(sampleLimit));
+  const count = preview
+    ? Math.max(0, preview.offline_count)
+    : Number.isFinite(fallbackCount) && fallbackCount > 0
+      ? Math.floor(fallbackCount)
+      : 0;
+  const previewSamples = preview ? preview.samples.slice(0, safeLimit) : [];
+  const remainingCount = preview
+    ? Math.max(0, preview.offline_count - previewSamples.length)
+    : 0;
+
+  const summary = preview
+    ? preview.offline_count > 0
+      ? `即将从照片库中移除 ${preview.offline_count} 条离线记录（仅限状态为「离线」的条目，不影响在线照片），并清理 ${preview.cache_file_count} 个应用缩略图缓存文件（预计释放 ${formatCacheBytesToMb(preview.cache_total_bytes)} MB）。`
+      : "当前库中没有需要清理的离线条目。"
+    : `正在核对 ${count} 条离线条目及可释放的缩略图缓存…`;
+
+  return {
+    title: "清理离线条目",
+    count,
+    summary,
+    checkboxLabel: PURGE_OFFLINE_CONFIRM_CHECKBOX_LABEL,
+    exportHint: PURGE_OFFLINE_EXPORT_HINT,
+    previewSamples,
+    remainingCount,
+    confirmButtonLabel: `确认清理（${count} 条）`,
+  };
+}
+
+/** 判断二次确认弹窗的「确认清理」按钮是否允许提交 */
+export function canSubmitPurgeOfflineConfirm(opts: {
+  preview: PurgeOfflinePreview | null;
+  acknowledged: boolean;
+  busy: boolean;
+  loadingPreview: boolean;
+}): boolean {
+  if (opts.busy || opts.loadingPreview) return false;
+  if (!opts.preview || opts.preview.offline_count <= 0) return false;
+  return opts.acknowledged;
+}
+
+/** 格式化清理离线条目执行完成后的用户反馈文案 */
+export function formatPurgeOfflineResultFeedback(result: PurgeOfflineResult): string {
+  if (result.deleted_count <= 0) {
+    return "当前没有需要清理的离线条目";
+  }
+  const base = `已清理 ${result.deleted_count} 条记录，释放缓存 ${formatCacheBytesToMb(result.freed_cache_bytes)} MB`;
+  if (result.failures.length > 0) {
+    return `${base}（另有 ${result.failures.length} 个缓存文件清理失败，不影响库记录清理）`;
+  }
+  return base;
 }

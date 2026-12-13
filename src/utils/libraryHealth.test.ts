@@ -1,25 +1,34 @@
 import { describe, expect, it } from "vitest";
 import {
   buildPreviewFailureGroups,
+  buildPurgeOfflineConfirmCopy,
   buildRelocateResultGroups,
+  canSubmitPurgeOfflineConfirm,
   computeHealthCardStats,
   countOfflinePhotos,
   formatAvailabilityReportFeedback,
+  formatCacheBytesToMb,
   formatDecodeFailureDisplay,
   formatFailureItemsForCopy,
   formatFixedItemsForCopy,
   formatHealthHeadline,
+  formatPurgeOfflineButtonLabel,
+  formatPurgeOfflineResultFeedback,
   formatRelocateApplyFeedback,
   getFailureReasonMeta,
   getOfflineBadgeInfo,
   groupThumbFailuresByReason,
   isPhotoOffline,
   normalizeFailureReasonCode,
+  PURGE_OFFLINE_CONFIRM_CHECKBOX_LABEL,
+  shouldShowPurgeOfflineButton,
   truncatePathMiddle,
 } from "@/utils/libraryHealth";
 import type {
   LibraryAvailabilityReport,
   LibraryHealthSummary,
+  PurgeOfflinePreview,
+  PurgeOfflineResult,
   RelocateApplyReport,
   RelocatePreview,
   ResolveAmbiguousResult,
@@ -534,5 +543,150 @@ describe("library health card stats, copy & path formatting", () => {
       file_status: "ok",
     });
     expect(unsupported.label).toBe("暂不支持该格式");
+  });
+});
+
+describe("purge offline photos helpers (button visibility, confirm copy, result feedback)", () => {
+  it("shows purge button strictly when offline count N > 0 and hides when N = 0", () => {
+    expect(shouldShowPurgeOfflineButton(50)).toBe(true);
+    expect(shouldShowPurgeOfflineButton(1)).toBe(true);
+    expect(shouldShowPurgeOfflineButton(0)).toBe(false);
+    expect(shouldShowPurgeOfflineButton(-1)).toBe(false);
+    expect(shouldShowPurgeOfflineButton(null)).toBe(false);
+    expect(shouldShowPurgeOfflineButton(undefined)).toBe(false);
+    expect(shouldShowPurgeOfflineButton(Number.NaN)).toBe(false);
+
+    expect(formatPurgeOfflineButtonLabel(50)).toBe("清理离线条目（50）");
+    expect(formatPurgeOfflineButtonLabel(3, false)).toBe("清理离线条目（3）");
+    expect(formatPurgeOfflineButtonLabel(50, true)).toBe("清理离线条目中…");
+  });
+
+  it("builds confirmation modal copy with top 10 filenames, required checkbox text, and export hint", () => {
+    const samples = Array.from({ length: 20 }, (_, idx) => ({
+      photo_id: idx + 1,
+      file_name: `IMG_${String(754 + idx).padStart(4, "0")}.HEIC`,
+      old_path: `D:\\照片\\IMG_${String(754 + idx).padStart(4, "0")}.HEIC`,
+      decode_status: idx < 19 ? "failed" : "ok",
+      reason_code: "missing_in_roots",
+      reason: "源文件在已注册库根中不存在",
+    }));
+    const preview: PurgeOfflinePreview = {
+      offline_count: 50,
+      decode_failed_count: 49,
+      cache_file_count: 12,
+      cache_total_bytes: Math.round(2.5 * 1024 * 1024),
+      samples,
+    };
+
+    const copy = buildPurgeOfflineConfirmCopy(preview, 50);
+    expect(copy.count).toBe(50);
+    expect(copy.previewSamples).toHaveLength(10);
+    expect(copy.previewSamples[0].file_name).toBe("IMG_0754.HEIC");
+    expect(copy.previewSamples[9].file_name).toBe("IMG_0763.HEIC");
+    expect(copy.remainingCount).toBe(40);
+    expect(copy.checkboxLabel).toBe(PURGE_OFFLINE_CONFIRM_CHECKBOX_LABEL);
+    expect(copy.checkboxLabel).toBe("我知道这些记录会被删除，但磁盘上的原文件不会被删除");
+    expect(copy.exportHint).toContain("可先导出离线清单");
+    expect(copy.summary).toContain("50 条离线记录");
+    expect(copy.summary).toContain("12 个应用缩略图缓存文件");
+    expect(copy.summary).toContain("2.50 MB");
+    expect(copy.confirmButtonLabel).toBe("确认清理（50 条）");
+
+    // 确认按钮仅在预览就绪、N>0、已勾选且非执行中时可提交
+    expect(
+      canSubmitPurgeOfflineConfirm({
+        preview,
+        acknowledged: false,
+        busy: false,
+        loadingPreview: false,
+      }),
+    ).toBe(false);
+    expect(
+      canSubmitPurgeOfflineConfirm({
+        preview,
+        acknowledged: true,
+        busy: true,
+        loadingPreview: false,
+      }),
+    ).toBe(false);
+    expect(
+      canSubmitPurgeOfflineConfirm({
+        preview,
+        acknowledged: true,
+        busy: false,
+        loadingPreview: true,
+      }),
+    ).toBe(false);
+    expect(
+      canSubmitPurgeOfflineConfirm({
+        preview: { ...preview, offline_count: 0, samples: [] },
+        acknowledged: true,
+        busy: false,
+        loadingPreview: false,
+      }),
+    ).toBe(false);
+    expect(
+      canSubmitPurgeOfflineConfirm({
+        preview,
+        acknowledged: true,
+        busy: false,
+        loadingPreview: false,
+      }),
+    ).toBe(true);
+  });
+
+  it("formats purge result feedback with exact count and freed cache MB", () => {
+    expect(formatCacheBytesToMb(0)).toBe("0.00");
+    expect(formatCacheBytesToMb(1024 * 1024)).toBe("1.00");
+    expect(formatCacheBytesToMb(3 * 1024 * 1024 + 512 * 1024)).toBe("3.50");
+
+    const okResult: PurgeOfflineResult = {
+      deleted_count: 50,
+      deleted_cache_files: 12,
+      freed_cache_bytes: Math.round(1.25 * 1024 * 1024),
+      deleted_ids: [1, 2],
+      failures: [],
+    };
+    expect(formatPurgeOfflineResultFeedback(okResult)).toBe(
+      "已清理 50 条记录，释放缓存 1.25 MB",
+    );
+
+    const zeroCacheResult: PurgeOfflineResult = {
+      deleted_count: 50,
+      deleted_cache_files: 0,
+      freed_cache_bytes: 0,
+      deleted_ids: [1],
+      failures: [],
+    };
+    expect(formatPurgeOfflineResultFeedback(zeroCacheResult)).toBe(
+      "已清理 50 条记录，释放缓存 0.00 MB",
+    );
+
+    const withFailureResult: PurgeOfflineResult = {
+      deleted_count: 3,
+      deleted_cache_files: 2,
+      freed_cache_bytes: 512 * 1024,
+      deleted_ids: [1, 2, 3],
+      failures: [
+        {
+          photo_id: 3,
+          file_name: "locked.jpg",
+          path: "C:\\thumbs\\locked_t2.jpg",
+          reason: "文件被占用",
+        },
+      ],
+    };
+    const warnText = formatPurgeOfflineResultFeedback(withFailureResult);
+    expect(warnText).toContain("已清理 3 条记录，释放缓存 0.50 MB");
+    expect(warnText).toContain("1 个缓存文件清理失败");
+
+    const emptyResult: PurgeOfflineResult = {
+      deleted_count: 0,
+      deleted_cache_files: 0,
+      freed_cache_bytes: 0,
+      deleted_ids: [],
+      failures: [],
+    };
+    expect(formatPurgeOfflineResultFeedback(emptyResult)).toBe("当前没有需要清理的离线条目");
   });
 });

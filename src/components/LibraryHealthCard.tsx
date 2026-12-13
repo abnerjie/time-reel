@@ -5,13 +5,18 @@ import { useLibrary } from "@/stores/library";
 import { extractErrorMessage } from "@/utils/importFeedback";
 import {
   buildPreviewFailureGroups,
+  buildPurgeOfflineConfirmCopy,
   buildRelocateResultGroups,
+  canSubmitPurgeOfflineConfirm,
   computeHealthCardStats,
   formatAvailabilityReportFeedback,
   formatFailureItemsForCopy,
   formatFixedItemsForCopy,
   formatHealthHeadline,
+  formatPurgeOfflineButtonLabel,
+  formatPurgeOfflineResultFeedback,
   formatRelocateApplyFeedback,
+  shouldShowPurgeOfflineButton,
   truncatePathMiddle,
   type FailureReasonGroup,
   type HealthFailureReasonCode,
@@ -19,6 +24,7 @@ import {
 } from "@/utils/libraryHealth";
 import type {
   LibraryHealthSummary,
+  PurgeOfflinePreview,
   RelocateAmbiguousSample,
   RelocateApplyReport,
   RelocatePreview,
@@ -483,7 +489,171 @@ function AmbiguousResolveSection({
   );
 }
 
-/** 设置页「照片库健康检查」卡片：轻量校验、BLAKE3 自动重定位 dry-run 预览与执行、多义人工确认、离线清单导出 */
+/** 二次确认弹窗：清理状态为 offline 的库记录与应用缩略图缓存（绝不删除磁盘原文件） */
+function PurgeOfflineConfirmModal({
+  open,
+  fallbackCount,
+  preview,
+  loadingPreview,
+  previewError,
+  acknowledged,
+  purging,
+  exporting,
+  onToggleAcknowledged,
+  onExportManifest,
+  onCancel,
+  onConfirm,
+}: {
+  open: boolean;
+  fallbackCount: number;
+  preview: PurgeOfflinePreview | null;
+  loadingPreview: boolean;
+  previewError: string | null;
+  acknowledged: boolean;
+  purging: boolean;
+  exporting: boolean;
+  onToggleAcknowledged: (checked: boolean) => void;
+  onExportManifest: () => void;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  if (!open) return null;
+
+  const copy = buildPurgeOfflineConfirmCopy(preview, fallbackCount);
+  const canConfirm = canSubmitPurgeOfflineConfirm({
+    preview,
+    acknowledged,
+    busy: purging,
+    loadingPreview,
+  });
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 backdrop-blur-sm"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="purge-offline-confirm-title"
+      onClick={() => !purging && onCancel()}
+    >
+      <div
+        className="w-full max-w-lg rounded-xl border border-red-400/35 bg-ink-navy/95 p-6 shadow-[0_30px_120px_rgba(0,0,0,0.8)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <h2 id="purge-offline-confirm-title" className="font-serif text-xl text-moon">
+            {copy.title}
+          </h2>
+          {preview && (
+            <span className="rounded-full border border-red-400/40 bg-red-500/12 px-2.5 py-0.5 font-mono text-[11px] text-red-200">
+              {preview.offline_count} 条离线
+            </span>
+          )}
+        </div>
+
+        <p className="mt-2.5 text-xs leading-relaxed text-moon-muted">{copy.summary}</p>
+
+        {previewError && (
+          <div
+            role="alert"
+            className="mt-3 rounded-md border border-red-400/35 bg-red-500/15 px-3 py-2 text-xs text-red-200"
+          >
+            读取待清理清单失败：{previewError}
+          </div>
+        )}
+
+        {loadingPreview ? (
+          <div className="mt-3 rounded-md border border-[var(--border)] bg-black/35 px-3 py-4 text-center text-xs text-moon-muted">
+            正在统计离线条目与缓存大小…
+          </div>
+        ) : (
+          copy.previewSamples.length > 0 && (
+            <div className="mt-3 space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] text-moon-muted">
+                <span>待清理样例（前 {copy.previewSamples.length} 条文件名）</span>
+                {preview && preview.decode_failed_count > 0 && (
+                  <span className="text-amber-200/90">
+                    其中 {preview.decode_failed_count} 条解码失败
+                  </span>
+                )}
+              </div>
+              <ul className="max-h-44 space-y-1 overflow-y-auto rounded-md border border-[var(--border)] bg-black/35 px-3 py-2 font-mono text-[11px] text-moon/90">
+                {copy.previewSamples.map((item) => (
+                  <li
+                    key={item.photo_id}
+                    className="flex items-center justify-between gap-2 truncate"
+                    title={`${item.old_path}（${item.reason}）`}
+                  >
+                    <span className="truncate">• {item.file_name}</span>
+                    <span className="shrink-0 text-[10px] text-moon-muted">{item.reason}</span>
+                  </li>
+                ))}
+                {copy.remainingCount > 0 && (
+                  <li className="pt-0.5 text-moon-muted">
+                    … 以及其余 {copy.remainingCount} 条离线条目
+                  </li>
+                )}
+              </ul>
+            </div>
+          )
+        )}
+
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-gold/30 bg-gold/[0.06] px-3 py-2 text-[11px] leading-relaxed text-amber-100/90">
+          <span className="min-w-0 flex-1">{copy.exportHint}</span>
+          <button
+            type="button"
+            disabled={purging || exporting}
+            onClick={onExportManifest}
+            className="shrink-0 rounded border border-gold/45 bg-gold/12 px-2.5 py-1 text-[11px] font-medium text-gold transition-colors hover:bg-gold/25 disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            {exporting ? "导出中…" : "先导出离线清单"}
+          </button>
+        </div>
+
+        <label className="mt-4 flex cursor-pointer items-start gap-2.5 rounded-md border border-white/10 bg-black/25 px-3 py-2.5 text-xs text-moon">
+          <input
+            type="checkbox"
+            checked={acknowledged}
+            disabled={purging || loadingPreview || (preview?.offline_count ?? 0) === 0}
+            onChange={(e) => onToggleAcknowledged(e.target.checked)}
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-red-500 disabled:cursor-not-allowed"
+          />
+          <span className="leading-relaxed">{copy.checkboxLabel}</span>
+        </label>
+
+        {purging && (
+          <div
+            role="status"
+            className="mt-3 flex items-center gap-2 rounded-md border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-100"
+          >
+            <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-amber-300 border-t-transparent" />
+            <span>正在清理离线记录与缩略图缓存，请稍候…</span>
+          </div>
+        )}
+
+        <div className="mt-5 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            disabled={purging}
+            onClick={onCancel}
+            className="rounded-md border border-[var(--border)] px-4 py-2 text-xs text-moon-muted transition-colors hover:text-moon disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={!canConfirm}
+            onClick={onConfirm}
+            className="rounded-md bg-red-500/85 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {purging ? "正在清理…" : copy.confirmButtonLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** 设置页「照片库健康检查」卡片：轻量校验、BLAKE3 自动重定位 dry-run 预览与执行、多义人工确认、离线清单导出、离线条目清理 */
 export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }: Props) {
   const refreshLibrary = useLibrary((s) => s.refresh);
   const refreshStaleThumbs = useLibrary((s) => s.refreshStaleThumbs);
@@ -496,6 +666,7 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
   const copyTimerRef = useRef<number | null>(null);
 
   const [summary, setSummary] = useState<LibraryHealthSummary | null>(null);
+  const [dbOfflineCount, setDbOfflineCount] = useState<number>(0);
   const [preview, setPreview] = useState<RelocatePreview | null>(null);
   const [applyReport, setApplyReport] = useState<RelocateApplyReport | null>(null);
   const [manualResolved, setManualResolved] = useState<Map<number, ResolveAmbiguousResult>>(
@@ -506,8 +677,13 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
     Record<number, { kind: "warn" | "error"; text: string }>
   >({});
   const [busyAction, setBusyAction] = useState<
-    "check" | "preview" | "apply" | "export" | null
+    "check" | "preview" | "apply" | "export" | "purge" | null
   >(null);
+  const [purgeModalOpen, setPurgeModalOpen] = useState(false);
+  const [purgePreview, setPurgePreview] = useState<PurgeOfflinePreview | null>(null);
+  const [purgePreviewLoading, setPurgePreviewLoading] = useState(false);
+  const [purgePreviewError, setPurgePreviewError] = useState<string | null>(null);
+  const [purgeAcknowledged, setPurgeAcknowledged] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{
     kind: "ok" | "warn" | "error";
     text: string;
@@ -557,6 +733,7 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
     try {
       const s = await api.getLibraryHealthSummary();
       setSummary(s);
+      setDbOfflineCount(s.offline_count);
     } catch {
       // 初始读取失败不阻断设置页展示
     }
@@ -581,6 +758,7 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
         offline_count: report.offline_count,
         last_verified_at: report.verified_at,
       });
+      setDbOfflineCount(report.offline_count);
       setPreview(null);
       const text = formatAvailabilityReportFeedback(report);
       setStatusMessage({
@@ -643,6 +821,7 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
       setShowAppliedFixed(true);
       const nextSummary = await api.getLibraryHealthSummary();
       setSummary(nextSummary);
+      setDbOfflineCount(nextSummary.offline_count);
       const feedbackText = formatRelocateApplyFeedback(rep);
       setStatusMessage({
         kind:
@@ -693,6 +872,7 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
           });
           const nextSummary = await api.getLibraryHealthSummary();
           setSummary(nextSummary);
+          setDbOfflineCount(nextSummary.offline_count);
           const msg = `${res.new_file_name}：${res.message}（${res.new_path}）`;
           setStatusMessage({ kind: "ok", text: msg });
           setOpFeedback({ kind: "success", text: msg });
@@ -766,6 +946,80 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
       setStatusMessage({ kind: "error", text: extractErrorMessage(err) });
     }
   }, []);
+
+  const handleOpenPurgeModal = useCallback(async () => {
+    if (busyAction || resolvingKey || scanning) return;
+    setPurgeModalOpen(true);
+    setPurgeAcknowledged(false);
+    setPurgePreview(null);
+    setPurgePreviewError(null);
+    setPurgePreviewLoading(true);
+    try {
+      const res = await api.previewPurgeOffline();
+      setPurgePreview(res);
+      setDbOfflineCount(res.offline_count);
+    } catch (err) {
+      setPurgePreviewError(extractErrorMessage(err));
+    } finally {
+      setPurgePreviewLoading(false);
+    }
+  }, [busyAction, resolvingKey, scanning]);
+
+  const handleClosePurgeModal = useCallback(() => {
+    if (busyAction === "purge") return;
+    setPurgeModalOpen(false);
+    setPurgePreview(null);
+    setPurgePreviewError(null);
+    setPurgeAcknowledged(false);
+  }, [busyAction]);
+
+  const handleConfirmPurgeOffline = useCallback(async () => {
+    if (busyAction || resolvingKey || scanning) return;
+    setBusyAction("purge");
+    setStatusMessage(null);
+    try {
+      const res = await api.purgeOfflinePhotos();
+      const feedbackText = formatPurgeOfflineResultFeedback(res);
+      setPurgeModalOpen(false);
+      setPurgePreview(null);
+      setPurgePreviewError(null);
+      setPurgeAcknowledged(false);
+      setPreview(null);
+      setApplyReport(null);
+      setManualResolved(new Map());
+      setAmbiguousFeedback({});
+
+      const nextSummary = await api.getLibraryHealthSummary();
+      setSummary(nextSummary);
+      setDbOfflineCount(nextSummary.offline_count);
+
+      setStatusMessage({
+        kind: res.failures.length > 0 ? "warn" : "ok",
+        text: feedbackText,
+      });
+      setOpFeedback({
+        kind: res.failures.length > 0 ? "notice" : "success",
+        text: feedbackText,
+      });
+      bumpThumbCacheRevision();
+      await refreshLibrary();
+      await refreshStaleThumbs(true);
+      setLastRefreshedAt(Date.now());
+    } catch (err) {
+      setStatusMessage({ kind: "error", text: extractErrorMessage(err) });
+      setPurgePreviewError(extractErrorMessage(err));
+    } finally {
+      setBusyAction(null);
+    }
+  }, [
+    busyAction,
+    resolvingKey,
+    scanning,
+    bumpThumbCacheRevision,
+    refreshLibrary,
+    refreshStaleThumbs,
+    setOpFeedback,
+  ]);
 
   const appliedGroups = useMemo(
     () => (applyReport ? buildRelocateResultGroups(applyReport, manualResolved) : null),
@@ -916,6 +1170,17 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
               className="rounded-md border border-[var(--border)] px-3 py-1.5 text-xs text-moon-muted transition-colors hover:border-gold/50 hover:text-moon disabled:cursor-not-allowed disabled:opacity-40"
             >
               {busyAction === "export" ? "导出中…" : "导出离线清单"}
+            </button>
+          )}
+          {shouldShowPurgeOfflineButton(dbOfflineCount) && (
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => void handleOpenPurgeModal()}
+              title="仅清理状态为「离线」的数据库记录与应用缩略图缓存，绝不删除磁盘上的用户原文件"
+              className="rounded-md border border-red-400/40 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-200 transition-colors hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {formatPurgeOfflineButtonLabel(dbOfflineCount, busyAction === "purge")}
             </button>
           )}
         </div>
@@ -1460,6 +1725,21 @@ export function LibraryHealthCard({ autoPreview = false, onAutoPreviewConsumed }
           </p>
         </div>
       )}
+
+      <PurgeOfflineConfirmModal
+        open={purgeModalOpen}
+        fallbackCount={dbOfflineCount}
+        preview={purgePreview}
+        loadingPreview={purgePreviewLoading}
+        previewError={purgePreviewError}
+        acknowledged={purgeAcknowledged}
+        purging={busyAction === "purge"}
+        exporting={busyAction === "export"}
+        onToggleAcknowledged={setPurgeAcknowledged}
+        onExportManifest={() => void handleExportOfflineManifest()}
+        onCancel={handleClosePurgeModal}
+        onConfirm={() => void handleConfirmPurgeOffline()}
+      />
     </section>
   );
 }

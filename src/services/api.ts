@@ -26,6 +26,8 @@ import type {
   PhotoDetail,
   PhotoSummary,
   PlacesOverview,
+  PurgeOfflinePreview,
+  PurgeOfflineResult,
   RelocateApplyReport,
   RelocateMissingSample,
   RelocatePreview,
@@ -415,6 +417,14 @@ export function listOfflinePhotos(): Promise<RelocateMissingSample[]> {
 
 export function exportOfflinePhotosList(targetPath: string): Promise<OfflinePhotoExportReport> {
   return invoke("export_offline_photos_list", { targetPath });
+}
+
+export function previewPurgeOffline(): Promise<PurgeOfflinePreview> {
+  return invoke("preview_purge_offline");
+}
+
+export function purgeOfflinePhotos(): Promise<PurgeOfflineResult> {
+  return invoke("purge_offline_photos");
 }
 
 export async function pickOfflineManifestSavePath(

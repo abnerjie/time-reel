@@ -20,7 +20,8 @@ use crate::models::{
     BatchTransferResult, BatchTrashResult, ClipboardCopyResult, ConflictPolicy, FaceScanProgress,
     FaceScanReport, FaceScanStatus, LibraryAvailabilityReport, LibraryFolder, LibraryHealthSummary,
     LibraryStats, OfflinePhotoExportReport, OrganizePreview, OrganizeProgress, OrganizeRequest,
-    PersonSummary, PhotoDetail, PhotoOpFailure, PhotoSummary, PlacesOverview, RelocateApplyReport,
+    PersonSummary, PhotoDetail, PhotoOpFailure, PhotoSummary, PlacesOverview, PurgeOfflinePreview,
+    PurgeOfflineResult, RelocateApplyReport,
     RelocateMissingSample, RelocatePreview, ResolveAmbiguousResult, ScanProgress, ScanResult,
     TagWithCount, ThumbRebuildResult, ThumbStaleSummary, TransferPreflight, TransferredPhoto,
 };
@@ -2164,4 +2165,45 @@ pub async fn export_offline_photos_list(
     relocate::export_offline_photos_csv(&state.pool, Path::new(trimmed))
         .await
         .map_err(|e| format!("导出离线清单失败：{e}"))
+}
+
+/// 清理离线条目 Dry-run 预览：返回将被清理的离线记录条数、缓存文件数与字节数、前 20 条样例（只读，不修改任何数据）
+#[tauri::command]
+pub async fn preview_purge_offline(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PurgeOfflinePreview, String> {
+    let thumbs_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取应用缓存目录：{e}"))?
+        .join("thumbs");
+    relocate::preview_purge_offline(&state.pool, &thumbs_dir)
+        .await
+        .map_err(|e| format!("预览清理离线条目失败：{e}"))
+}
+
+/// 清理离线条目：严格仅删除 `file_status = 'offline'` 的库记录与 `thumbs` 目录内缓存，绝不删除任何用户原文件
+#[tauri::command]
+pub async fn purge_offline_photos(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PurgeOfflineResult, String> {
+    let thumbs_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取应用缓存目录：{e}"))?
+        .join("thumbs");
+    let result = relocate::purge_offline_photos(&state.pool, &thumbs_dir)
+        .await
+        .map_err(|e| format!("清理离线条目失败：{e}"))?;
+
+    if !result.deleted_ids.is_empty() {
+        if let Some(sem) = app.try_state::<Arc<SemanticIndexCoordinator>>() {
+            sem.remove_photo_ids(&result.deleted_ids);
+        }
+        spawn_stale_thumb_check(app, state.pool.clone());
+    }
+
+    Ok(result)
 }

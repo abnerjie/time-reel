@@ -619,6 +619,46 @@ pub struct OfflinePhotoExportReport {
     pub target_path: String,
 }
 
+/// 清理离线条目样例（供 dry-run 预览与二次确认弹窗展示）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgeOfflineSample {
+    pub photo_id: i64,
+    pub file_name: String,
+    pub old_path: String,
+    pub decode_status: String,
+    pub reason_code: String,
+    pub reason: String,
+}
+
+/// 清理离线条目 Dry-run 预览报告（只读，不修改任何数据库记录或磁盘文件）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgeOfflinePreview {
+    pub offline_count: usize,
+    pub decode_failed_count: usize,
+    pub cache_file_count: usize,
+    pub cache_total_bytes: u64,
+    pub samples: Vec<PurgeOfflineSample>,
+}
+
+/// 清理离线条目过程中单条缓存清理失败记录（非 fatal，不影响已提交的数据库清理）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgeOfflineFailure {
+    pub photo_id: Option<i64>,
+    pub file_name: String,
+    pub path: String,
+    pub reason: String,
+}
+
+/// 清理离线条目执行报告（严格仅删 file_status='offline' 的库记录与 thumbs 目录内缓存，绝不删用户原文件）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgeOfflineResult {
+    pub deleted_count: usize,
+    pub deleted_cache_files: usize,
+    pub freed_cache_bytes: u64,
+    pub deleted_ids: Vec<i64>,
+    pub failures: Vec<PurgeOfflineFailure>,
+}
+
 // ───────────────────────── 缩略图陈旧检测与强制重建 ─────────────────────────
 
 /// 缩略图陈旧检测摘要（不依赖全局 thumb_version，基于版本后缀 + 实际像素长边双重判定）

@@ -701,3 +701,35 @@ export interface OfflinePhotoExportReport {
   exported_count: number;
   target_path: string;
 }
+
+export interface PurgeOfflineSample {
+  photo_id: number;
+  file_name: string;
+  old_path: string;
+  decode_status: string;
+  reason_code: string;
+  reason: string;
+}
+
+export interface PurgeOfflinePreview {
+  offline_count: number;
+  decode_failed_count: number;
+  cache_file_count: number;
+  cache_total_bytes: number;
+  samples: PurgeOfflineSample[];
+}
+
+export interface PurgeOfflineFailure {
+  photo_id: number | null;
+  file_name: string;
+  path: string;
+  reason: string;
+}
+
+export interface PurgeOfflineResult {
+  deleted_count: number;
+  deleted_cache_files: number;
+  freed_cache_bytes: number;
+  deleted_ids: number[];
+  failures: PurgeOfflineFailure[];
+}

@@ -17,16 +17,23 @@ use sqlx::{Row, SqlitePool};
 use walkdir::WalkDir;
 
 use crate::models::{
-    LibraryAvailabilityReport, LibraryHealthSummary, OfflinePhotoExportReport, RelocateApplyReport,
-    RelocateAmbiguousSample, RelocateMatchSample, RelocateMissingSample, RelocatePreview,
-    ResolveAmbiguousResult,
+    LibraryAvailabilityReport, LibraryHealthSummary, OfflinePhotoExportReport,
+    PurgeOfflineFailure, PurgeOfflinePreview, PurgeOfflineResult, PurgeOfflineSample,
+    RelocateApplyReport, RelocateAmbiguousSample, RelocateMatchSample, RelocateMissingSample,
+    RelocatePreview, ResolveAmbiguousResult,
 };
 use crate::organize::{
     check_file_presence, is_same_or_inside_dir, load_library_folder_paths, normalize_path_key,
     FilePresence,
 };
+use crate::thumbs::{collect_photo_cache_candidates, is_safe_cache_file_in_thumbs_dir};
 
 const MAX_PREVIEW_SAMPLES: usize = 1000;
+const MAX_PURGE_PREVIEW_SAMPLES: usize = 20;
+const MAX_PURGE_AUDIT_RECORDS: usize = 200;
+
+/// 清理离线条目审计摘要在 `user_settings` 表中的键名
+pub const SETTING_OFFLINE_PURGE_AUDIT: &str = "offline_purge_audit";
 
 pub const REASON_MISSING_IN_ROOTS: &str = "missing_in_roots";
 pub const REASON_AMBIGUOUS_CANDIDATES: &str = "ambiguous_candidates";
@@ -1248,5 +1255,517 @@ pub async fn export_offline_photos_csv(
     Ok(OfflinePhotoExportReport {
         exported_count: items.len(),
         target_path: target_path.to_string_lossy().into_owned(),
+    })
+}
+
+// ───────────────────────── 清理离线条目（Dry-run 预览 / 事务删除 / 缓存边界清理 / 审计） ─────────────────────────
+
+#[derive(Debug, Clone)]
+struct OfflinePurgeRow {
+    id: i64,
+    file_path: String,
+    file_name: String,
+    content_hash: String,
+    thumb_path: Option<String>,
+    preview_path: Option<String>,
+    decode_status: String,
+}
+
+#[derive(Debug, Clone)]
+struct CacheDeleteTarget {
+    photo_id: i64,
+    file_name: String,
+    canon_path: PathBuf,
+    bytes: u64,
+}
+
+async fn table_exists(pool: &SqlitePool, table_name: &str) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+    )
+    .bind(table_name)
+    .fetch_one(pool)
+    .await
+    .map(|v| v != 0)
+    .unwrap_or(false)
+}
+
+async fn load_offline_purge_rows(pool: &SqlitePool) -> anyhow::Result<Vec<OfflinePurgeRow>> {
+    let has_status_col: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'file_status')",
+    )
+    .fetch_one(pool)
+    .await
+    .map(|v| v != 0)
+    .unwrap_or(false);
+    if !has_status_col {
+        return Ok(Vec::new());
+    }
+
+    let has_decode_col: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'decode_status')",
+    )
+    .fetch_one(pool)
+    .await
+    .map(|v| v != 0)
+    .unwrap_or(false);
+
+    let sql = if has_decode_col {
+        r#"SELECT id, file_path, file_name, content_hash, thumb_path, preview_path,
+                  COALESCE(decode_status, 'ok') AS decode_status
+           FROM photos
+           WHERE file_status = 'offline'
+           ORDER BY taken_at DESC NULLS LAST, id ASC"#
+    } else {
+        r#"SELECT id, file_path, file_name, content_hash, thumb_path, preview_path,
+                  'ok' AS decode_status
+           FROM photos
+           WHERE file_status = 'offline'
+           ORDER BY taken_at DESC NULLS LAST, id ASC"#
+    };
+
+    let rows = sqlx::query(sql).fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| OfflinePurgeRow {
+            id: r.get("id"),
+            file_path: r.get("file_path"),
+            file_name: r.get("file_name"),
+            content_hash: r.get("content_hash"),
+            thumb_path: r.get("thumb_path"),
+            preview_path: r.get("preview_path"),
+            decode_status: r.get("decode_status"),
+        })
+        .collect())
+}
+
+/// 收集必须受保护的路径与哈希：
+/// 1. 全部照片（含 ok 与 offline）的 `file_path`，绝不允许误删任何用户原图；
+/// 2. 全部非 offline（`ok`）照片仍在使用的 `thumb_path` / `preview_path` 与 `content_hash`，绝不误删在线照片缓存。
+async fn load_protected_cache_guards(
+    pool: &SqlitePool,
+) -> anyhow::Result<(Vec<String>, HashSet<String>)> {
+    let rows = sqlx::query(
+        r#"SELECT file_path, content_hash, thumb_path, preview_path,
+                  COALESCE(file_status, 'ok') AS file_status
+           FROM photos"#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut protected_raw_paths: Vec<String> = Vec::with_capacity(rows.len() * 2);
+    let mut protected_hashes: HashSet<String> = HashSet::new();
+
+    for r in rows {
+        let file_path: String = r.get("file_path");
+        if !file_path.trim().is_empty() {
+            protected_raw_paths.push(file_path);
+        }
+        let status: String = r.get("file_status");
+        if status != "offline" {
+            let hash: String = r.get("content_hash");
+            if !hash.trim().is_empty() {
+                protected_hashes.insert(hash);
+            }
+            if let Some(tp) = r.get::<Option<String>, _>("thumb_path") {
+                if !tp.trim().is_empty() {
+                    protected_raw_paths.push(tp);
+                }
+            }
+            if let Some(pp) = r.get::<Option<String>, _>("preview_path") {
+                if !pp.trim().is_empty() {
+                    protected_raw_paths.push(pp);
+                }
+            }
+        }
+    }
+
+    Ok((protected_raw_paths, protected_hashes))
+}
+
+/// 同步扫描并校验将要清理的缩略图/预览图缓存文件：
+/// - 严格限定在 `thumbs_dir` 内部（通过 `thumbs::is_safe_cache_file_in_thumbs_dir` 规范路径 + 非符号链接校验）；
+/// - 排除全部受保护路径（用户原文件及在线照片缓存）；
+/// - 按规范化绝对路径去重并统计真实字节数。
+fn collect_safe_cache_targets_sync(
+    thumbs_dir: &Path,
+    offline_rows: &[OfflinePurgeRow],
+    protected_raw_paths: &[String],
+    protected_hashes: &HashSet<String>,
+) -> Vec<CacheDeleteTarget> {
+    if offline_rows.is_empty() || !thumbs_dir.is_dir() {
+        return Vec::new();
+    }
+
+    let mut protected_canon: HashSet<PathBuf> = HashSet::new();
+    let mut protected_keys: HashSet<String> = HashSet::new();
+    for raw in protected_raw_paths {
+        let p = Path::new(raw);
+        protected_keys.insert(normalize_path_key(p));
+        if let Ok(c) = fs::canonicalize(p) {
+            protected_canon.insert(c);
+        }
+    }
+
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+    let mut targets: Vec<CacheDeleteTarget> = Vec::new();
+
+    for row in offline_rows {
+        let hash_for_lookup = if protected_hashes.contains(row.content_hash.trim()) {
+            ""
+        } else {
+            row.content_hash.as_str()
+        };
+        let candidates = collect_photo_cache_candidates(
+            thumbs_dir,
+            hash_for_lookup,
+            row.thumb_path.as_deref(),
+            row.preview_path.as_deref(),
+        );
+        for cand in candidates {
+            let Some(canon_path) = is_safe_cache_file_in_thumbs_dir(thumbs_dir, &cand) else {
+                if cand.exists() {
+                    tracing::warn!(
+                        "跳过非缩略图缓存目录内或符号链接路径（已保护）：{}",
+                        cand.display()
+                    );
+                }
+                continue;
+            };
+            if protected_canon.contains(&canon_path)
+                || protected_keys.contains(&normalize_path_key(&canon_path))
+            {
+                continue;
+            }
+            if !seen_canon.insert(canon_path.clone()) {
+                continue;
+            }
+            let bytes = fs::metadata(&canon_path).map(|m| m.len()).unwrap_or(0);
+            targets.push(CacheDeleteTarget {
+                photo_id: row.id,
+                file_name: row.file_name.clone(),
+                canon_path,
+                bytes,
+            });
+        }
+    }
+
+    targets
+}
+
+/// 清理离线条目 Dry-run 预览：
+/// 返回将被清理的离线记录条数、解码失败条数、thumbs 目录内可安全释放的缓存文件数与总字节，
+/// 以及前 20 条样例（文件名 + 原路径 + 原因），**不修改任何数据库记录或磁盘文件**。
+pub async fn preview_purge_offline(
+    pool: &SqlitePool,
+    thumbs_dir: &Path,
+) -> anyhow::Result<PurgeOfflinePreview> {
+    let offline_rows = load_offline_purge_rows(pool).await?;
+    if offline_rows.is_empty() {
+        return Ok(PurgeOfflinePreview {
+            offline_count: 0,
+            decode_failed_count: 0,
+            cache_file_count: 0,
+            cache_total_bytes: 0,
+            samples: Vec::new(),
+        });
+    }
+
+    let offline_count = offline_rows.len();
+    let decode_failed_count = offline_rows
+        .iter()
+        .filter(|r| r.decode_status != "ok")
+        .count();
+
+    let detailed = list_offline_photos(pool).await.unwrap_or_default();
+    let mut reason_by_id: HashMap<i64, (String, String)> = HashMap::with_capacity(detailed.len());
+    for item in detailed {
+        reason_by_id.insert(item.photo_id, (item.reason_code, item.reason));
+    }
+
+    let (protected_raw_paths, protected_hashes) = load_protected_cache_guards(pool).await?;
+    let thumbs_dir_owned = thumbs_dir.to_path_buf();
+    let rows_for_cache = offline_rows.clone();
+    let cache_targets = tokio::task::spawn_blocking(move || {
+        collect_safe_cache_targets_sync(
+            &thumbs_dir_owned,
+            &rows_for_cache,
+            &protected_raw_paths,
+            &protected_hashes,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("统计待清理缓存任务中断：{e}"))?;
+
+    let cache_file_count = cache_targets.len();
+    let cache_total_bytes: u64 = cache_targets.iter().map(|t| t.bytes).sum();
+
+    let samples = offline_rows
+        .into_iter()
+        .take(MAX_PURGE_PREVIEW_SAMPLES)
+        .map(|row| {
+            let (reason_code, reason) = reason_by_id.remove(&row.id).unwrap_or_else(|| {
+                (
+                    REASON_MISSING_IN_ROOTS.to_string(),
+                    "源文件在已注册库根中不存在".to_string(),
+                )
+            });
+            PurgeOfflineSample {
+                photo_id: row.id,
+                file_name: row.file_name,
+                old_path: row.file_path,
+                decode_status: row.decode_status,
+                reason_code,
+                reason,
+            }
+        })
+        .collect();
+
+    Ok(PurgeOfflinePreview {
+        offline_count,
+        decode_failed_count,
+        cache_file_count,
+        cache_total_bytes,
+        samples,
+    })
+}
+
+/// 清理离线条目（严格仅删除 `file_status = 'offline'` 的数据库记录及 `thumbs_dir` 内对应缓存）：
+/// 1. 清理前写入 `user_settings`（键 `offline_purge_audit`）摘要与结构化审计日志，便于事后追溯；
+/// 2. 同一事务内显式清理关联子表（`favorites` / `photo_tags` / `faces` / `face_scans` / `photo_embeddings` / `semantic_scans`）
+///    与 `photos_fts`（若存在），并执行 `DELETE FROM photos WHERE id = ? AND file_status = 'offline'`（与外键 CASCADE 双保险）；
+/// 3. 事务提交成功后，仅删除通过 `thumbs::is_safe_cache_file_in_thumbs_dir` 校验的 `thumbs_dir` 内缓存文件；
+/// 4. **绝不删除磁盘上的任何用户原文件**（包括 `.dtrash` 回收站文件与缓存目录外同名文件）；
+/// 5. 幂等：重复执行返回 `deleted_count = 0` 且不报错、不覆盖已有审计记录。
+pub async fn purge_offline_photos(
+    pool: &SqlitePool,
+    thumbs_dir: &Path,
+) -> anyhow::Result<PurgeOfflineResult> {
+    let offline_rows = load_offline_purge_rows(pool).await?;
+    if offline_rows.is_empty() {
+        return Ok(PurgeOfflineResult::default());
+    }
+
+    let (protected_raw_paths, protected_hashes) = load_protected_cache_guards(pool).await?;
+    let thumbs_dir_owned = thumbs_dir.to_path_buf();
+    let rows_for_cache = offline_rows.clone();
+    let cache_targets = tokio::task::spawn_blocking(move || {
+        collect_safe_cache_targets_sync(
+            &thumbs_dir_owned,
+            &rows_for_cache,
+            &protected_raw_paths,
+            &protected_hashes,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("扫描待清理缓存文件任务中断：{e}"))?;
+
+    // 预先检查各关联表是否存在（兼容不同迁移版本或精简测试库）
+    let has_user_settings = table_exists(pool, "user_settings").await;
+    let has_favorites = table_exists(pool, "favorites").await;
+    let has_photo_tags = table_exists(pool, "photo_tags").await;
+    let has_faces = table_exists(pool, "faces").await;
+    let has_face_scans = table_exists(pool, "face_scans").await;
+    let has_photo_embeddings = table_exists(pool, "photo_embeddings").await;
+    let has_semantic_scans = table_exists(pool, "semantic_scans").await;
+    let has_photos_fts = table_exists(pool, "photos_fts").await;
+
+    let mut tx = pool.begin().await?;
+
+    // 在事务内二次确认当前仍为 offline 的记录，防止并发状态恢复导致误删 ok 记录
+    let current_offline_ids: HashSet<i64> =
+        sqlx::query_scalar("SELECT id FROM photos WHERE file_status = 'offline'")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+
+    let confirmed_rows: Vec<OfflinePurgeRow> = offline_rows
+        .into_iter()
+        .filter(|r| current_offline_ids.contains(&r.id))
+        .collect();
+
+    if confirmed_rows.is_empty() {
+        tx.rollback().await?;
+        return Ok(PurgeOfflineResult::default());
+    }
+
+    let confirmed_id_set: HashSet<i64> = confirmed_rows.iter().map(|r| r.id).collect();
+    let confirmed_targets: Vec<CacheDeleteTarget> = cache_targets
+        .into_iter()
+        .filter(|t| confirmed_id_set.contains(&t.photo_id))
+        .collect();
+
+    let now = chrono::Utc::now();
+    let now_ts = now.timestamp();
+    let decode_failed_count = confirmed_rows
+        .iter()
+        .filter(|r| r.decode_status != "ok")
+        .count();
+    let planned_cache_files = confirmed_targets.len();
+    let planned_cache_bytes: u64 = confirmed_targets.iter().map(|t| t.bytes).sum();
+
+    // 1. 清理前写入审计摘要（日志 + user_settings 一行摘要，便于用户事后追溯）
+    let sample_names: Vec<&str> = confirmed_rows
+        .iter()
+        .take(10)
+        .map(|r| r.file_name.as_str())
+        .collect();
+    tracing::info!(
+        "开始清理离线条目（审计）：time={} count={} decode_failed={} planned_cache_files={} planned_cache_bytes={} samples={:?}",
+        now.to_rfc3339(),
+        confirmed_rows.len(),
+        decode_failed_count,
+        planned_cache_files,
+        planned_cache_bytes,
+        sample_names
+    );
+
+    if has_user_settings {
+        let audit_records: Vec<serde_json::Value> = confirmed_rows
+            .iter()
+            .take(MAX_PURGE_AUDIT_RECORDS)
+            .map(|r| {
+                serde_json::json!({
+                    "photo_id": r.id,
+                    "file_name": r.file_name,
+                    "old_path": r.file_path,
+                    "decode_status": r.decode_status,
+                })
+            })
+            .collect();
+        let audit_summary = serde_json::json!({
+            "purged_at": now_ts,
+            "purged_at_iso": now.to_rfc3339(),
+            "count": confirmed_rows.len(),
+            "decode_failed_count": decode_failed_count,
+            "planned_cache_files": planned_cache_files,
+            "planned_cache_bytes": planned_cache_bytes,
+            "records_truncated": confirmed_rows.len() > MAX_PURGE_AUDIT_RECORDS,
+            "records": audit_records,
+        });
+        sqlx::query(
+            r#"INSERT INTO user_settings (key, value, updated_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"#,
+        )
+        .bind(SETTING_OFFLINE_PURGE_AUDIT)
+        .bind(audit_summary.to_string())
+        .bind(now_ts)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // 2. 显式清理所有关联表与 FTS，再按 file_status = 'offline' 严格条件删除 photos 行
+    let mut deleted_ids: Vec<i64> = Vec::with_capacity(confirmed_rows.len());
+    for row in &confirmed_rows {
+        let id = row.id;
+        if has_favorites {
+            sqlx::query("DELETE FROM favorites WHERE photo_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if has_photo_tags {
+            sqlx::query("DELETE FROM photo_tags WHERE photo_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if has_faces {
+            sqlx::query("DELETE FROM faces WHERE photo_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if has_face_scans {
+            sqlx::query("DELETE FROM face_scans WHERE photo_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if has_photo_embeddings {
+            sqlx::query("DELETE FROM photo_embeddings WHERE photo_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if has_semantic_scans {
+            sqlx::query("DELETE FROM semantic_scans WHERE photo_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if has_photos_fts {
+            sqlx::query("DELETE FROM photos_fts WHERE photo_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let res = sqlx::query("DELETE FROM photos WHERE id = ? AND file_status = 'offline'")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        if res.rows_affected() > 0 {
+            deleted_ids.push(id);
+        }
+    }
+
+    tx.commit().await?;
+
+    // 3. 事务提交后再删除 thumbs_dir 内的安全缓存文件（二次边界复验，绝不碰任何目录外文件）
+    let deleted_id_set: HashSet<i64> = deleted_ids.iter().copied().collect();
+    let final_targets: Vec<CacheDeleteTarget> = confirmed_targets
+        .into_iter()
+        .filter(|t| deleted_id_set.contains(&t.photo_id))
+        .collect();
+
+    let thumbs_dir_for_delete = thumbs_dir.to_path_buf();
+    let (deleted_cache_files, freed_cache_bytes, failures) =
+        tokio::task::spawn_blocking(move || {
+            let mut removed_files = 0usize;
+            let mut freed_bytes = 0u64;
+            let mut failures: Vec<PurgeOfflineFailure> = Vec::new();
+
+            for target in final_targets {
+                // 删除前二次复验边界，确保仍严格位于 thumbs_dir 内且非符号链接
+                let Some(verified_path) =
+                    is_safe_cache_file_in_thumbs_dir(&thumbs_dir_for_delete, &target.canon_path)
+                else {
+                    continue;
+                };
+                let size_before = fs::metadata(&verified_path)
+                    .map(|m| m.len())
+                    .unwrap_or(target.bytes);
+                match fs::remove_file(&verified_path) {
+                    Ok(()) => {
+                        removed_files += 1;
+                        freed_bytes = freed_bytes.saturating_add(size_before);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        let path_str = verified_path.to_string_lossy().into_owned();
+                        tracing::warn!("清理离线照片缓存文件失败 {path_str}: {err}");
+                        failures.push(PurgeOfflineFailure {
+                            photo_id: Some(target.photo_id),
+                            file_name: target.file_name,
+                            path: path_str,
+                            reason: format!("删除缓存文件失败：{err}"),
+                        });
+                    }
+                }
+            }
+
+            (removed_files, freed_bytes, failures)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("清理缩略图缓存文件任务中断：{e}"))?;
+
+    Ok(PurgeOfflineResult {
+        deleted_count: deleted_ids.len(),
+        deleted_cache_files,
+        freed_cache_bytes,
+        deleted_ids,
+        failures,
     })
 }

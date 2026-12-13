@@ -204,6 +204,53 @@ fn is_safe_old_thumb_file(
     true
 }
 
+/// 安全校验一个候选文件是否严格位于 `thumbs_dir` 内部且为普通文件（非符号链接）。
+/// 通过校验后返回规范化后的绝对路径；凡在 `thumbs_dir` 之外、为符号链接或不存在的路径一律返回 `None`。
+/// 用于缩略图/预览图缓存清理边界防护，杜绝误删用户原图或缓存目录外同名文件。
+pub fn is_safe_cache_file_in_thumbs_dir(thumbs_dir: &Path, candidate: &Path) -> Option<PathBuf> {
+    if !thumbs_dir.is_dir() {
+        return None;
+    }
+    let sym_meta = fs::symlink_metadata(candidate).ok()?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return None;
+    }
+    let canon_root = fs::canonicalize(thumbs_dir).ok()?;
+    let canon_cand = fs::canonicalize(candidate).ok()?;
+    if canon_cand.starts_with(&canon_root) && canon_cand != canon_root {
+        Some(canon_cand)
+    } else {
+        None
+    }
+}
+
+/// 枚举某条照片记录可能对应的缩略图/预览图缓存候选路径（尚未过滤磁盘存在性与安全边界）：
+/// 包含 DB 记录的 `thumb_path` / `preview_path`，以及 `thumbs_dir` 内按 `content_hash` 生成的历史与当前版本 `_t*` / `_p*` 文件名。
+pub fn collect_photo_cache_candidates(
+    thumbs_dir: &Path,
+    content_hash: &str,
+    thumb_path: Option<&str>,
+    preview_path: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(p) = thumb_path.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(PathBuf::from(p));
+    }
+    if let Some(p) = preview_path.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(PathBuf::from(p));
+    }
+    let hash = content_hash.trim();
+    if !hash.is_empty() {
+        candidates.push(thumbs_dir.join(format!("{hash}_t.jpg")));
+        candidates.push(thumbs_dir.join(format!("{hash}_p.jpg")));
+        for v in 1..=scanner::THUMB_VERSION {
+            candidates.push(thumbs_dir.join(format!("{hash}_t{v}.jpg")));
+            candidates.push(thumbs_dir.join(format!("{hash}_p{v}.jpg")));
+        }
+    }
+    candidates
+}
+
 /// 重建成功后清理对应的旧版 `_t*.jpg` 缓存文件（如 `{hash}_t.jpg`）。
 /// 严格限制在 `thumbs_dir` 内，只删自己生成的旧版缩略图缓存，绝不碰用户照片或 `_p*.jpg`。
 /// 返回实际删除的旧文件数量。

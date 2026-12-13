@@ -287,6 +287,8 @@ fn main() {
             commands::resolve_ambiguous_relocate,
             commands::list_offline_photos,
             commands::export_offline_photos_list,
+            commands::preview_purge_offline,
+            commands::purge_offline_photos,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Time Reel");
