@@ -18,7 +18,6 @@ Time Reel · 第三方组件与许可说明
    - InsightFace buffalo_l（SCRFD 检测 + ArcFace 识别）
    - 许可证：仅限非商业研究用途（"available for non-commercial research purposes only"）
      https://github.com/deepinsight/insightface
-   - 
 
 4) 反向地理编码（可选联网功能）
    - 默认使用 OpenStreetMap Nominatim 公共服务，受其使用政策约束（仅限轻量/个人使用，不得转售结果）。
@@ -31,4 +30,3 @@ Time Reel · 第三方组件与许可说明
      详见各自项目主页。
 
 本文件仅为分发时的许可告知，不构成法律意见。
-

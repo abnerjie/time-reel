@@ -9,7 +9,7 @@
 | `rn50_vision_fp16storage_opset14.onnx` | `76,647,003` | 73.10 MiB | `765dca04aa70bc29384bc32027a568dad330831aafac12c2b450f900f17fba32` |
 | `rn50_text_fp16storage_opset14.onnx` | `77,438,206` | 73.85 MiB | `5c76e38ffc98a3024f8ea6f81435dd5ccc8326e1b53a54017b6d6ebcdeb6e0ca` |
 
-- 原始权重来源：`OFA-Sys/chinese-clip-rn50`（Apache-2.0，免费许可合规）
+- 原始权重来源：`OFA-Sys/chinese-clip-rn50`（Apache-2.0）
 - 词表 `vocab.txt` 已内嵌至程序二进制（109 KB 纯文本），只需放置上述两个 ONNX 文件即可离线运行。
 - 运行时解析顺序：
   1. 环境变量 `TIME_REEL_SEARCH_MODEL_DIR`（若设置）

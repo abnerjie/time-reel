@@ -193,13 +193,13 @@ cargo test --manifest-path src-tauri/ops-verify/Cargo.toml
 
 ---
 
-## 许可与对外提醒
+## 许可
 
 - **本项目源码**：[MIT License](LICENSE)（© 2026 nanzhixie）。
-- **第三方组件与模型**：完整清单见 [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt)。跟对外直接相关的几条提前说清楚：
-  - 语义搜索模型 `OFA-Sys/chinese-clip-rn50` 权重为 **Apache-2.0**（代码 MIT），推理引擎 `tract-onnx` 为 MIT / Apache-2.0，随包分发保留署名即可，许可合规。
-  - 人脸模型 `InsightFace buffalo_l`（`det_10g.onnx` + `w600k_r50.onnx`）**仅限非商业研究用途**。个人自用没问题；如果打算对外，必须换成可自由使用权重或买授权，调研和替换接口点已经整理在 。
-  - 反向地理编码默认用的 OpenStreetMap Nominatim 公共 API 只允许个人轻量使用，数据受 ODbL 约束，对外需要自建实例或换数据源（[`DEVLOG.md`](DEVLOG.md) 里也记了 GeoNames 等方案实测踩过的坑）。
+- **第三方组件与模型**：完整清单见 [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt)。
+  - 语义搜索模型 `OFA-Sys/chinese-clip-rn50` 权重为 **Apache-2.0**（代码 MIT）；推理引擎 `tract-onnx` 为 MIT / Apache-2.0，分发时保留署名即可。
+  - 人脸模型 `InsightFace buffalo_l`（`det_10g.onnx` + `w600k_r50.onnx`）的权重许可为 **仅限非商业研究用途**（"available for non-commercial research purposes only"），首次使用时按需下载、不随本仓库分发。
+  - 反向地理编码默认使用 OpenStreetMap Nominatim 公共服务（仅限轻量个人使用，数据受 ODbL 约束），可在设置中改为自建服务。
 
 ---
 
@@ -213,7 +213,7 @@ cargo test --manifest-path src-tauri/ops-verify/Cargo.toml
 - `src-tauri/models/` — 语义模型放置说明（`.onnx` 不入库）
 - `src-tauri/search-verify/`、`src-tauri/ops-verify/` — 零 Tauri 依赖的独立回归验证 crate
 - `tools/clip-smoke/` — Chinese-CLIP 模型导出与 `tract-onnx` 基准验证工具
-- `docs/` — 搜索设计、语义阈值标定、人脸模型对外许可审计等技术文档
+- `docs/` — 搜索设计、语义阈值标定等技术文档
 
 欢迎提 Issue 或 PR。报 Bug 时麻烦带上 Windows 版本、复现步骤，以及数据目录下 `logs/startup.log` 里的报错片段；提 PR 前跑一遍 `npm test` 和 `cargo test`，说明改了什么、怎么验证的就行。如果想知道某个模块当初为什么做成这样，翻一下 [`DEVLOG.md`](DEVLOG.md) 通常比直接看代码省时间。
 
