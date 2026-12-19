@@ -37,9 +37,9 @@ verify_release_dir() {
   fi
 
   # 4. 禁止说明文档残留个人路径/姓名
-  if grep -rIl -E '楠植|D:\\照片' "$target" --include='*.txt' 2>/dev/null | grep -q .; then
-    echo "❌ 说明文档里残留个人路径/姓名，已中止"
-    grep -rIl -E '楠植|D:\\照片' "$target" --include='*.txt' 2>/dev/null || true
+  if grep -rIl -E '/home/|C:\\Users\\' "$target" --include='*.txt' 2>/dev/null | grep -q .; then
+    echo "❌ 说明文档里残留个人路径，已中止"
+    grep -rIl -E '/home/|C:\\Users\\' "$target" --include='*.txt' 2>/dev/null || true
     return 1
   fi
 

@@ -1144,11 +1144,11 @@ mod tests {
 
     #[test]
     fn normalize_folder_path_cases() {
-        assert_eq!(normalize_folder_path("  D:\\照片\\  "), "D:\\照片");
-        assert_eq!(normalize_folder_path("D:\\照片\\\\"), "D:\\照片");
+        assert_eq!(normalize_folder_path("  D:\\Photos\\  "), "D:\\Photos");
+        assert_eq!(normalize_folder_path("D:\\Photos\\\\"), "D:\\Photos");
         assert_eq!(normalize_folder_path("D:\\"), "D:\\");
         assert_eq!(normalize_folder_path("D:/"), "D:\\");
-        assert_eq!(normalize_folder_path("/home/nan/photos/"), "/home/nan/photos");
+        assert_eq!(normalize_folder_path("/home/user/photos/"), "/home/user/photos");
         assert_eq!(normalize_folder_path("/"), "/");
         assert_eq!(normalize_folder_path("   "), "");
     }
@@ -1251,14 +1251,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 真实库验收：扫描 D:\照片（仅在本机存在该目录时运行）
+    /// 真实库验收：扫描 D:\Photos（仅在本机存在该目录时运行）
     /// 显式执行：cargo test -- --ignored scan_real_library
     #[test]
     #[ignore]
     fn scan_real_library() {
-        let root = Path::new("D:\\照片");
+        let root = Path::new("D:\\Photos");
         if !root.is_dir() {
-            eprintln!("跳过：无 D:\\照片");
+            eprintln!("跳过：无 D:\\Photos");
             return;
         }
         let thumbs = std::env::temp_dir().join("time-reel-test-thumbs");
@@ -1271,7 +1271,7 @@ mod tests {
         for f in &outcome.failed_files {
             eprintln!("失败文件: {f}");
         }
-        // D:\照片 实测构成：74+ 张常规位图 + 280+ HEIC + 36 视频
+        // D:\Photos 实测构成：74+ 张常规位图 + 280+ HEIC + 36 视频
         if heic::is_codec_available() {
             assert!(
                 r.imported >= 300,

@@ -17,7 +17,7 @@ export function Onboarding() {
   const storageInfo = useLibrary((s) => s.storageInfo);
   const fallbackNotice = formatStorageFallbackNotice(storageInfo);
 
-  const [path, setPath] = useState("D:\\照片");
+  const [path, setPath] = useState("");
   const [browseError, setBrowseError] = useState<string | null>(null);
   const [mode] = useState<"reference">("reference");
 
@@ -72,7 +72,7 @@ export function Onboarding() {
               if (browseError) setBrowseError(null);
             }}
             className="min-w-0 flex-1 rounded-md border border-[var(--border)] bg-black/40 px-3 py-2 font-mono text-sm text-moon outline-none focus:border-gold/50"
-            placeholder="D:\照片"
+            placeholder="D:\Photos"
           />
           <button
             type="button"

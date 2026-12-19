@@ -17,6 +17,14 @@ use super::types::{
     StructuredFilters, TagFilter,
 };
 
+/// 外置验收 fixture 根目录（真实库副本 / 模型 / 标定缩略图，不入库）。
+/// 用环境变量 `TIME_REEL_FIXTURES_DIR` 指定；未设置或文件不存在时，依赖它的测试自动跳过。
+fn fixtures_root() -> std::path::PathBuf {
+    std::env::var("TIME_REEL_FIXTURES_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("agent-handoff/fixtures"))
+}
+
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../../migrations/0002_library_folders.sql");
 const MIGRATION_0003: &str = include_str!("../../migrations/0003_tags.sql");
@@ -57,8 +65,8 @@ fn sample_dict() -> SearchDictionary {
     dict.add_place("澳門", &["地点:澳門", "地点:澳門·路氹填海區"]);
     dict.people.push(super::parser::PersonDictEntry {
         person_id: 10,
-        name: "林小雨".into(),
-        normalized_key: "林小雨".into(),
+        name: "小丽".into(),
+        normalized_key: "小丽".into(),
     });
     dict.people.push(super::parser::PersonDictEntry {
         person_id: 11,
@@ -274,9 +282,9 @@ async fn seed_test_library(pool: &SqlitePool) {
         .unwrap();
     }
 
-    // 人物与人脸：person 1 = 我（阿楠），person 2 = 林小雨（老婆）
-    // photo 1 仅林小雨（1 张脸）；photo 3 两人合照（2 张脸）
-    sqlx::query("INSERT INTO people (id, name, created_at, updated_at) VALUES (1, '阿楠', ?, ?), (2, '林小雨', ?, ?)")
+    // 人物与人脸：person 1 = 我（阿明），person 2 = 小丽（老婆）
+    // photo 1 仅小丽（1 张脸）；photo 3 两人合照（2 张脸）
+    sqlx::query("INSERT INTO people (id, name, created_at, updated_at) VALUES (1, '阿明', ?, ?), (2, '小丽', ?, ?)")
         .bind(now)
         .bind(now)
         .bind(now)
@@ -287,9 +295,9 @@ async fn seed_test_library(pool: &SqlitePool) {
 
     let dummy_emb = vec![0u8; 16];
     let faces = [
-        (1_i64, 1_i64, 2_i64), // photo 1: 林小雨
-        (2_i64, 3_i64, 1_i64), // photo 3: 阿楠
-        (3_i64, 3_i64, 2_i64), // photo 3: 林小雨
+        (1_i64, 1_i64, 2_i64), // photo 1: 小丽
+        (2_i64, 3_i64, 1_i64), // photo 3: 阿明
+        (3_i64, 3_i64, 2_i64), // photo 3: 小丽
     ];
     for (fid, pid, person_id) in faces {
         sqlx::query(
@@ -408,12 +416,12 @@ fn parse_chinese_queries_comprehensive() {
         alias: "老婆".into(),
         normalized_key: "老婆".into(),
         person_id: 10,
-        person_display_name: "林小雨".into(),
+        person_display_name: "小丽".into(),
         is_self: false,
     });
     dict_bound.self_person = Some(PersonFilter {
         person_id: 1,
-        display_name: "阿楠".into(),
+        display_name: "阿明".into(),
         matched_alias: Some("我".into()),
     });
     let p12 = parser.parse("和我老婆的合照", &dict_bound, now);
@@ -454,13 +462,13 @@ fn parse_chinese_queries_comprehensive() {
     assert_eq!(dr17.end, local_ts(2026, 11, 30, 23, 59, 59));
 
     // 用例 18: 人物姓名 + 自定义标签 + 裸年份
-    let p18 = parser.parse("2026年 林小雨 旅行", &dict, now);
+    let p18 = parser.parse("2026年 小丽 旅行", &dict, now);
     assert_eq!(
         p18.filters.date_range.as_ref().map(|d| d.label.as_str()),
         Some("2026年")
     );
     assert_eq!(p18.filters.people.len(), 1);
-    assert_eq!(p18.filters.people[0].display_name, "林小雨");
+    assert_eq!(p18.filters.people[0].display_name, "小丽");
     assert_eq!(p18.filters.tags.len(), 1);
     assert_eq!(p18.filters.tags[0].name, "旅行");
     assert_eq!(p18.semantic_text, None);
@@ -566,7 +574,7 @@ async fn sql_combination_queries() {
     let ids: Vec<i64> = r.items.iter().map(|h| h.photo.id).collect();
     assert_eq!(ids, vec![3, 1]);
 
-    // 3) 人物 + 合照：和我老婆的合照 -> photo 3（photo 1 只有林小雨一人）
+    // 3) 人物 + 合照：和我老婆的合照 -> photo 3（photo 1 只有小丽一人）
     let r = engine
         .search_at(
             &pool,
@@ -581,12 +589,12 @@ async fn sql_combination_queries() {
     assert_eq!(r.total, 1);
     assert_eq!(r.items[0].photo.id, 3);
 
-    // 4) 仅人物：林小雨 -> photo 1 & photo 3
+    // 4) 仅人物：小丽 -> photo 1 & photo 3
     let r = engine
         .search_at(
             &pool,
             &SearchRequest {
-                query: "林小雨".into(),
+                query: "小丽".into(),
                 ..Default::default()
             },
             now,
@@ -786,7 +794,8 @@ async fn fts5_and_like_fallback_search() {
 
 #[tokio::test]
 async fn smoke_on_real_fixture_tr_919_db() {
-    let fixture_path = std::path::Path::new("/home/nan/agent-handoff/fixtures/tr-919.db");
+    let fixture_path_buf = fixtures_root().join("tr-919.db");
+    let fixture_path = fixture_path_buf.as_path();
     if !fixture_path.exists() {
         // 非 Linux 测试机（如 Windows 构建机无此路径）时跳过而不失败
         return;
@@ -992,8 +1001,8 @@ fn encoder_smoke_fp16_matches_fp32_reference() {
         TEXT_MODEL_FILE, VISION_MODEL_FILE,
     };
 
-    let fixtures_clip = PathBuf::from("/home/nan/agent-handoff/fixtures/clip");
-    let fixtures_thumbs = PathBuf::from("/home/nan/agent-handoff/fixtures/thumbs");
+    let fixtures_clip = fixtures_root().join("clip");
+    let fixtures_thumbs = fixtures_root().join("thumbs");
     let fp16_v = fixtures_clip.join(VISION_MODEL_FILE);
     let fp16_t = fixtures_clip.join(TEXT_MODEL_FILE);
     let fp32_v = fixtures_clip.join("rn50_vision_fp32_opset14.onnx");
@@ -1969,8 +1978,8 @@ async fn diverse_300_real_model_cat_and_scene_calibration_regression() {
     use super::model_store::{ModelSearchPaths, TEXT_MODEL_FILE, VISION_MODEL_FILE};
     use super::types::{MatchReason, SemanticConfidence};
 
-    let fixtures_clip = PathBuf::from("/home/nan/agent-handoff/fixtures/clip");
-    let fixtures_diverse = PathBuf::from("/home/nan/agent-handoff/fixtures/thumbs-diverse");
+    let fixtures_clip = fixtures_root().join("clip");
+    let fixtures_diverse = fixtures_root().join("thumbs-diverse");
     if !(fixtures_clip.join(VISION_MODEL_FILE).is_file()
         && fixtures_clip.join(TEXT_MODEL_FILE).is_file()
         && fixtures_diverse.is_dir())

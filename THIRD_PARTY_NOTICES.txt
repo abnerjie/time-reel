@@ -1,0 +1,34 @@
+Time Reel · 第三方组件与许可说明
+=================================
+
+1) 语义搜索模型（随包附带，位于 models/）
+   - 模型：OFA-Sys Chinese-CLIP RN50（视觉塔 ResNet-50 + 文本塔 RBT3）
+   - 权重许可证：Apache License 2.0
+     来源：https://huggingface.co/OFA-Sys/chinese-clip-rn50
+   - 代码许可证：MIT
+     来源：https://github.com/OFA-Sys/Chinese-CLIP/blob/master/MIT-LICENSE.txt
+   - 本项目仅做了 ONNX 静态图导出与 FP16 权重存储转换，未修改模型结构与权重数值。
+   - 分发要求：保留上述许可与署名。
+
+2) 推理引擎
+   - tract-onnx 0.23.x（纯 Rust，MIT / Apache-2.0 双许可）
+     来源：https://github.com/sonos/tract
+
+3) 人脸检测与识别模型（不随包分发，首次使用时按需下载）
+   - InsightFace buffalo_l（SCRFD 检测 + ArcFace 识别）
+   - 许可证：仅限非商业研究用途（"available for non-commercial research purposes only"）
+     https://github.com/deepinsight/insightface
+   - 
+
+4) 反向地理编码（可选联网功能）
+   - 默认使用 OpenStreetMap Nominatim 公共服务，受其使用政策约束（仅限轻量/个人使用，不得转售结果）。
+     https://operations.osmfoundation.org/policies/nominatim/
+   - 地名数据许可：ODbL。使用结果视为衍生数据时需遵守 share-alike。
+   - 可在设置中改为自建服务或替换数据源。
+
+5) 其它依赖
+   - Tauri 2、React、Tailwind CSS、SQLite(sqlx)、image、blampe/blake3 等，均为 MIT / Apache-2.0 等宽松许可，
+     详见各自项目主页。
+
+本文件仅为分发时的许可告知，不构成法律意见。
+

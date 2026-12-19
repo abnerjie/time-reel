@@ -155,7 +155,7 @@ async fn load_all_photo_health_rows(pool: &SqlitePool) -> anyhow::Result<Vec<Pho
         .collect())
 }
 
-/// 去除被父目录已包含的嵌套库根（例如同时注册了 `D:\照片` 与 `D:\照片\工作` 时，仅遍历 `D:\照片`），
+/// 去除被父目录已包含的嵌套库根（例如同时注册了 `D:\Photos` 与 `D:\Photos\工作` 时，仅遍历 `D:\Photos`），
 /// 避免同一物理文件被重复扫描与误判为多义候选。
 pub fn prune_nested_roots(roots: &[String]) -> Vec<PathBuf> {
     let mut unique: Vec<(PathBuf, String)> = Vec::new();

@@ -98,7 +98,7 @@
 
 ### 做了什么
 
-- 在仓库外 `/home/nan/agent-handoff/fixtures/clip/` 拉取官方 Apache-2.0 权重 `OFA-Sys/chinese-clip-rn50`（`clip_cn_rn50.pt`，294.03 MiB，sha256 `b196ee3e...`），编写可复现导出脚本 `tools/clip-smoke/scripts/export_and_ref.py`，实测导出 opset 11–14 静态双塔 ONNX（视觉 `[1,3,224,224]`、文本 `[1,52]`）及 FP16 权重存储、INT8 QDQ（per-tensor / per-channel）、INT8 Dynamic 变体
+- 在仓库外 `<fixtures>/clip/` 拉取官方 Apache-2.0 权重 `OFA-Sys/chinese-clip-rn50`（`clip_cn_rn50.pt`，294.03 MiB，sha256 `b196ee3e...`），编写可复现导出脚本 `tools/clip-smoke/scripts/export_and_ref.py`，实测导出 opset 11–14 静态双塔 ONNX（视觉 `[1,3,224,224]`、文本 `[1,52]`）及 FP16 权重存储、INT8 QDQ（per-tensor / per-channel）、INT8 Dynamic 变体
 - 新建独立 Rust 冒烟 crate `tools/clip-smoke/`（锁定 `tract-onnx = "=0.23.11"`，零 tauri / 零 C++ DLL 依赖），内置纯 Rust 中文 BERT WordPiece 分词器与 `image` CatmullRom 预处理，对 24 张真实照片缓存图与 3 条中文查询（「猫」「火锅」「海边日落」）完成实测并与 PyTorch 参考向量逐项对账
 - 产出完整门禁报告：[docs/search-s2-smoke.md](docs/search-s2-smoke.md)
 

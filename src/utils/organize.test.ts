@@ -263,7 +263,7 @@ describe("export skip reason breakdown & missing path guidance", () => {
     const samples = Array.from({ length: 12 }, (_, idx) => ({
       photo_id: idx + 1,
       file_name: `m_${idx + 1}.jpg`,
-      file_path: `D:\\照片\\m_${idx + 1}.jpg`,
+      file_path: `D:\\Photos\\m_${idx + 1}.jpg`,
       reason: "源文件缺失",
     }));
     const stats = formatPreviewStats(
@@ -289,7 +289,7 @@ describe("export skip reason breakdown & missing path guidance", () => {
     const report: OrganizeExportReport = {
       status: "done",
       mode: "copy",
-      target_root: "D:\\解楠植",
+      target_root: "D:\\导出测试",
       total: 30,
       succeeded: 29,
       renamed: 0,
@@ -307,7 +307,7 @@ describe("export skip reason breakdown & missing path guidance", () => {
         {
           photo_id: 3,
           file_name: "2f2bb57d.jpg",
-          file_path: "D:\\照片\\2f2bb57d.jpg",
+          file_path: "D:\\Photos\\2f2bb57d.jpg",
           reason: "源文件缺失",
         },
       ],
@@ -320,6 +320,6 @@ describe("export skip reason breakdown & missing path guidance", () => {
     expect(fb.kind).toBe("notice");
     expect(fb.text).toContain("成功 29 张");
     expect(fb.text).toContain("跳过 1 张（源文件缺失 1）");
-    expect(fb.details?.[0]).toContain("D:\\照片\\2f2bb57d.jpg");
+    expect(fb.details?.[0]).toContain("D:\\Photos\\2f2bb57d.jpg");
   });
 });

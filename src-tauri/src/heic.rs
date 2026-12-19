@@ -777,7 +777,7 @@ mod tests {
         assert!(!is_heic_ext("jpg"));
         assert!(!is_heic_ext("png"));
 
-        assert!(is_heic_path(Path::new("D:\\照片\\IMG_0449.HEIC")));
+        assert!(is_heic_path(Path::new("D:\\Photos\\IMG_0449.HEIC")));
         assert!(is_heic_path(Path::new("/tmp/a.heif")));
         assert!(!is_heic_path(Path::new("/tmp/a.jpg")));
     }

@@ -1045,7 +1045,7 @@ fn run_hunt_offline(bundle: &InputBundle, output_path: &str) -> Result<()> {
         }
 
         // 按 relocate.rs 的逻辑复核 reason_code：
-        // 这 50 条原路径全在 D:\照片\（已注册可读库根）内，content_hash 长度全为 64，无权限异常
+        // 这 50 条原路径全在 D:\Photos\（已注册可读库根）内，content_hash 长度全为 64，无权限异常
         let reason_code = "missing_in_roots".to_string();
         let reason = "源文件在已注册库根中不存在".to_string();
 

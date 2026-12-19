@@ -31,7 +31,7 @@ const SAMPLE_TAGS: TagWithCount[] = [
 
 const SAMPLE_DICT = buildPreviewDictionary({
   tags: SAMPLE_TAGS,
-  people: [{ person_id: 10, display_name: "林小雨" }],
+  people: [{ person_id: 10, display_name: "小丽" }],
   cameras: ["iPhone 17 Pro Max", "Canon EOS 5D Mark III", "Canon", "Apple"],
 });
 
@@ -117,21 +117,21 @@ describe("previewParseSearchQuery (中文自然语言解析 >= 18 组用例)", (
     const boundDict = buildPreviewDictionary({
       tags: SAMPLE_TAGS,
       people: [
-        { person_id: 1, display_name: "阿楠" },
-        { person_id: 10, display_name: "林小雨" },
+        { person_id: 1, display_name: "阿明" },
+        { person_id: 10, display_name: "小丽" },
       ],
       aliases: [
         {
           alias: "我",
           person_id: 1,
-          person_display_name: "阿楠",
+          person_display_name: "阿明",
           is_self: true,
           created_at: 1,
         },
         {
           alias: "老婆",
           person_id: 10,
-          person_display_name: "林小雨",
+          person_display_name: "小丽",
           is_self: false,
           created_at: 1,
         },
@@ -184,10 +184,10 @@ describe("previewParseSearchQuery (中文自然语言解析 >= 18 组用例)", (
     expect(res.filters.date_range?.end).toBe(localSec(2025, 8, 15, 23, 59, 59));
   });
 
-  it("18. 组合：裸年份 + 已命名人物 + 自定义标签（2026年 林小雨 旅行）", () => {
-    const res = previewParseSearchQuery("2026年 林小雨 旅行", SAMPLE_DICT, FIXED_NOW);
+  it("18. 组合：裸年份 + 已命名人物 + 自定义标签（2026年 小丽 旅行）", () => {
+    const res = previewParseSearchQuery("2026年 小丽 旅行", SAMPLE_DICT, FIXED_NOW);
     expect(res.filters.date_range?.label).toBe("2026年");
-    expect(res.filters.people[0]?.display_name).toBe("林小雨");
+    expect(res.filters.people[0]?.display_name).toBe("小丽");
     expect(res.filters.tags[0]?.name).toBe("旅行");
     expect(res.semantic_text).toBeNull();
   });

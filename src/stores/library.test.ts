@@ -144,7 +144,7 @@ describe("useLibrary tag filter state", () => {
       offline_count: 50,
     });
     vi.mocked(api.listLibraryFolders).mockResolvedValueOnce([]);
-    vi.mocked(api.getLibraryPath).mockResolvedValueOnce("D:\\照片");
+    vi.mocked(api.getLibraryPath).mockResolvedValueOnce("D:\\Photos");
     vi.mocked(api.listTagsWithCounts).mockResolvedValueOnce([]);
     vi.mocked(api.inspectStaleThumbnails).mockResolvedValueOnce({
       total_checked: 905,

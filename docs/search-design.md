@@ -1,7 +1,7 @@
 # 智能搜索技术方案（Time Reel）
 
 > 文档日期：2026-12-12  
-> 适用仓库：`/home/nan/Share/个人记忆博物馆`（基准 commit：`4bfeff6`）  
+> 适用仓库：`time-reel 仓库`（基准 commit：`4bfeff6`）  
 > 文档定位：**可施工的架构与实施方案**。本轮不改动 `src/`、`src-tauri/`、`package.json`、`Cargo.toml` 等业务与依赖文件；所有引用的仓库路径、表结构、字段、依赖版本与外部模型许可均经实际核验。
 
 ---
@@ -246,7 +246,7 @@ flowchart LR
    - 若有 `semantic_text`：
      - 归一化语义分：`norm_sem = clamp((cos_sim - min_sim) / (high_sim - min_sim), 0.0, 1.0)`（`high_sim` 默认 `0.38`）；
      - 综合分：`final_score = 0.72 * norm_sem + 0.28 * lexical_score + bonus_exact_tag`（精确命中手打标签时 `+0.25`，保证用户手打的「猫」标签必排前列）；
-     - 同时为每条命中生成可追溯结构 `match_reasons: Vec<MatchReason>`（例如 `DateMatch`, `PlaceMatch("深圳市·福田区")`, `PersonMatch("林小雨")`, `TagMatch("美食")`, `SemanticMatch { score: 0.31, model_id: "cn-clip-rn50-v1" }`），前端可悬停或点击 `InfoPanel` 查看「为什么搜出这张图」。
+     - 同时为每条命中生成可追溯结构 `match_reasons: Vec<MatchReason>`（例如 `DateMatch`, `PlaceMatch("深圳市·福田区")`, `PersonMatch("小丽")`, `TagMatch("美食")`, `SemanticMatch { score: 0.31, model_id: "cn-clip-rn50-v1" }`），前端可悬停或点击 `InfoPanel` 查看「为什么搜出这张图」。
 
 ---
 
@@ -415,7 +415,7 @@ ORDER BY p.taken_at DESC, p.id DESC;
    - 将解析出的条件渲染为独立可交互芯片，用户**无需重写自然语言**即可微调：
      - `◷ 2025年8月 ×`（点击弹出月份/自定义起止日期选择器）
      - `◇ 深圳市 ×`（点击弹出库内地点多选列表）
-     - `◌ 林小雨（老婆）×`（点击弹出人物选择器，支持勾选「仅看合照（≥2人）」）
+     - `◌ 小丽（老婆）×`（点击弹出人物选择器，支持勾选「仅看合照（≥2人）」）
      - `✦ 视觉内容：猫 ×`（点击可直接编辑语义词或关闭视觉检索）
      - `★ 仅收藏` / `+ 添加筛选`（补充标签、横竖向、相机）
    - 若命中未绑定亲属称谓（如「老婆」），展示醒目金色提示芯片：`◌ 指定「老婆」对应哪位人物？`，点击选择 `people` 后立即写入 `person_aliases` 并自动重跑搜索。

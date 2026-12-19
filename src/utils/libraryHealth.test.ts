@@ -51,7 +51,7 @@ function makePreview(overrides: Partial<RelocatePreview> = {}): RelocatePreview 
     fixable_count: 115,
     ambiguous_count: 3,
     unfound_count: 52,
-    scanned_roots: ["D:\\照片"],
+    scanned_roots: ["D:\\Photos"],
     unreadable_roots: [],
     scanned_files: 1200,
     hashed_files: 140,
@@ -78,7 +78,7 @@ function makeApplyReport(
     samples: [],
     ambiguous_samples: [],
     unfound_samples: [],
-    scanned_roots: ["D:\\照片"],
+    scanned_roots: ["D:\\Photos"],
     unreadable_roots: [],
     conflict_samples: [],
     restored_in_place_samples: [],
@@ -158,8 +158,8 @@ describe("relocate result grouping, counts, empty states & manual resolution", (
       samples: [
         {
           photo_id: 1,
-          old_path: "D:\\照片\\IMG_0001.PNG",
-          new_path: "D:\\照片\\工作\\IMG_0001.PNG",
+          old_path: "D:\\Photos\\IMG_0001.PNG",
+          new_path: "D:\\Photos\\工作\\IMG_0001.PNG",
           old_file_name: "IMG_0001.PNG",
           new_file_name: "IMG_0001.PNG",
           content_hash: "h1",
@@ -167,8 +167,8 @@ describe("relocate result grouping, counts, empty states & manual resolution", (
         },
         {
           photo_id: 2,
-          old_path: "D:\\照片\\IMG_0002.JPG",
-          new_path: "D:\\照片\\生活\\IMG_0002.JPG",
+          old_path: "D:\\Photos\\IMG_0002.JPG",
+          new_path: "D:\\Photos\\生活\\IMG_0002.JPG",
           old_file_name: "IMG_0002.JPG",
           new_file_name: "IMG_0002.JPG",
           content_hash: "h2",
@@ -178,8 +178,8 @@ describe("relocate result grouping, counts, empty states & manual resolution", (
       restored_in_place_samples: [
         {
           photo_id: 9,
-          old_path: "D:\\照片\\IMG_0009.JPG",
-          new_path: "D:\\照片\\IMG_0009.JPG",
+          old_path: "D:\\Photos\\IMG_0009.JPG",
+          new_path: "D:\\Photos\\IMG_0009.JPG",
           old_file_name: "IMG_0009.JPG",
           new_file_name: "IMG_0009.JPG",
           content_hash: "h9",
@@ -189,16 +189,16 @@ describe("relocate result grouping, counts, empty states & manual resolution", (
       ambiguous_samples: [
         {
           photo_id: 3,
-          old_path: "D:\\照片\\dup.jpg",
+          old_path: "D:\\Photos\\dup.jpg",
           file_name: "dup.jpg",
           content_hash: "h3",
-          candidate_paths: ["D:\\照片\\游玩\\dup.jpg", "D:\\照片\\备份\\dup.jpg"],
+          candidate_paths: ["D:\\Photos\\游玩\\dup.jpg", "D:\\Photos\\备份\\dup.jpg"],
         },
       ],
       unfound_samples: [
         {
           photo_id: 4,
-          old_path: "D:\\照片\\IMG_1475.PNG",
+          old_path: "D:\\Photos\\IMG_1475.PNG",
           file_name: "IMG_1475.PNG",
           file_size: 1200,
           content_hash: "h4",
@@ -218,7 +218,7 @@ describe("relocate result grouping, counts, empty states & manual resolution", (
         },
         {
           photo_id: 6,
-          old_path: "D:\\照片\\私密\\b.jpg",
+          old_path: "D:\\Photos\\私密\\b.jpg",
           file_name: "b.jpg",
           file_size: 900,
           content_hash: "h6",
@@ -230,7 +230,7 @@ describe("relocate result grouping, counts, empty states & manual resolution", (
       conflict_samples: [
         {
           photo_id: 7,
-          old_path: "D:\\照片\\conflict.jpg",
+          old_path: "D:\\Photos\\conflict.jpg",
           file_name: "conflict.jpg",
           file_size: 0,
           content_hash: "h7",
@@ -265,8 +265,8 @@ describe("relocate result grouping, counts, empty states & manual resolution", (
     const manualRes: ResolveAmbiguousResult = {
       status: "updated",
       photo_id: 3,
-      old_path: "D:\\照片\\dup.jpg",
-      new_path: "D:\\照片\\游玩\\dup.jpg",
+      old_path: "D:\\Photos\\dup.jpg",
+      new_path: "D:\\Photos\\游玩\\dup.jpg",
       new_file_name: "dup.jpg",
       was_offline: true,
       conflict_photo_id: null,
@@ -291,8 +291,8 @@ describe("relocate result grouping, counts, empty states & manual resolution", (
       samples: [
         {
           photo_id: 1,
-          old_path: "D:\\照片\\a.jpg",
-          new_path: "D:\\照片\\读书\\a.jpg",
+          old_path: "D:\\Photos\\a.jpg",
+          new_path: "D:\\Photos\\读书\\a.jpg",
           old_file_name: "a.jpg",
           new_file_name: "a.jpg",
           content_hash: "h1",
@@ -312,7 +312,7 @@ describe("relocate result grouping, counts, empty states & manual resolution", (
   it("handles 50 offline unfound items cleanly in grouped failure list", () => {
     const fifty = Array.from({ length: 50 }, (_, idx) => ({
       photo_id: idx + 1,
-      old_path: `D:\\照片\\历史相册\\2025年非常长的文件夹名称\\IMG_${String(idx + 1).padStart(4, "0")}.PNG`,
+      old_path: `D:\\Photos\\历史相册\\2025年非常长的文件夹名称\\IMG_${String(idx + 1).padStart(4, "0")}.PNG`,
       file_name: `IMG_${String(idx + 1).padStart(4, "0")}.PNG`,
       file_size: 4096,
       content_hash: `hash_${idx + 1}`,
@@ -348,16 +348,16 @@ describe("relocate result grouping, counts, empty states & manual resolution", (
       ambiguous_samples: [
         {
           photo_id: 10,
-          old_path: "D:\\照片\\x.jpg",
+          old_path: "D:\\Photos\\x.jpg",
           file_name: "x.jpg",
           content_hash: "hx",
-          candidate_paths: ["D:\\照片\\a\\x.jpg", "D:\\照片\\b\\x.jpg"],
+          candidate_paths: ["D:\\Photos\\a\\x.jpg", "D:\\Photos\\b\\x.jpg"],
         },
       ],
       unfound_samples: [
         {
           photo_id: 11,
-          old_path: "D:\\照片\\y.jpg",
+          old_path: "D:\\Photos\\y.jpg",
           file_name: "y.jpg",
           file_size: 100,
           content_hash: "hy",
@@ -374,14 +374,14 @@ describe("relocate result grouping, counts, empty states & manual resolution", (
       {
         photo_id: 1,
         file_name: "IMG_1475.PNG",
-        file_path: "D:\\照片\\IMG_1475.PNG",
+        file_path: "D:\\Photos\\IMG_1475.PNG",
         kind: "missing_source",
         reason: "源文件缺失，路径修复后可重建",
       },
       {
         photo_id: 2,
         file_name: "broken.png",
-        file_path: "D:\\照片\\broken.png",
+        file_path: "D:\\Photos\\broken.png",
         kind: "decode_failed",
         reason: "invalid png header",
       },
@@ -495,7 +495,7 @@ describe("library health card stats, copy & path formatting", () => {
     expect(applyText).toContain("仍失败 50 张");
 
     const longPath =
-      "D:\\照片\\归档备份\\2025年上半年工作与旅行整理目录\\特别长的子目录名称\\IMG_1943.PNG";
+      "D:\\Photos\\归档备份\\2025年上半年工作与旅行整理目录\\特别长的子目录名称\\IMG_1943.PNG";
     const truncated = truncatePathMiddle(longPath, 42);
     expect(truncated.length).toBeLessThanOrEqual(42);
     expect(truncated).toContain("…");
@@ -506,13 +506,13 @@ describe("library health card stats, copy & path formatting", () => {
         photo_id: 1,
         file_name: "IMG_1943.PNG",
         old_file_name: "IMG_1943.PNG",
-        old_path: "D:\\照片\\IMG_1943.PNG",
-        new_path: "D:\\照片\\工作\\IMG_1943.PNG",
+        old_path: "D:\\Photos\\IMG_1943.PNG",
+        new_path: "D:\\Photos\\工作\\IMG_1943.PNG",
         was_offline: true,
         source: "auto",
       },
     ]);
-    expect(copyText).toContain("IMG_1943.PNG\tD:\\照片\\IMG_1943.PNG\tD:\\照片\\工作\\IMG_1943.PNG\t已修复·已恢复在线");
+    expect(copyText).toContain("IMG_1943.PNG\tD:\\Photos\\IMG_1943.PNG\tD:\\Photos\\工作\\IMG_1943.PNG\t已修复·已恢复在线");
   });
 
   it("formats explicit decode_failed:<reason>, offline, and legacy pending states clearly", () => {
@@ -565,7 +565,7 @@ describe("purge offline photos helpers (button visibility, confirm copy, result 
     const samples = Array.from({ length: 20 }, (_, idx) => ({
       photo_id: idx + 1,
       file_name: `IMG_${String(754 + idx).padStart(4, "0")}.HEIC`,
-      old_path: `D:\\照片\\IMG_${String(754 + idx).padStart(4, "0")}.HEIC`,
+      old_path: `D:\\Photos\\IMG_${String(754 + idx).padStart(4, "0")}.HEIC`,
       decode_status: idx < 19 ? "failed" : "ok",
       reason_code: "missing_in_roots",
       reason: "源文件在已注册库根中不存在",

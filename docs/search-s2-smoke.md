@@ -3,7 +3,7 @@
 > 验证日期：2026-12-12  
 > 测试机：Ubuntu Linux x86_64，Intel Core i7-12700H（20 逻辑核），15 GiB RAM  
 > 推理引擎：纯 Rust `tract-onnx = "=0.23.11"`（与 `src-tauri/Cargo.lock` 一致，零 C++/DLL 依赖）  
-> 测试样本：`/home/nan/agent-handoff/fixtures/thumbs/` 全部 24 张真实照片缓存 JPEG + 3 条中文查询（「猫」「火锅」「海边日落」）  
+> 测试样本：`<fixtures>/thumbs/` 全部 24 张真实照片缓存 JPEG + 3 条中文查询（「猫」「火锅」「海边日落」）  
 > 复现代码：[tools/clip-smoke/src/main.rs](../tools/clip-smoke/src/main.rs)、[tools/clip-smoke/scripts/export_and_ref.py](../tools/clip-smoke/scripts/export_and_ref.py)
 
 ---
@@ -45,8 +45,8 @@
 | 模型结构 | 视觉塔 `RN50`（`ModifiedResNet`，layers `[3,4,6,3]`，width 64，`AttentionPool2d`，输出 1024 维）；文本塔 `RBT3-chinese`（3 层 BERT，hidden 768，12 heads，vocab 21128，输出 1024 维） |
 | 文件体积 | `308,316,425` 字节（`294.03 MiB`） |
 | SHA-256 | `b196ee3ee528b70be1158ab1aafb1d2f1c801ad2d9ffb3bae31b0d305f82fc88` |
-| 本地存放路径（仓库外） | `/home/nan/agent-handoff/fixtures/clip/clip_cn_rn50.pt` |
-| 词表文件 | 来自 `cn_clip 1.6.0` 官方 `cn_clip/clip/vocab.txt`（`109,540` 字节，21,128 行），复制至 `/home/nan/agent-handoff/fixtures/clip/vocab.txt` |
+| 本地存放路径（仓库外） | `<fixtures>/clip/clip_cn_rn50.pt` |
+| 词表文件 | 来自 `cn_clip 1.6.0` 官方 `cn_clip/clip/vocab.txt`（`109,540` 字节，21,128 行），复制至 `<fixtures>/clip/vocab.txt` |
 
 ### 2.2 导出方式与 Opset 11–14 兼容性实测
 
@@ -63,7 +63,7 @@
 - 视觉塔 opset 14 全部 183 个节点的算子集：`Conv(55)`, `Relu(51)`, `Add(20)`, `Constant(13)`, `Reshape(9)`, `AveragePool(8)`, `Transpose(6)`, `MatMul(5)`, `Cast(3)`, `Sqrt(3)`, `Mul(2)`, `Concat(1)`, `Div(1)`, `Gather(1)`, `Gemm(1)`, `ReduceMean(1)`, `Shape(1)`, `Slice(1)`, `Softmax(1)`。
 - 文本塔 opset 14 全部 223 个节点的算子集：`Add(46)`, `Constant(46)`, `MatMul(25)`, `Mul(14)`, `ReduceMean(14)`, `Div(13)`, `Reshape(12)`, `Transpose(12)`, `Sub(8)`, `Pow(7)`, `Sqrt(7)`, `Gather(4)`, `Cast(3)`, `Erf(3)`, `Softmax(3)`, `Unsqueeze(2)`, `Equal(1)`, `Expand(1)`, `Not(1)`, `Shape(1)`。
 
-### 2.3 基于 Opset 14 派生的全部形态体积对比（存放于 `/home/nan/agent-handoff/fixtures/clip/`）
+### 2.3 基于 Opset 14 派生的全部形态体积对比（存放于 `<fixtures>/clip/`）
 
 | 形态 | 视觉塔文件与大小 | 文本塔文件与大小 | 双塔总大小 |
 |---|---|---|---|
@@ -110,7 +110,7 @@
 
 ### 4.1 24 张真实缩略图（24/24 全部成功，输出维度全部 1024，L2 归一化后范数全部 `1.000000`）
 
-> 样本说明：`/home/nan/agent-handoff/fixtures/thumbs/` 实际包含 11 对 `_p2.jpg`（2048px 预览图）与 `_t2.jpg`（640px 缩略图），外加 1 对旧缓存 `_p.jpg`（1600px）/`_t.jpg`（256px），共 24 张。可见 **640px 缩略图解码+预处理仅需 `3.1–5.4 ms`**，比 2048px 预览图（`30.7–39.6 ms`）快 7 倍；且 11 对 `_t2` vs `_p2` 向量余弦相似度 **最小 `0.997622`、均值 `0.998795`**，证实建库优先读 640px 缩略图几乎无语义损失。
+> 样本说明：`<fixtures>/thumbs/` 实际包含 11 对 `_p2.jpg`（2048px 预览图）与 `_t2.jpg`（640px 缩略图），外加 1 对旧缓存 `_p.jpg`（1600px）/`_t.jpg`（256px），共 24 张。可见 **640px 缩略图解码+预处理仅需 `3.1–5.4 ms`**，比 2048px 预览图（`30.7–39.6 ms`）快 7 倍；且 11 对 `_t2` vs `_p2` 向量余弦相似度 **最小 `0.997622`、均值 `0.998795`**，证实建库优先读 640px 缩略图几乎无语义损失。
 
 | # | 文件名（前16位..后缀） | 分辨率 | Rust 预处理 | tract 推理 | 原始 L2 范数 | 归一化后 | 同张量余弦 | 同张量 MaxAbsDiff | 端到端余弦 |
 |---:|---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -180,50 +180,50 @@
 
 ```bash
 # 1. 下载官方 Apache-2.0 权重到仓库外目录
-mkdir -p /home/nan/agent-handoff/fixtures/clip
+mkdir -p <fixtures>/clip
 curl -fL https://huggingface.co/OFA-Sys/chinese-clip-rn50/resolve/main/clip_cn_rn50.pt \
-  -o /home/nan/agent-handoff/fixtures/clip/clip_cn_rn50.pt
+  -o <fixtures>/clip/clip_cn_rn50.pt
 
 # 2. 创建导出用 Python 环境（uv）
-uv venv /home/nan/agent-handoff/fixtures/clip/.venv --python 3.10
-uv pip install --python /home/nan/agent-handoff/fixtures/clip/.venv/bin/python \
+uv venv <fixtures>/clip/.venv --python 3.10
+uv pip install --python <fixtures>/clip/.venv/bin/python \
   --index-url https://download.pytorch.org/whl/cpu torch torchvision
-uv pip install --python /home/nan/agent-handoff/fixtures/clip/.venv/bin/python \
+uv pip install --python <fixtures>/clip/.venv/bin/python \
   cn_clip onnx onnxscript pillow numpy timm
 
 # 3. 导出 opset 11-14 静态 ONNX、各量化/压缩变体，并生成 24 图 + 3 文本 PyTorch 参考基准
-/home/nan/agent-handoff/fixtures/clip/.venv/bin/python \
+<fixtures>/clip/.venv/bin/python \
   tools/clip-smoke/scripts/export_and_ref.py \
-  --ckpt /home/nan/agent-handoff/fixtures/clip/clip_cn_rn50.pt \
-  --thumbs /home/nan/agent-handoff/fixtures/thumbs \
-  --out-dir /home/nan/agent-handoff/fixtures/clip
+  --ckpt <fixtures>/clip/clip_cn_rn50.pt \
+  --thumbs <fixtures>/thumbs \
+  --out-dir <fixtures>/clip
 
 # 4. 编译独立 Rust 冒烟工具（release）
 cargo build --release --manifest-path tools/clip-smoke/Cargo.toml
 
 # 5. 运行 FP32 opset 14 双塔冒烟（含 24 张图 + 3 条文本 + PyTorch 一致性校验）
 tools/clip-smoke/target/release/clip-smoke \
-  --vision /home/nan/agent-handoff/fixtures/clip/rn50_vision_fp32_opset14.onnx \
-  --text /home/nan/agent-handoff/fixtures/clip/rn50_text_fp32_opset14.onnx \
-  --thumbs /home/nan/agent-handoff/fixtures/thumbs \
-  --vocab /home/nan/agent-handoff/fixtures/clip/vocab.txt \
-  --ref-json /home/nan/agent-handoff/fixtures/clip/ref_outputs.json \
-  --out-json /home/nan/agent-handoff/fixtures/clip/smoke_fp32_opset14.json
+  --vision <fixtures>/clip/rn50_vision_fp32_opset14.onnx \
+  --text <fixtures>/clip/rn50_text_fp32_opset14.onnx \
+  --thumbs <fixtures>/thumbs \
+  --vocab <fixtures>/clip/vocab.txt \
+  --ref-json <fixtures>/clip/ref_outputs.json \
+  --out-json <fixtures>/clip/smoke_fp32_opset14.json
 
 # 6. 运行 4 线程并发全链路吞吐测试
 tools/clip-smoke/target/release/clip-smoke \
-  --vision /home/nan/agent-handoff/fixtures/clip/rn50_vision_fp32_opset14.onnx \
-  --thumbs /home/nan/agent-handoff/fixtures/thumbs \
-  --ref-json /home/nan/agent-handoff/fixtures/clip/ref_outputs.json \
+  --vision <fixtures>/clip/rn50_vision_fp32_opset14.onnx \
+  --thumbs <fixtures>/thumbs \
+  --ref-json <fixtures>/clip/ref_outputs.json \
   --bench-threads 4
 ```
 
 ### 6.2 关键真实输出片段（FP32 opset 14）
 
 ```text
-[LOAD] Vision model: /home/nan/agent-handoff/fixtures/clip/rn50_vision_fp32_opset14.onnx
+[LOAD] Vision model: <fixtures>/clip/rn50_vision_fp32_opset14.onnx
 [OK] Vision loaded in 213.5 ms | VmRSS=Some(250.11) MiB, VmHWM=Some(337.81) MiB
-[LOAD] Text model: /home/nan/agent-handoff/fixtures/clip/rn50_text_fp32_opset14.onnx
+[LOAD] Text model: <fixtures>/clip/rn50_text_fp32_opset14.onnx
 [OK] Text loaded in 135.3 ms | VmRSS=Some(394.33) MiB, VmHWM=Some(502.65) MiB
 [RUN] Vision inference on 24 images...
 [RUN] Text inference on 3 texts...

@@ -1,7 +1,7 @@
 # 智能搜索 Phase S2 相似度阈值标定与降级策略说明
 
 > 标定日期：2026-12-12  
-> 标定数据集：`/home/nan/agent-handoff/fixtures/thumbs-diverse/`（用户 919 张真实库按拍摄时间等距抽样的 **300 张跨相册 640px 缩略图**，300/300 解码与编码成功）  
+> 标定数据集：`<fixtures>/thumbs-diverse/`（用户 919 张真实库按拍摄时间等距抽样的 **300 张跨相册 640px 缩略图**，300/300 解码与编码成功）  
 > 模型与推理引擎：生产分发模型 `OFA-Sys/Chinese-CLIP RN50` opset 14 FP16 权重存储版（`rn50_vision_fp16storage_opset14.onnx` + `rn50_text_fp16storage_opset14.onnx` + `vocab.txt`），纯 Rust `tract-onnx 0.23.11`（与 `src-tauri/src/search/encoder.rs` 同源实现）  
 > 复现工具：`tools/clip-smoke`（`--calibrate-json` 模式）
 
@@ -24,10 +24,10 @@ S2.1 初版仅基于 24 张同相册缩略图将 `DEFAULT_MIN_SIMILARITY` 硬编
 > 实测命令（8 线程全链路总耗时 ~12 秒，300/300 成功）：
 > ```bash
 > tools/clip-smoke/target/release/clip-smoke \
->   --vision /home/nan/agent-handoff/fixtures/clip/rn50_vision_fp16storage_opset14.onnx \
->   --text /home/nan/agent-handoff/fixtures/clip/rn50_text_fp16storage_opset14.onnx \
->   --vocab /home/nan/agent-handoff/fixtures/clip/vocab.txt \
->   --thumbs /home/nan/agent-handoff/fixtures/thumbs-diverse \
+>   --vision <fixtures>/clip/rn50_vision_fp16storage_opset14.onnx \
+>   --text <fixtures>/clip/rn50_text_fp16storage_opset14.onnx \
+>   --vocab <fixtures>/clip/vocab.txt \
+>   --thumbs <fixtures>/thumbs-diverse \
 >   --threads 8 \
 >   --texts "猫,狗,火锅,美食,海边,日落,夜景,城市,雪,人像,花,海边日落,宇宙飞船,恐龙化石,电脑键盘" \
 >   --calibrate-json /tmp/calibration_300.json

@@ -49,3 +49,7 @@ tools/clip-smoke/target/
 *.pt
 发布-Windows/models/*.onnx
 src-tauri/models/*.onnx
+
+# 个人本地文件（不入库）
+导出存档/
+手机端-iOS调研.md

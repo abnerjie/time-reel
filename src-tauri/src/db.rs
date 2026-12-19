@@ -2684,7 +2684,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// 开发辅助：把 D:\照片 扫描并写入真实应用库（%APPDATA%\com.timereel.app\time-reel.db）
+    /// 开发辅助：把 D:\Photos 扫描并写入真实应用库（%APPDATA%\com.timereel.app\time-reel.db）
     /// 显式执行：cargo test -- --ignored seed_dev_library --nocapture
     #[test]
     #[ignore]
@@ -2694,7 +2694,7 @@ mod tests {
         std::fs::create_dir_all(&app_dir).unwrap();
         let db_path = app_dir.join("time-reel.db");
         let thumbs = app_dir.join("thumbs");
-        let root = std::path::Path::new("D:\\照片");
+        let root = std::path::Path::new("D:\\Photos");
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {

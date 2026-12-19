@@ -1,13 +1,14 @@
-# crates.io 镜像（字节 rsproxy，国内可达）
-[source.crates-io]
-replace-with = 'rsproxy-sparse'
-
-[source.rsproxy-sparse]
-registry = "sparse+https://rsproxy.cn/index/"
+# 可选：如果 crates.io 访问缓慢，可以启用国内镜像（rsproxy）
+# [source.crates-io]
+# replace-with = 'rsproxy-sparse'
+#
+# [source.rsproxy-sparse]
+# registry = "sparse+https://rsproxy.cn/index/"
 
 [net]
 git-fetch-with-cli = true
 
-# GNU 链接器：winlibs GCC（其 cc1/ar/windres 均通过 SAC；msys2 版被拦）
-[target.x86_64-pc-windows-gnu]
-linker = "C:\\Users\\nan\\tools\\mingw64\\bin\\gcc.exe"
+# 使用 GNU 工具链（x86_64-pc-windows-gnu）时，需要本机 MinGW-w64 的链接器。
+# 改成你自己的 MinGW 安装路径后取消注释；用 MSVC 工具链（默认）则不需要。
+# [target.x86_64-pc-windows-gnu]
+# linker = "C:\\mingw64\\bin\\gcc.exe"

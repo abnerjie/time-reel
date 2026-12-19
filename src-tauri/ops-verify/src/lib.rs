@@ -257,11 +257,11 @@ mod tests {
         // Windows 风格路径大小写与分隔符边界检测
         assert!(is_same_or_inside_dir(
             Path::new(r"d:\照片\导出\2026"),
-            Path::new(r"D:\照片")
+            Path::new(r"D:\Photos")
         ));
         assert!(!is_same_or_inside_dir(
-            Path::new(r"D:\照片导出"),
-            Path::new(r"D:\照片")
+            Path::new(r"D:\Photos导出"),
+            Path::new(r"D:\Photos")
         ));
 
         let _ = fs::remove_dir_all(&base);
@@ -469,7 +469,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// 基于真实 fixture (`/home/nan/agent-handoff/fixtures/tr-919.db`) 的全链路测试：
+    /// 基于真实 fixture (`<TIME_REEL_FIXTURES_DIR>/tr-919.db`) 的全链路测试：
     /// 造 8 个真实临时文件并映射到临时副本 DB →
     /// 1) 复制到 `<分类>/<标签>/` 校验目录结构与字节内容完全一致
     /// 2) 测试同名冲突三种策略（skip / overwrite / rename）
@@ -477,12 +477,15 @@ mod tests {
     /// 4) 测试移动模式（跨盘回退路径）校验源文件移走、目标内容一致、DB `file_path` 已同步更新
     #[tokio::test]
     async fn real_fixture_tr_919_end_to_end_copy_conflicts_guard_and_move() {
-        let fixture_db = Path::new("/home/nan/agent-handoff/fixtures/tr-919.db");
-        assert!(
-            fixture_db.exists(),
-            "缺少验收 fixture 数据库：{}",
-            fixture_db.display()
-        );
+        let fixtures_dir = std::env::var("TIME_REEL_FIXTURES_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("agent-handoff/fixtures"));
+        let fixture_db_path = fixtures_dir.join("tr-919.db");
+        if !fixture_db_path.exists() {
+            eprintln!("跳过：未找到 fixture 数据库 tr-919.db（用 TIME_REEL_FIXTURES_DIR 指定）");
+            return;
+        }
+        let fixture_db = fixture_db_path.as_path();
 
         let base = temp_dir("fixture-e2e");
         let work_db = base.join("tr-919-copy.db");
@@ -1082,8 +1085,15 @@ mod tests {
 
     #[tokio::test]
     async fn real_fixture_time_buckets_places_and_people_db_export() {
-        let fixture_db = Path::new("/home/nan/agent-handoff/fixtures/tr-919.db");
-        assert!(fixture_db.exists(), "缺少 fixture: {}", fixture_db.display());
+        let fixtures_dir = std::env::var("TIME_REEL_FIXTURES_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("agent-handoff/fixtures"));
+        let fixture_db_path = fixtures_dir.join("tr-919.db");
+        if !fixture_db_path.exists() {
+            eprintln!("跳过：未找到 fixture 数据库 tr-919.db（用 TIME_REEL_FIXTURES_DIR 指定）");
+            return;
+        }
+        let fixture_db = fixture_db_path.as_path();
 
         let base = temp_dir("fixture-dims");
         let work_db = base.join("tr-919-dims.db");
